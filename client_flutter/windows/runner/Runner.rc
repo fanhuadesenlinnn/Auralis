@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "dev.openmusic" "\0"
-            VALUE "FileDescription", "openmusic_client" "\0"
+            VALUE "FileDescription", "Auralis" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "openmusic_client" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 dev.openmusic. All rights reserved." "\0"
             VALUE "OriginalFilename", "openmusic_client.exe" "\0"
-            VALUE "ProductName", "openmusic_client" "\0"
+            VALUE "ProductName", "Auralis" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

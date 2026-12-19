@@ -1,8 +1,8 @@
-# OpenMusic 架构设计文档 (`docs/ARCHITECTURE.md`)
+# Auralis 架构设计文档 (`docs/ARCHITECTURE.md`)
 
 ## 1. 总体架构：Hub-and-Spoke
 
-OpenMusic 采用 **Hub-and-Spoke（中心辐射）** 架构，以 Go + Docker 服务端作为唯一的曲库元数据中心、音频流代理网关和 OpenSubsonic 协议适配器，向多种客户端提供一致的播放体验。
+Auralis 采用 **Hub-and-Spoke（中心辐射）** 架构，以 Go + Docker 服务端作为唯一的曲库元数据中心、音频流代理网关和 OpenSubsonic 协议适配器，向多种客户端提供一致的播放体验。
 
 ```text
                       ┌─────────────────────────────────────────┐
@@ -11,7 +11,7 @@ OpenMusic 采用 **Hub-and-Spoke（中心辐射）** 架构，以 Go + Docker �
                       └────────────────────┬────────────────────┘
                                            │ 扫描 / HTTP Range 读取
                       ┌────────────────────▼────────────────────┐
-                      │       OpenMusic Hub (Go 1.22 Server)    │
+                      │       Auralis Hub (Go 1.22 Server)    │
                       │  - Scanner (本地 + WebDAV PROPFIND)      │
                       │  - Store 接口 (MVP: JSONStore, 可换 SQLite)│
                       │  - Range Streaming Proxy                │
@@ -132,7 +132,7 @@ OpenMusic 采用 **Hub-and-Spoke（中心辐射）** 架构，以 Go + Docker �
 
 ## 5. WebDAV Range 代理设计
 
-为避免浏览器跨域（CORS）问题、凭证暴露及 Alist/OpenList 重定向兼容问题，OpenMusic 服务端承担 WebDAV 代理角色：
+为避免浏览器跨域（CORS）问题、凭证暴露及 Alist/OpenList 重定向兼容问题，Auralis 服务端承担 WebDAV 代理角色：
 
 1. **目录发现 (`PROPFIND`)**：
    - 发送 `Depth: 1` 请求，解析 `<D:response>` 中的 `<D:href>`、`<D:resourcetype>`、`<D:getcontentlength>`。
