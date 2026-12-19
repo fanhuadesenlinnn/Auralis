@@ -303,3 +303,26 @@ func TestScanLocalDirInferFromRoot(t *testing.T) {
 		t.Error("missing root dir should error")
 	}
 }
+
+func TestID3MP4OffsetDetectsID3PrefixedMP4(t *testing.T) {
+	dir := t.TempDir()
+	// ID3v2.3 header declares a 12-byte tag body; an MP4 ftyp box follows it.
+	id3 := []byte{'I', 'D', '3', 3, 0, 0, 0, 0, 0, 12}
+	body := make([]byte, 12)
+	ftyp := []byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'm', 'p', '4', '2', 0, 0, 0, 0}
+	mp3Named := filepath.Join(dir, "disguised.mp3")
+	if err := os.WriteFile(mp3Named, append(append(id3, body...), ftyp...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	off, ok := ID3MP4Offset(mp3Named)
+	if !ok || off != 22 {
+		t.Fatalf("ID3MP4Offset = %d, %v; want 22, true", off, ok)
+	}
+	plain := filepath.Join(dir, "plain.mp3")
+	if err := os.WriteFile(plain, []byte("not an id3 file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ID3MP4Offset(plain); ok {
+		t.Fatal("plain file should not be detected as ID3-prefixed MP4")
+	}
+}

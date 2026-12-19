@@ -26,12 +26,74 @@ type AudioMeta struct {
 	HasEmbeddedArt  bool
 }
 
+// ID3MP4Offset reports whether path starts with an ID3v2 tag followed by an
+// ISO BMFF (MP4/M4A) ftyp box, and if so returns the byte offset where the
+// MP4 container starts. Some collection files carry a .mp3 extension but
+// actually hold an AAC-in-MP4 payload with an ID3 tag prepended.
+func ID3MP4Offset(path string) (int64, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	var hdr [10]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return 0, false
+	}
+	if string(hdr[:3]) != "ID3" {
+		return 0, false
+	}
+	size := (int64(hdr[6]&0x7f) << 21) | (int64(hdr[7]&0x7f) << 14) | (int64(hdr[8]&0x7f) << 7) | int64(hdr[9]&0x7f)
+	if size <= 0 {
+		return 0, false
+	}
+	off := int64(10) + size
+	if hdr[5]&0x10 != 0 { // ID3v2.4 footer present
+		off += 10
+	}
+	var box [8]byte
+	if _, err := f.ReadAt(box[:], off); err != nil {
+		return 0, false
+	}
+	if string(box[4:8]) != "ftyp" {
+		return 0, false
+	}
+	return off, true
+}
+
 // ReadAudioMetadata inspects a local audio file and parses embedded tags & cover presence.
 func ReadAudioMetadata(path string) (AudioMeta, bool) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".mp3":
-		return readID3v2Full(path)
+		meta, ok := readID3v2Full(path)
+		if off, isMP4 := ID3MP4Offset(path); isMP4 {
+			if mm, ok2 := readMP4MetaAt(path, off); ok2 {
+				if mm.Duration > 0 {
+					meta.Duration = mm.Duration
+				}
+				if mm.BitRate > 0 {
+					meta.BitRate = mm.BitRate
+				}
+				if meta.Title == "" {
+					meta.Title = mm.Title
+				}
+				if meta.Artist == "" {
+					meta.Artist = mm.Artist
+				}
+				if meta.Album == "" {
+					meta.Album = mm.Album
+				}
+				if meta.Year == 0 {
+					meta.Year = mm.Year
+				}
+				if meta.Track == 0 {
+					meta.Track = mm.Track
+				}
+				return meta, true
+			}
+		}
+		return meta, ok
 	case ".flac":
 		return readFLACMeta(path)
 	case ".m4a", ".mp4", ".aac":
@@ -479,6 +541,10 @@ func parseFLACPictureBlock(buf []byte) ([]byte, string, bool) {
 // --- MP4 / M4A (moov -> mvhd / udta -> meta -> ilst) ---
 
 func readMP4Meta(path string) (AudioMeta, bool) {
+	return readMP4MetaAt(path, 0)
+}
+
+func readMP4MetaAt(path string, start int64) (AudioMeta, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return AudioMeta{}, false
@@ -488,10 +554,13 @@ func readMP4Meta(path string) (AudioMeta, bool) {
 	if err != nil {
 		return AudioMeta{}, false
 	}
+	if start < 0 || start >= fi.Size() {
+		return AudioMeta{}, false
+	}
 	var out AudioMeta
-	found := parseMP4Container(f, 0, fi.Size(), &out, nil, nil)
-	if out.Duration > 0 && fi.Size() > 0 {
-		out.BitRate = int((fi.Size() * 8) / int64(out.Duration) / 1000)
+	found := parseMP4Container(f, start, fi.Size(), &out, nil, nil)
+	if out.Duration > 0 && fi.Size()-start > 0 {
+		out.BitRate = int(((fi.Size() - start) * 8) / int64(out.Duration) / 1000)
 	}
 	return out, found
 }

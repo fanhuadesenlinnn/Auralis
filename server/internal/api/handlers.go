@@ -269,6 +269,25 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 			}
 			return
 		}
+		if off, isID3MP4 := scanner.ID3MP4Offset(tr.Location); isID3MP4 {
+			// ID3v2-prefixed MP4: feed the MP4 portion (after the tag) to FFmpeg.
+			f, err := os.Open(tr.Location)
+			if err != nil {
+				http.Error(w, "audio file unavailable", http.StatusNotFound)
+				return
+			}
+			defer f.Close()
+			st, err := f.Stat()
+			if err != nil {
+				http.Error(w, "audio file unavailable", http.StatusInternalServerError)
+				return
+			}
+			sr := io.NewSectionReader(f, off, st.Size()-off)
+			if err := transcode.StreamReader(r.Context(), w, s.Cfg.FFmpegPath, sr, spec); err != nil {
+				http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusInternalServerError)
+			}
+			return
+		}
 		if err := transcode.StreamLocal(r.Context(), w, s.Cfg.FFmpegPath, tr.Location, spec); err != nil {
 			http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusInternalServerError)
 		}
@@ -304,6 +323,14 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 		w.Header().Set("Content-Type", tr.ContentType)
 	}
 	w.Header().Set("Accept-Ranges", "bytes")
+	if off, isID3MP4 := scanner.ID3MP4Offset(tr.Location); isID3MP4 {
+		// These .mp3 files are really ID3v2-prefixed MP4/AAC. Serve only the MP4
+		// payload from the offset, with the correct MIME type, so Chromium's
+		// demuxer can open it and range requests still map to the audio bytes.
+		w.Header().Set("Content-Type", "audio/mp4")
+		http.ServeContent(w, r, filepath.Base(tr.Location), stat.ModTime(), io.NewSectionReader(f, off, stat.Size()-off))
+		return
+	}
 	http.ServeContent(w, r, filepath.Base(tr.Location), stat.ModTime(), f)
 }
 

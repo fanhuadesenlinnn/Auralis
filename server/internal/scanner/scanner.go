@@ -74,6 +74,12 @@ func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
 		if !ok {
 			return nil
 		}
+		if ext == ".mp3" {
+			if _, isMP4 := ID3MP4Offset(p); isMP4 {
+				ext = ".m4a"
+				ct = audioExts[".m4a"]
+			}
+		}
 
 		fi, err := d.Info()
 		if err != nil {
