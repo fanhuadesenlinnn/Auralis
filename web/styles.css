@@ -2356,3 +2356,9 @@ html[data-theme="light"] .track-row {
 .welcome-dots { display: inline-flex; align-items: center; gap: 5px; }
 .welcome-dots i { display: block; width: 5px; height: 5px; border-radius: 99px; background: var(--border); transition: all 0.22s ease; }
 .welcome-dots i.active { width: 20px; background: var(--accent); }
+
+/* Search result tabs (All / Songs / Albums / Artists) */
+.search-tab-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 16px 0 18px; }
+.search-tab { border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px; font-size: 12.5px; font-weight: 600; background: var(--bg-card); color: var(--text-secondary); cursor: pointer; }
+.search-tab:hover { background: var(--bg-card-hover); color: var(--text); }
+.search-tab.active { background: var(--text); color: var(--canvas); border-color: var(--text); }

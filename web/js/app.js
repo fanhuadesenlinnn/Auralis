@@ -34,6 +34,7 @@ const state = {
   homeFilter: 'all', // all | smart | albums | tracks | starred
   search: '',
   searchHistory: loadSearchHistory(),
+  searchTab: 'all',
   history: [], // { view, params, scrollTop }
   historyIdx: -1,
   sidebarCollapsed: false,
@@ -2015,12 +2016,14 @@ async function renderSearch(q) {
   if (query) saveSearchHistory(query);
   els.viewTitle.textContent = query ? `搜索：${query}` : '搜索';
   applyAmbientColor(defaultAccentRGB());
-  const [albumsRes, tracksRes] = query
-    ? await Promise.all([api.albums({ q: query }), api.tracks({ q: query, limit: 100 })])
-    : [{ albums: [] }, { tracks: [] }];
+  const [albumsRes, tracksRes, artistsRes] = query
+    ? await Promise.all([api.albums({ q: query }), api.tracks({ q: query, limit: 100 }), api.artists({ q: query })])
+    : [{ albums: [] }, { tracks: [] }, { artists: [] }];
   if (state.navSeq !== seq) return;
   const albums = albumsRes.albums || [];
   const tracks = tracksRes.tracks || [];
+  const artists = artistsRes.artists || [];
+  const tab = state.searchTab || 'all';
   const topTrack = tracks[0] || null;
   const topAlbum = !topTrack ? albums[0] || null : null;
   const topSongs = tracks.slice(0, 4);
@@ -2070,15 +2073,37 @@ async function renderSearch(q) {
         </div>`
       : '';
 
+  const tabsHtml = query
+    ? `<div class="search-tab-row" role="tablist" aria-label="搜索结果分类">
+        ${[['all', '全部'], ['songs', '歌曲'], ['albums', '专辑'], ['artists', '艺人']]
+          .map(([id, label]) => `<button class="search-tab ${tab === id ? 'active' : ''}" data-search-tab="${id}" role="tab" aria-selected="${tab === id}" type="button">${label}</button>`)
+          .join('')}
+      </div>` : '';
+  const artistsHtml = artists.length
+    ? `<div class="section-block"><h2 class="section-title" style="margin-bottom:14px">艺人 (${artists.length})</h2>
+        <div class="artist-grid">${artists.map((ar) => `<div class="artist-card" data-search-artist="${escapeHtml(ar.id)}"><img src="${api.coverUrl(ar.coverId || ar.id)}" alt="" class="artist-avatar" loading="lazy" /><div class="album-title">${escapeHtml(ar.name)}</div><div class="album-sub">${ar.albumCount} 张专辑 · ${ar.trackCount} 首</div></div>`).join('')}</div></div>`
+    : (tab === 'artists' ? '<div class="empty-state"><p style="margin:0">没有找到匹配的艺人</p></div>' : '');
+  const albumsHtml = albums.length ? `<div class="section-block"><h2 class="section-title" style="margin-bottom:14px">专辑 (${albums.length})</h2>${buildAlbumGridHTML(albums)}</div>` : (tab === 'albums' ? '<div class="empty-state"><p style="margin:0">没有找到匹配的专辑</p></div>' : '');
+  const songsHtml = `<div class="section-block">
+      <h2 class="section-title" style="margin-bottom:14px">${tab === 'all' ? '全部匹配歌曲' : '歌曲'} (${tracks.length})</h2>
+      ${tracks.length ? buildTrackTableHTML(tracks) : `<div class="empty-state"><p style="margin:0">没有找到匹配的歌曲</p></div>`}
+    </div>`;
+
   els.viewContainer.innerHTML = `
     ${historyHtml}
-    ${topSplitHtml}
-    ${albums.length ? `<div class="section-block"><h2 class="section-title" style="margin-bottom:14px">专辑 (${albums.length})</h2>${buildAlbumGridHTML(albums)}</div>` : ''}
-    <div class="section-block">
-      <h2 class="section-title" style="margin-bottom:14px">全部匹配歌曲 (${tracks.length})</h2>
-      ${tracks.length ? buildTrackTableHTML(tracks) : `<div class="empty-state"><p style="margin:0">没有找到匹配的歌曲</p></div>`}
-    </div>
+    ${tabsHtml}
+    ${tab === 'all' ? topSplitHtml : ''}
+    ${tab === 'all' || tab === 'albums' ? albumsHtml : ''}
+    ${tab === 'all' || tab === 'artists' ? artistsHtml : ''}
+    ${tab === 'all' || tab === 'songs' ? songsHtml : ''}
   `;
+
+  els.viewContainer.querySelectorAll('[data-search-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => { state.searchTab = btn.dataset.searchTab; renderSearch(query); });
+  });
+  els.viewContainer.querySelectorAll('[data-search-artist]').forEach((card) => {
+    card.addEventListener('click', () => navigate('artist', { id: card.dataset.searchArtist }));
+  });
 
   $('topResultPlayBtn')?.addEventListener('click', async (e) => {
     e.stopPropagation();

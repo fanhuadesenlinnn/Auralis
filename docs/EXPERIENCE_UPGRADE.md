@@ -30,6 +30,13 @@
 - 新增按钮统一有 `aria-label` / `aria-pressed`，标题、hover、focus 状态继承既有设计 token。
 - 加载中占位（`.now-about-loading`）使用无布局跳动的点状动画。
 
+
+
+### 6. 搜索结果分类
+- 搜索有结果时新增四枚 tab：全部 / 歌曲 / 专辑 / 艺人（`state.searchTab`）。
+- 「艺人」结果复用艺人大卡（头像、专辑数、曲目数），点击进入 Artist 详情。
+- 每个空分类给出对应的空态文案。
+
 ## 验证
 
 ```bash
