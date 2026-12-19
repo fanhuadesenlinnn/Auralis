@@ -5,6 +5,7 @@
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { searchBuiltin, BUILTIN_SOURCES } from './builtin_search.mjs';
 
 const input = JSON.parse(await new Promise((resolve) => {
   let data = '';
@@ -13,8 +14,22 @@ const input = JSON.parse(await new Promise((resolve) => {
   process.stdin.on('end', () => resolve(data || '{}'));
 }));
 
-function emit(obj) {
-  process.stdout.write('__LX_RESULT__' + JSON.stringify(obj) + '\n');
+if (input.mode === 'builtin_search') {
+  try {
+    const list = input.source && input.source !== 'all' ? [input.source] : BUILTIN_SOURCES;
+    const out = await Promise.all(list.map(async (s) => {
+      try { return await searchBuiltin(s, String(input.query || ''), Number(input.page) || 1, Number(input.limit) || 30); }
+      catch (e) { return { source: s, list: [], total: 0, allPage: 0, limit: input.limit || 30, error: (e && e.message) || String(e) }; }
+    }));
+    await emit({ ok: true, result: out });
+  } catch (e) { await emit({ ok: false, error: (e && e.stack) || String(e) }); }
+  process.exit(0);
+}
+
+async function emit(obj) {
+  const line = '__LX_RESULT__' + JSON.stringify(obj) + '\n';
+  // wait for the pipe to flush; process.exit right after write truncates >64KB output
+  await new Promise((resolve) => process.stdout.write(line, resolve));
 }
 
 const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert', showConfigView: 'showConfigView' };
@@ -115,17 +130,17 @@ try {
   await new Promise((r) => setImmediate(r));
   if (input.mode === 'probe') {
     if (!initedData || !initedData.sources) throw new Error('script did not send inited event');
-    emit({ ok: true, sources: initedData.sources, openDevTools: !!initedData.openDevTools });
+    await emit({ ok: true, sources: initedData.sources, openDevTools: !!initedData.openDevTools });
     process.exit(0);
   }
   if (input.mode === 'request') {
     if (!requestHandler) throw new Error('script has no request handler');
     const result = await requestHandler({ source: input.source, action: input.action, info: input.info });
-    emit({ ok: true, result: result === undefined ? null : result });
+    await emit({ ok: true, result: result === undefined ? null : result });
     process.exit(0);
   }
   throw new Error('unknown mode: ' + input.mode);
 } catch (e) {
-  emit({ ok: false, error: (e && (e.stack || e.message)) || String(e) });
+  await emit({ ok: false, error: (e && (e.stack || e.message)) || String(e) });
   process.exit(0);
 }

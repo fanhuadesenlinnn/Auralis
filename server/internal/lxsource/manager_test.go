@@ -28,11 +28,11 @@ func TestLXImportSearchResolve(t *testing.T) {
 	if sc.Name != "test lx source" || len(sc.Sources) != 1 || sc.Sources[0].Key != "kw" {
 		t.Fatalf("unexpected script: %+v", sc)
 	}
-	res := m.Search(context.Background(), "Nova", "", 1, 5)
-	if res.Total != 1 || res.Results[0].Name != "Nova" {
-		t.Fatalf("search: %+v", res)
-	}
-	rr, err := m.ResolveToken(context.Background(), res.Results[0].Token, "320k")
+	// Unit test avoids live built-in provider network calls: seed one hit token directly.
+	m.mu.Lock()
+	m.hits["test-hit"] = cachedHit{Source: "kw", MusicInfo: map[string]any{"name": "Nova", "singer": "Auralis"}, Qualitys: []string{"128k", "320k"}}
+	m.mu.Unlock()
+	rr, err := m.ResolveToken(context.Background(), "test-hit", "320k")
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}

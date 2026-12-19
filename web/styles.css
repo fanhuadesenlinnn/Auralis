@@ -2421,3 +2421,10 @@ html[data-theme="light"] .track-row {
 .lx-result-actions .btn { padding: 4px 9px; font-size: 11px; }
 .lx-errors { font-size: 10.5px; color: var(--text-tertiary); margin-top: 7px; }
 @media (max-width: 720px) { .lx-script-card { flex-direction: column; } .lx-script-actions { flex-wrap: wrap; } .lx-result-row { flex-wrap: wrap; } .lx-result-actions { margin-left: auto; } }
+.lx-source-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 10px; }
+.lx-source-tab { border: 1px solid var(--border); background: var(--bg-card); color: var(--text-secondary); border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.lx-source-tab:hover { color: var(--text); background: var(--bg-card-hover); }
+.lx-source-tab.active { background: var(--text); color: var(--canvas); border-color: var(--text); }
+.lx-source-tab span { opacity: .55; font-size: 10.5px; }
+.lx-result-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
+.lx-result-count { font-size: 11px; color: var(--text-tertiary); }

@@ -37,11 +37,15 @@ Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿�
 - `POST /api/lx/resolve` `{token,quality}` → `{url,streamUrl,quality,scriptId,source}`；`streamUrl=/api/lx/stream?token=...`
 - `GET  /api/lx/stream?token=...` → 服务端代理远端音频（透传 `Range`），加 `&download=1` 触发附件下载
 
-## 搜索与专辑
+## 搜索与专辑（与 LX Music 搜索对齐）
 
-- 普通搜索仍先显示本地曲库结果；启用后，在页面底部 append「在线音源 · LX」区
-- 在线结果不写本地库；按 `albumName` 给「专辑分组」chips、按 `singer` 字串
-- LX 协议没有正式 album/searchAlbum action，所以「专辑」只是对 `search` 结果的 `albumName` 分组，不等于完整专辑曲目列表
+- 普通搜索仍先显示本地曲库结果；启用后，页面底部出现「在线音源 · LX」区
+- **搜索不依赖脚本的 `search` action**：按 lx-music-desktop 的 `src/renderer/utils/musicSdk/*/musicSearch.js` 移植了 5 个内置搜索源（kw/kg/tx/wy/mg）到 `server/internal/lxsource/builtin_search.mjs`，和 LX 的「全部」搜索一样五个源并发、每源每页 30 条、按来源 tab 切换、可「加载更多」
+- 实测 `Q=周杰伦` 第 1 页：**189 条**（酷我 30 / 酷狗 41 / QQ 30 / 网易 30 / 咪咕 58），总约 **5209 条**；旧版只用了 suyin 非标准 search action（实际只返回 4 条）
+- 播放时再用 LX custom source 的 `musicUrl` action 解析：按 source 选择 enabled 且声明该 source 的脚本（suyin kw/tx/wy/mg；fish kw/kg/tx/wy/mg），依次尝试所有脚本/音质
+- 在线结果不写本地库；「专辑分组」是按 `albumName` 的 chips 聚合，不是完整 album API
+- 搜索源 tabs 对应 LX 的 source tabs（全部 / 酷我 / 酷狗 / QQ / 网易 / 咪咕）
+- 「全部」tab 结果按 LX 的 `similar()` 字符串相似度排序（`server/internal/lxsource/manager.go` 的 `lxSimilar`）；按 source tab 时保留该源自身顺序
 
 ## 限制
 

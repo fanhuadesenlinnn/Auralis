@@ -160,31 +160,62 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   sel.innerHTML = quals.map((x) => `<option value="${esc(x)}" ${x === savedQ ? 'selected' : ''}>${esc(lxQualityLabel(x))}</option>`).join('');
   sel.addEventListener('change', () => localStorage.setItem('openmusic_lx_quality', sel.value));
 
-  let res; try { res = await api.lxSearch(q, { limit: 20 }); } catch (err) { body.innerHTML = `<div class="lx-empty">LX 搜索失败：${esc(err.message)}</div>`; return; }
+  let res; try { res = await api.lxSearch(q, { limit: 30, page: 1 }); } catch (err) { body.innerHTML = `<div class="lx-empty">LX 搜索失败：${esc(err.message)}</div>`; return; }
   if (isStale && isStale()) return;
-  const hits = res.results || [];
-  if (!hits.length) {
+  let allRows = res.results || [];
+  let activeSource = 'all', activeAlbum = '*', curPage = 1;
+  const SOURCE_LABEL = { kw: '酷我音乐', kg: '酷狗音乐', tx: 'QQ音乐', wy: '网易云音乐', mg: '咪咕音乐' };
+  if (!allRows.length) {
     body.innerHTML = `<div class="lx-empty">未找到 LX 在线结果${res.errors && res.errors.length ? ' · ' + esc(res.errors[0]).slice(0, 160) : ''}</div>`;
     return;
   }
-  const albums = new Map(); hits.forEach((h) => { const k = h.albumName || '未知专辑'; if (!albums.has(k)) albums.set(k, []); albums.get(k).push(h); });
-  const albumChips = [...albums.entries()].slice(0, 8).map(([name, list]) => `<button type="button" class="lx-album-chip" data-lx-album="${esc(name)}">${esc(name)} <span>${list.length}</span></button>`).join('');
-  const rowsHtml = (items) => items.map((h, i) => `<div class="lx-result-row" data-lx-token="${esc(h.token)}">
+  const counts = {}; allRows.forEach((h) => { counts[h.source] = (counts[h.source] || 0) + 1; });
+  const sourceTabs = [['all', '全部'], ...Object.keys(SOURCE_LABEL).map((k) => [k, SOURCE_LABEL[k]])]
+    .map(([id, label]) => `<button type="button" class="lx-source-tab ${id === 'all' ? 'active' : ''}" data-lx-source="${id}">${esc(label)}${id !== 'all' && counts[id] ? ` <span>${counts[id]}</span>` : ''}</button>`).join('');
+  body.innerHTML = `<div class="lx-source-tabs" role="tablist" aria-label="LX 搜索来源">${sourceTabs}</div>
+    <div class="lx-album-strip"></div>
+    <div class="lx-result-list"></div>
+    <div class="lx-result-foot"><span class="lx-result-count"></span><button type="button" class="btn btn-secondary btn-sm" id="lxLoadMoreBtn">加载更多</button></div>
+    ${res.errors?.length ? `<div class="lx-errors">部分源失败：${esc(res.errors[0]).slice(0, 160)}</div>` : ''}`;
+  const listEl = body.querySelector('.lx-result-list');
+  const albumEl = body.querySelector('.lx-album-strip');
+  const countEl = body.querySelector('.lx-result-count');
+  const moreBtn = body.querySelector('#lxLoadMoreBtn');
+
+  const getVisible = () => allRows.filter((h) => (activeSource === 'all' || h.source === activeSource) && (activeAlbum === '*' || (h.albumName || '未知专辑') === activeAlbum));
+  const rowsHtml = (items) => items.map((h) => `<div class="lx-result-row" data-lx-token="${esc(h.token)}">
       <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : '♪'}</div>
       <div class="lx-result-main"><div class="lx-result-name">${esc(h.name)}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
       <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(h.interval || '—')}</span>
       <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button></div>
     </div>`).join('');
-  body.innerHTML = `<div class="lx-album-strip"><span>专辑分组</span><button type="button" class="lx-album-chip active" data-lx-album="*">全部 ${hits.length}</button>${albumChips}</div><div class="lx-result-list">${rowsHtml(hits)}</div>${res.errors?.length ? `<div class="lx-errors">部分源失败：${esc(res.errors[0]).slice(0, 160)}</div>` : ''}`;
 
-  const allRows = hits;
-  body.querySelectorAll('[data-lx-album]').forEach((chip) => chip.addEventListener('click', () => {
-    body.querySelectorAll('[data-lx-album]').forEach((c) => c.classList.toggle('active', c === chip));
-    const key = chip.dataset.lxAlbum;
-    const filtered = key === '*' ? allRows : allRows.filter((h) => (h.albumName || '未知专辑') === key);
-    body.querySelector('.lx-result-list').innerHTML = rowsHtml(filtered);
+  function paint() {
+    const visible = getVisible();
+    const albums = new Map(); visible.forEach((h) => { const k = h.albumName || '未知专辑'; if (!albums.has(k)) albums.set(k, []); albums.get(k).push(h); });
+    const albumChips = [...albums.entries()].slice(0, 10).map(([name, list]) => `<button type="button" class="lx-album-chip ${activeAlbum === name ? 'active' : ''}" data-lx-album="${esc(name)}">${esc(name)} <span>${list.length}</span></button>`).join('');
+    albumEl.innerHTML = `<span>专辑分组</span><button type="button" class="lx-album-chip ${activeAlbum === '*' ? 'active' : ''}" data-lx-album="*">全部 ${visible.length}</button>${albumChips}`;
+    listEl.innerHTML = visible.length ? rowsHtml(visible) : '<div class="lx-empty">该筛选下暂无结果</div>';
+    countEl.textContent = `已显示 ${visible.length} 条（已载入 ${allRows.length} 条）${res.total ? ' · 约 ' + res.total + ' 条' : ''}`;
+    albumEl.querySelectorAll('[data-lx-album]').forEach((chip) => chip.addEventListener('click', () => { activeAlbum = chip.dataset.lxAlbum; paint(); }));
     bindRows();
+  }
+  body.querySelectorAll('[data-lx-source]').forEach((tab) => tab.addEventListener('click', () => {
+    activeSource = tab.dataset.lxSource; activeAlbum = '*';
+    body.querySelectorAll('[data-lx-source]').forEach((t) => t.classList.toggle('active', t === tab));
+    paint();
   }));
+  moreBtn.addEventListener('click', async () => {
+    moreBtn.disabled = true; moreBtn.textContent = '加载中…';
+    try {
+      const next = curPage + 1;
+      const r = await api.lxSearch(q, { limit: 30, page: next, ...(activeSource === 'all' ? {} : { source: activeSource }) });
+      const got = r.results || [];
+      if (!got.length) { moreBtn.textContent = '没有更多了'; return; }
+      const seen = new Set(allRows.map((h) => h.token)); got.forEach((h) => { if (!seen.has(h.token)) allRows.push(h); });
+      curPage = next; moreBtn.textContent = '加载更多'; moreBtn.disabled = false; paint();
+    } catch (err) { opts.toast?.(`LX 加载更多失败: ${err.message}`, 'error'); moreBtn.disabled = false; moreBtn.textContent = '加载更多'; }
+  });
 
   async function resolveHit(token, button) {
     const prev = button.innerHTML; button.disabled = true; button.textContent = '解析中…';
@@ -193,18 +224,19 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     finally { button.disabled = false; button.innerHTML = prev; }
   }
   function bindRows() {
-    body.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
+    listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxPlay); if (!hit) return;
       const r = await resolveHit(hit.token, btn); if (!r) return;
       if (r.quality && r.quality !== sel.value) opts.toast?.(`所选音质不可用，已回退为 ${lxQualityLabel(r.quality)}`, 'info');
       opts.onPlay?.(hit, r);
     }));
-    body.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
+    listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxDownload); if (!hit) return;
       const r = await resolveHit(hit.token, btn); if (!r) return;
       const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
       opts.toast?.('已开始下载 LX 在线歌曲', 'success');
     }));
   }
-  bindRows();
+  paint();
+
 }

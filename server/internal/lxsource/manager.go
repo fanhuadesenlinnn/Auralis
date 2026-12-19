@@ -29,6 +29,9 @@ import (
 //go:embed host.mjs
 var hostScript []byte
 
+//go:embed builtin_search.mjs
+var builtinSearchScript []byte
+
 // SourceInfo is one platform declaration from an LX script's inited event.
 type SourceInfo struct {
 	Key                      string   `json:"key"`
@@ -451,9 +454,89 @@ func qualityRank(q string) int {
 }
 
 // Search asks every enabled script/source that advertises the search action.
+// lxSimilar mirrors the similarity function used by LX's all-source search sort.
+func lxSimilar(a, b string) float64 {
+	ar, br := []rune(a), []rune(b)
+	if len(ar) == 0 || len(br) == 0 {
+		return 0
+	}
+	if len(ar) > len(br) {
+		ar, br = br, ar
+	}
+	mp := make([]int, len(br)+1)
+	for i := range mp {
+		mp[i] = i
+	}
+	for i := 1; i <= len(ar); i++ {
+		lt := mp[0]
+		mp[0]++
+		for j := 1; j <= len(br); j++ {
+			tmp := mp[j] + 1
+			if mp[j-1]+1 < tmp {
+				tmp = mp[j-1] + 1
+			}
+			cost := 1
+			if ar[i-1] == br[j-1] {
+				cost = 0
+			}
+			if lt+cost < tmp {
+				tmp = lt + cost
+			}
+			lt = mp[j]
+			mp[j] = tmp
+		}
+	}
+	return 1 - float64(mp[len(br)])/float64(len(br))
+}
+
+func builtinSourceName(key string) string {
+	switch key {
+	case "kw":
+		return "酷我音乐"
+	case "kg":
+		return "酷狗音乐"
+	case "tx":
+		return "QQ音乐"
+	case "wy":
+		return "网易云音乐"
+	case "mg":
+		return "咪咕音乐"
+	}
+	return key
+}
+
+func qualitysFromItem(it map[string]any) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(v any) {
+		if t, ok := v.(map[string]any); ok {
+			if q := str(t["type"]); q != "" && !seen[q] {
+				seen[q] = true
+				out = append(out, q)
+			}
+		}
+	}
+	if mq, ok := it["meta"].(map[string]any); ok {
+		if arr, ok := mq["qualitys"].([]any); ok {
+			for _, x := range arr {
+				add(x)
+			}
+		}
+	}
+	if arr, ok := it["types"].([]any); ok {
+		for _, x := range arr {
+			add(x)
+		}
+	}
+	return out
+}
+
+// Search uses LX Music's built-in provider search (kw/kg/tx/wy/mg) — the same
+// five providers and paging limits LX Desktop exposes — then resolves the
+// chosen hit through whichever enabled LX custom source supports its platform.
 func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page, limit int) SearchResponse {
-	keyword = strings.TrimSpace(keyword)
 	out := SearchResponse{Results: []SearchResult{}}
+	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return out
 	}
@@ -465,69 +548,79 @@ func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page
 		page = 1
 	}
 	if limit < 1 || limit > 50 {
-		limit = 20
+		limit = 30
 	}
-	for _, sc := range st.Scripts {
-		if !sc.Enabled {
+	if sourceFilter != "" && sourceFilter != "all" {
+		if !contains([]string{"kw", "kg", "tx", "wy", "mg"}, sourceFilter) {
+			return out
+		}
+	} else {
+		sourceFilter = "all"
+	}
+	h, herr := runHost(ctx, map[string]any{"mode": "builtin_search", "query": keyword, "source": sourceFilter, "page": page, "limit": limit})
+	if herr != nil {
+		out.Errors = append(out.Errors, herr.Error())
+		return out
+	}
+	if !h.OK {
+		out.Errors = append(out.Errors, shortErr(h.Error))
+		return out
+	}
+	var srcs []struct {
+		Source string           `json:"source"`
+		List   []map[string]any `json:"list"`
+		Total  int              `json:"total"`
+		Error  string           `json:"error"`
+	}
+	if err := json.Unmarshal(h.Result, &srcs); err != nil {
+		out.Errors = append(out.Errors, err.Error())
+		return out
+	}
+	for _, sr := range srcs {
+		if sr.Error != "" {
+			out.Errors = append(out.Errors, builtinSourceName(sr.Source)+": "+shortErr(sr.Error))
 			continue
 		}
-		code, err := m.readCode(sc.ID)
-		if err != nil {
-			out.Errors = append(out.Errors, sc.Name+": script file missing")
-			continue
-		}
-		for _, si := range sc.Sources {
-			if sourceFilter != "" && si.Key != sourceFilter {
-				continue
-			}
-			if !contains(si.Actions, "search") {
-				continue
-			}
-			info := map[string]any{"keyword": keyword, "page": page, "limit": limit}
-			h, herr := runHost(ctx, map[string]any{"mode": "request", "code": code, "source": si.Key, "action": "search", "info": info, "timeoutMs": 20000})
-			if herr != nil {
-				out.Errors = append(out.Errors, sc.Name+" "+si.Key+": "+herr.Error())
-				continue
-			}
-			if !h.OK {
-				out.Errors = append(out.Errors, sc.Name+" "+si.Key+": "+shortErr(h.Error))
-				continue
-			}
-			var arr []map[string]any
-			if err := json.Unmarshal(h.Result, &arr); err != nil {
-				// Some sources may return {list:[...]} or {songs:[...]}
-				var wrap map[string]json.RawMessage
-				if json.Unmarshal(h.Result, &wrap) == nil {
-					for _, v := range wrap {
-						if json.Unmarshal(v, &arr) == nil && len(arr) > 0 {
-							break
-						}
-					}
+		for _, it := range sr.List {
+			name := str(it["name"])
+			singer := str(it["singer"])
+			album := str(it["albumName"])
+			if album == "" {
+				if mm, ok := it["meta"].(map[string]any); ok {
+					album = str(mm["albumName"])
 				}
 			}
-			for _, it := range arr {
-				name := str(it["name"])
-				singer := str(it["singer"])
-				album := str(it["albumName"])
-				interval := str(it["interval"])
-				cover := ""
-				if meta, ok := it["meta"].(map[string]any); ok {
-					cover = str(meta["picture"])
+			interval := str(it["interval"])
+			cover := str(it["img"])
+			if cover == "" {
+				if mm, ok := it["meta"].(map[string]any); ok {
+					cover = str(mm["picUrl"])
 				}
-				mi := map[string]any{}
-				for k, v := range it {
-					mi[k] = v
-				}
-				m.searchSeq++
-				tok := "lxs-" + fmt.Sprintf("%d-%s", m.searchSeq, hashHex(fmt.Sprintf("%s|%s|%s|%s|%s", sc.ID, si.Key, name, singer, fmt.Sprint(it["id"])))[:12])
-				m.mu.Lock()
-				m.hits[tok] = cachedHit{ScriptID: sc.ID, Source: si.Key, MusicInfo: mi, Qualitys: si.Qualitys, DefaultQ: si.DefaultQuality}
-				m.mu.Unlock()
-				out.Results = append(out.Results, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: si.Key, SourceName: si.Name, ScriptID: sc.ID, ScriptName: sc.Name, Cover: cover})
 			}
+			q := qualitysFromItem(it)
+			m.searchSeq++
+			tok := "lxs-" + fmt.Sprintf("%d-%s", m.searchSeq, hashHex(fmt.Sprintf("builtin|%s|%s|%s|%s", sr.Source, name, singer, fmt.Sprint(it["id"])))[:12])
+			m.mu.Lock()
+			m.hits[tok] = cachedHit{Source: sr.Source, MusicInfo: it, Qualitys: q}
+			m.mu.Unlock()
+			out.Results = append(out.Results, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: sr.Source, SourceName: builtinSourceName(sr.Source), ScriptID: "", ScriptName: "LX 内置搜索", Cover: cover})
 		}
 	}
-	out.Total = len(out.Results)
+	if sourceFilter == "all" && len(out.Results) > 1 {
+		sort.SliceStable(out.Results, func(i, j int) bool {
+			a := lxSimilar(keyword, out.Results[i].Name+" "+out.Results[i].Singer)
+			b := lxSimilar(keyword, out.Results[j].Name+" "+out.Results[j].Singer)
+			return a > b
+		})
+	}
+	sumTotal := 0
+	for _, sr := range srcs {
+		sumTotal += sr.Total
+	}
+	if sumTotal < len(out.Results) {
+		sumTotal = len(out.Results)
+	}
+	out.Total = sumTotal
 	return out
 }
 
@@ -561,18 +654,19 @@ func runHost(ctx context.Context, payload map[string]any) (*hostResult, error) {
 	}
 	c2, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// host script is written to a temp path from the embedded asset to keep the package self-contained
-	tmp, err := os.CreateTemp("", "auralis-lx-host-*.mjs")
+	// host + builtin search scripts are written to a temp dir from embedded assets
+	dir, err := os.MkdirTemp("", "auralis-lx-host-*")
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(hostScript); err != nil {
-		tmp.Close()
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, "host.mjs"), hostScript, 0o644); err != nil {
 		return nil, err
 	}
-	tmp.Close()
-	cmd := exec.CommandContext(c2, "node", tmp.Name())
+	if err := os.WriteFile(filepath.Join(dir, "builtin_search.mjs"), builtinSearchScript, 0o644); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(c2, "node", filepath.Join(dir, "host.mjs"))
 	cmd.Stdin = bytes.NewReader(b)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -594,6 +688,19 @@ func runHost(ctx context.Context, payload map[string]any) (*hostResult, error) {
 
 // ResolveToken resolves a search hit token by calling the script's musicUrl.
 // It tries requested quality first, then lower supported qualities on failure.
+func (m *Manager) candidateScripts(st State, source string) []Script {
+	out := []Script{}
+	for _, sc := range st.Scripts {
+		if !sc.Enabled {
+			continue
+		}
+		if si, ok := m.sourceInfo(sc, source); ok && contains(si.Actions, "musicUrl") {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
 func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*ResolveResult, error) {
 	m.mu.Lock()
 	hit, ok := m.hits[token]
@@ -602,45 +709,48 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 		return nil, errors.New("LX search result expired; search again")
 	}
 	st := m.Snapshot()
-	sc, ok := m.entryFor(st, hit.ScriptID)
-	if !ok {
-		return nil, errors.New("LX script no longer installed")
-	}
-	if !sc.Enabled || !st.Enabled {
+	if !st.Enabled {
 		return nil, errors.New("LX source disabled")
 	}
-	code, err := m.readCode(sc.ID)
-	if err != nil {
-		return nil, err
+	candidates := m.candidateScripts(st, hit.Source)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no enabled LX script declares musicUrl for source %s", hit.Source)
 	}
 	qualities := orderedQualities(hit.Qualitys, quality)
 	if len(qualities) == 0 {
 		qualities = []string{"128k"}
 	}
 	var lastErr string
-	for _, q := range qualities {
-		h, herr := runHost(ctx, map[string]any{"mode": "request", "code": code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 25000})
-		if herr != nil {
-			lastErr = herr.Error()
+	for _, sc := range candidates {
+		code, err := m.readCode(sc.ID)
+		if err != nil {
+			lastErr = err.Error()
 			continue
 		}
-		if !h.OK {
-			lastErr = h.Error
-			continue
+		for _, q := range qualities {
+			h, herr := runHost(ctx, map[string]any{"mode": "request", "code": code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 25000})
+			if herr != nil {
+				lastErr = herr.Error()
+				continue
+			}
+			if !h.OK {
+				lastErr = h.Error
+				continue
+			}
+			u := extractURL(h.Result)
+			if u == "" {
+				lastErr = "empty URL"
+				continue
+			}
+			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				lastErr = "non-http URL"
+				continue
+			}
+			tok := m.newTicket(u, fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))
+			return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: sc.ID, Source: hit.Source}, nil
 		}
-		u := extractURL(h.Result)
-		if u == "" {
-			lastErr = "empty URL"
-			continue
-		}
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-			lastErr = "non-http URL"
-			continue
-		}
-		tok := m.newTicket(u, fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))
-		return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: sc.ID, Source: hit.Source}, nil
 	}
-	return nil, fmt.Errorf("all qualities failed: %s", lastErr)
+	return nil, fmt.Errorf("all LX scripts/qualities failed: %s", lastErr)
 }
 
 func orderedQualities(allowed []string, requested string) []string {
