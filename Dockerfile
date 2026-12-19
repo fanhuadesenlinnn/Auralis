@@ -9,7 +9,7 @@ RUN go mod download && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s 
 # Stage 2: Slim runtime image with ffmpeg
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata ffmpeg \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs \
     && adduser -D -H -u 10001 openmusic
 
 WORKDIR /app

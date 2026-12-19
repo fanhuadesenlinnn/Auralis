@@ -83,4 +83,18 @@ export const api = {
     if (maxBitRate) qs.set('maxBitRate', maxBitRate);
     return `${base}?${qs.toString()}`;
   },
+
+  // ── LX custom source (optional online source) ───────────────────────────
+  lxStatus: () => request('/api/lx/status'),
+  lxSetEnabled: (enabled) => request('/api/lx/toggle', { method: 'POST', body: JSON.stringify({ enabled }) }),
+  lxImportSource: (url) => request('/api/lx/sources', { method: 'POST', body: JSON.stringify({ url }) }),
+  lxImportSourceCode: (script) => request('/api/lx/sources', { method: 'POST', body: JSON.stringify({ script }) }),
+  lxDeleteSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  lxReloadSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
+  lxToggleSource: (id, enabled) => request(`/api/lx/sources/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
+  lxSearch: (q, params = {}) => {
+    const qs = new URLSearchParams({ q, ...params }).toString();
+    return request(`/api/lx/search?${qs}`);
+  },
+  lxResolve: (token, quality) => request('/api/lx/resolve', { method: 'POST', body: JSON.stringify({ token, quality }) }),
 };

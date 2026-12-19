@@ -4,6 +4,7 @@ import { ConnectClient } from './connect.js';
 import { findActiveLyricIndex, formatTime } from './lrc.js';
 import { OfflineCacheManager } from './offline.js';
 import { Player } from './player.js';
+import { bindLxSettingsEvents, buildLxSettingsHtml, lxHitToTrack, mountLxSearch } from './lx.js';
 
 const offline = new OfflineCacheManager();
 
@@ -276,14 +277,23 @@ function renderPlayerSubLinks(track) {
 }
 
 const player = new Player($('audioEl'), {
-  resolveUrl: (track, quality) => offline.resolvePlaybackUrl(track, quality),
+  resolveUrl: (track, quality) => {
+    if (track && track.sourceType === 'lx' && track.lxStreamUrl) return track.lxStreamUrl;
+    return offline.resolvePlaybackUrl(track, quality);
+  },
   onTrackChange: (track) => {
     els.playerTitle.textContent = track.title;
     renderPlayerSubLinks(track);
-    const cover = api.coverUrl(track.id);
+    const cover = track.cover || api.coverUrl(track.id);
     els.playerCover.src = cover;
     syncPlayerStarBtn();
-    loadLyrics(track.id);
+    if (track.sourceType === 'lx') {
+      state.lyrics = { synced: false, raw: '', lines: [], source: '' };
+      renderLyrics();
+      if (state.stageOpen) renderStageLyrics();
+    } else {
+      loadLyrics(track.id);
+    }
     renderNowPlaying();
     if (state.stageOpen) renderStage();
     highlightPlayingRows();
@@ -609,7 +619,7 @@ function renderNowPlaying() {
     : `${String(cur.suffix || 'AUDIO').toUpperCase()}${cur.bitRate ? ` · ${cur.bitRate} kbps` : ''}`;
   const cachedAbout = cur.artistId ? state.nowArtistCache.get(cur.artistId) : null;
   els.drawerNow.innerHTML = `
-    <img class="now-cover" src="${api.coverUrl(cur.id)}" alt="" />
+    <img class="now-cover" src="${cur.cover || api.coverUrl(cur.id)}" alt="" />
     <div class="now-header-row">
       <div style="min-width:0">
         <h3 class="now-title">${escapeHtml(cur.title)}</h3>
@@ -627,7 +637,7 @@ function renderNowPlaying() {
       ? `<div class="next-up-card">
           <div class="next-up-label">下一首播放</div>
           <div class="queue-item" id="nowNextUpItem" style="padding:4px 0">
-            <img class="queue-thumb" src="${api.coverUrl(nextTrack.id)}" alt="" />
+            <img class="queue-thumb" src="${nextTrack.cover || api.coverUrl(nextTrack.id)}" alt="" />
             <div class="queue-meta">
               <div class="queue-title">${escapeHtml(nextTrack.title)}</div>
               <div class="queue-sub">${escapeHtml(nextTrack.artist)}</div>
@@ -2137,6 +2147,10 @@ async function renderSearch(q) {
   });
   bindAlbumCards(albums);
   bindTrackRows(tracks);
+  mountLxSearch(query, () => state.navSeq !== seq, {
+    toast: showToast,
+    onPlay: (hit, r) => { player.playQueue([lxHitToTrack(hit, r)], 0); showToast('正在播放 LX 在线歌曲', 'success'); },
+  });
 }
 
 function renderConnectPanel() {
@@ -2175,11 +2189,13 @@ async function renderSettings() {
   const seq = state.navSeq;
   els.viewTitle.textContent = '音源与设置';
   applyAmbientColor(defaultAccentRGB());
-  const [sourcesRes, subInfo, usersRes] = await Promise.all([
+  const [sourcesRes, subInfo, usersRes, lxRes] = await Promise.all([
     api.sources(),
     api.subsonicInfo(),
     api.users().catch(() => ({ users: [] })),
+    api.lxStatus().catch(() => ({ enabled: false, scripts: [] })),
   ]);
+  const lxStatus = lxRes || { enabled: false, scripts: [] };
   if (state.navSeq !== seq) return;
   const sources = sourcesRes.sources || [];
   const users = usersRes.users || [];
@@ -2188,6 +2204,7 @@ async function renderSettings() {
 
   els.viewContainer.innerHTML = `
     <div class="settings-grid">
+      ${buildLxSettingsHtml(lxStatus)}
       <div class="panel-card">
         <h3>外观与视觉风味</h3>
         <p class="panel-desc">融合 Apple Music 毛玻璃质感与 Spotify 动态环境光，可自由切换强调色。</p>
@@ -2379,6 +2396,7 @@ async function renderSettings() {
   `;
 
   renderConnectPanel();
+  bindLxSettingsEvents(els.viewContainer, { rerender: renderSettings, toast: showToast, confirm: openConfirmModal, scripts: lxStatus.scripts || [] });
 
   $('settingAccent')?.addEventListener('change', (e) => {
     applyAccent(e.target.value);

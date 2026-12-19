@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v9';
+const SHELL_CACHE = 'auralis-shell-v10';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [
@@ -14,6 +14,7 @@ const SHELL_ASSETS = [
   '/js/offline.js',
   '/js/player.js',
   '/js/app.js',
+  '/js/lx.js',
 ];
 
 self.addEventListener('install', (event) => {

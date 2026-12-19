@@ -20,6 +20,7 @@ import (
 	"openmusic/server/internal/auth"
 	"openmusic/server/internal/config"
 	"openmusic/server/internal/connect"
+	"openmusic/server/internal/lxsource"
 	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/scanner"
@@ -39,6 +40,7 @@ type Server struct {
 	WebDAV   *webdav.Client
 	Scraper  lyrics.Scraper
 	Hub      *connect.Hub
+	LX       *lxsource.Manager
 	scanMu   sync.Mutex
 	scanning bool
 }
@@ -57,6 +59,7 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		WebDAV:  dav,
 		Scraper: scr,
 		Hub:     hub,
+		LX:      lxsource.NewManager(cfg.DataDir),
 	}
 }
 
@@ -140,6 +143,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/subsonic/info", s.protect(s.handleSubsonicInfo))
 	mux.HandleFunc("/api/connect/devices", s.protect(s.handleConnectDevices))
 	mux.HandleFunc("/api/ws/connect", s.protect(s.Hub.ServeWS))
+	mux.HandleFunc("/api/lx/", s.protect(s.handleLX))
 }
 
 // RegisterStatic mounts static Web UI serving with SPA fallback on "/".

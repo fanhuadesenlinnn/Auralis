@@ -6,6 +6,7 @@
 
 ## 核心特性
 
+- **可选 LX 音乐源**：在「音源与设置」导入 LX Music 自定义源 JS 脚本，可在搜索页出现「在线音源 · LX」区并按源声明选音质播放/下载（`docs/LX_SOURCE.md`）。
 - **多音源统一管理**：扫描本地音乐目录（`.mp3` / `.flac` / `.m4a` / `.wav` / `.ogg` / `.aac` / `.opus`）及标准 WebDAV 音源（Alist、OpenList、Nextcloud 等）。
 - **双引擎存储（SQLite FTS5 / JSON）**：默认采用纯 Go `modernc.org/sqlite`（WAL 模式 + `CGO_ENABLED=0` 零 C 依赖 + FTS5 全文检索），首次启动自动迁移旧 JSON 数据，也可通过 `STORE_DRIVER=json` 切换。
 - **内嵌标签、内嵌封面与歌词刮削**：纯 Go 解析 MP3（ID3v2.3/2.4 `APIC`/`TXXX` ReplayGain）、FLAC（`STREAMINFO`/`VORBIS_COMMENT`/`PICTURE`）与 MP4/M4A（`mvhd`/`ilst`/`covr`）；本地无 `.lrc` 时支持通过可插拔刮削器（默认 LrcLib）自动获取并缓存歌词。

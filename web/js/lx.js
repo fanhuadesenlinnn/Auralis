@@ -1,0 +1,210 @@
+// Optional LX Music custom-source UI helpers for Auralis.
+// Only shows the online search section when the feature is enabled in Settings.
+import { api } from './api.js';
+
+export const LX_EXAMPLES = [
+  'https://raw.githubusercontent.com/pdone/lx-music-source/main/fish/latest.js',
+  'https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js',
+];
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+export function lxQualityLabel(q) {
+  return ({ '128k': '128k', '320k': '320k', flac: 'FLAC', flac24bit: 'FLAC 24bit', hires: 'Hi-Res', atmos: 'Atmos', master: 'Master' }[String(q).toLowerCase()] || q);
+}
+
+/** Build the compact LX card shown inside Settings > 音源与设置. */
+export function buildLxSettingsHtml(st) {
+  const scripts = st?.scripts || [];
+  const enabled = !!st?.enabled;
+  const cards = scripts.map((sc) => {
+    const caps = (sc.sources || []).map((s) => {
+      const acts = (s.actions || []).map((a) => a === 'search' ? '搜索' : a === 'musicUrl' ? '播放' : a).join('/');
+      return `<span class="lx-cap" title="${esc(s.name)} · ${acts} · ${esc((s.qualitys || []).join(' / '))}">${esc(s.name)} <small>${esc(acts)}</small></span>`;
+    }).join('');
+    return `<div class="lx-script-card" data-lx-script="${esc(sc.id)}">
+      <div class="lx-script-main">
+        <div class="lx-script-title"><strong>${esc(sc.name)}</strong><span class="lx-version">${esc(sc.version || '—')}</span>${sc.enabled ? '<span class="lx-on">已启用</span>' : '<span class="lx-off">已停用</span>'}</div>
+        <div class="lx-script-desc">${esc(sc.description || '')}${sc.author ? ` · ${esc(sc.author)}` : ''}</div>
+        <div class="lx-cap-row">${caps || '<span class="lx-cap">无平台声明</span>'}</div>
+      </div>
+      <div class="lx-script-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-lx-script-toggle="${esc(sc.id)}">${sc.enabled ? '停用' : '启用'}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-lx-script-reload="${esc(sc.id)}">重载</button>
+        <button type="button" class="btn btn-danger btn-sm" data-lx-script-delete="${esc(sc.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  return `<div class="panel-card lx-settings-card" id="lxSettingsCard">
+    <div class="lx-settings-head">
+      <div>
+        <h3>LX 音乐源 <span class="lx-optional">可选</span></h3>
+        <p class="panel-desc">导入 LX Music 自定义源 JS 脚本，作为可选的在线搜索音源；关闭后不影响本地曲库与现有功能。</p>
+      </div>
+      <label class="lx-switch" title="启用或关闭 LX 在线音源">
+        <input id="lxGlobalToggle" type="checkbox" ${enabled ? 'checked' : ''} />
+        <span class="lx-switch-track"></span><span class="lx-switch-label">${enabled ? '已启用' : '未启用'}</span>
+      </label>
+    </div>
+    ${st?.nodeAvailable === false ? '<p class="lx-warning">服务端未检测到 Node.js，LX 脚本宿主机不可用（需要 Node 18+）。</p>' : ''}
+    <div class="lx-script-list">${cards || '<div class="lx-empty">还没有导入 LX 自定义源。粘贴脚本 URL 后点「导入」，或点下面的示例。</div>'}</div>
+    <div class="lx-import-row">
+      <input id="lxImportUrl" type="url" placeholder="粘贴 LX 自定义源脚本 URL，例如 https://…/latest.js" />
+      <button class="btn btn-primary btn-sm" id="lxImportBtn" type="button">导入</button>
+    </div>
+    <div class="lx-example-row"><span>示例源：</span><button type="button" class="lx-link-btn" data-lx-example="-1">一键导入两个示例源</button><button type="button" class="lx-link-btn" data-lx-example="0">fish</button><button type="button" class="lx-link-btn" data-lx-example="1">溯音</button></div>
+    <p class="lx-footnote">LX 自定义源是第三方 JavaScript，会请求第三方接口；可在关闭总开关后完全停用。支持来自 inited 声明的 musicUrl / search / qualitys。</p>
+  </div>`;
+}
+
+/** Bind events for the LX settings card. */
+export function bindLxSettingsEvents(root, opts = {}) {
+  const card = root.querySelector('#lxSettingsCard');
+  if (!card) return;
+  const toast = opts.toast || (() => {});
+  const rerender = opts.rerender || (() => {});
+  const reload = () => { if (opts.rerender) opts.rerender(); };
+
+  card.querySelector('#lxGlobalToggle')?.addEventListener('change', async (e) => {
+    try { await api.lxSetEnabled(e.target.checked); toast(e.target.checked ? '已启用 LX 在线音源' : '已关闭 LX 在线音源', 'success'); reload(); }
+    catch (err) { toast(`LX 设置失败: ${err.message}`, 'error'); e.target.checked = !e.target.checked; }
+  });
+
+  const importUrl = async (url) => {
+    const clean = String(url || '').trim();
+    if (!clean) { toast('请先填写 LX 自定义源脚本 URL', 'error'); return; }
+    const btn = card.querySelector('#lxImportBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '导入并验证中…'; }
+    try { const res = await api.lxImportSource(clean); toast(`已导入 LX 音源: ${res.script?.name || '脚本'}`, 'success'); reload(); }
+    catch (err) { toast(`LX 源导入失败: ${err.message}`, 'error'); }
+    finally { if (btn) { btn.disabled = false; btn.textContent = '导入'; } }
+  };
+
+  card.querySelector('#lxImportBtn')?.addEventListener('click', () => importUrl(card.querySelector('#lxImportUrl')?.value));
+  card.querySelector('#lxImportUrl')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); importUrl(e.currentTarget.value); } });
+  card.querySelectorAll('[data-lx-example]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = btn.dataset.lxExample;
+      if (idx === '-1') {
+        for (const url of LX_EXAMPLES) {
+          try { await api.lxImportSource(url); } catch (err) { toast(`示例源导入失败: ${err.message}`, 'error'); }
+        }
+        toast('已导入两条示例 LX 音源', 'success'); reload(); return;
+      }
+      const url = LX_EXAMPLES[Number(idx)];
+      const input = card.querySelector('#lxImportUrl'); if (input) input.value = url;
+      await importUrl(url);
+    });
+  });
+
+  card.querySelectorAll('[data-lx-script-toggle]').forEach((btn) => btn.addEventListener('click', async () => {
+    const sc = (opts.scripts || []).find((s) => s.id === btn.dataset.lxScriptToggle);
+    try { await api.lxToggleSource(btn.dataset.lxScriptToggle, !(sc && sc.enabled)); reload(); }
+    catch (err) { toast(err.message, 'error'); }
+  }));
+  card.querySelectorAll('[data-lx-script-reload]').forEach((btn) => btn.addEventListener('click', async () => {
+    btn.disabled = true; btn.textContent = '重载中…';
+    try { await api.lxReloadSource(btn.dataset.lxScriptReload); toast('LX 源已重载', 'success'); reload(); }
+    catch (err) { toast(`重载失败: ${err.message}`, 'error'); btn.disabled = false; btn.textContent = '重载'; }
+  }));
+  card.querySelectorAll('[data-lx-script-delete]').forEach((btn) => btn.addEventListener('click', () => {
+    const sc = (opts.scripts || []).find((s) => s.id === btn.dataset.lxScriptDelete);
+    const doDelete = async () => { try { await api.lxDeleteSource(btn.dataset.lxScriptDelete); toast('LX 源已删除', 'success'); reload(); } catch (err) { toast(err.message, 'error'); } };
+    if (typeof opts.confirm === 'function') opts.confirm({ title: '删除 LX 音源', message: `确定删除「${sc?.name || '该脚本'}」吗？`, confirmText: '确认删除', danger: true, onConfirm: doDelete });
+    else doDelete();
+  }));
+}
+
+function parseIntervalMs(text) {
+  const m = String(text || '').match(/(\d{1,3}):(\d{2})/); if (!m) return 0;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export function lxHitToTrack(hit, resolved) {
+  const q = resolved.quality || '128k';
+  const lossless = /flac/i.test(q) || /hi|atmos|master/i.test(q);
+  return {
+    id: `lx:${hit.token}`,
+    title: hit.name || '未知歌曲',
+    artist: hit.singer || '未知艺人',
+    artistId: '', album: hit.albumName || '', albumId: '',
+    duration: parseIntervalMs(hit.interval),
+    suffix: lossless ? 'flac' : 'mp3', contentType: lossless ? 'audio/flac' : 'audio/mpeg',
+    hasCover: Boolean(hit.cover), cover: hit.cover || '',
+    sourceType: 'lx', sourceId: hit.scriptId, sourceName: hit.scriptName || 'LX',
+    lxToken: hit.token, lxQuality: q, lxStreamUrl: resolved.streamUrl,
+  };
+}
+
+/** Add the opt-in LX online search section below normal local search results. */
+export async function mountLxSearch(query, isStale, opts = {}) {
+  const q = String(query || '').trim();
+  if (!q) return;
+  let st; try { st = await api.lxStatus(); } catch { return; }
+  if (!st || !st.enabled) return;
+  if (isStale && isStale()) return;
+  const searchable = [];
+  for (const sc of (st.scripts || [])) { if (!sc.enabled) continue; for (const so of (sc.sources || [])) if ((so.actions || []).includes('search')) searchable.push({ sc, so }); }
+  if (!searchable.length) return;
+  const container = document.getElementById('viewContainer'); if (!container) return;
+  const sec = document.createElement('section'); sec.className = 'section-block lx-results-section'; sec.id = 'lxResultsSection';
+  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源 · LX</h2><span class="lx-results-sub">来自 LX 自定义源的在线结果，不写入本地曲库</span></div><div class="lx-quality-wrap"><label for="lxQualitySelect">音质</label><select id="lxQualitySelect"></select></div></div><div class="lx-results-body"><div class="lx-loading">正在查询 LX 在线音源…</div></div>`;
+  container.appendChild(sec);
+  const body = sec.querySelector('.lx-results-body');
+  const sel = sec.querySelector('#lxQualitySelect');
+  const quals = [...new Set(searchable.flatMap((x) => x.so.qualitys || []))];
+  const order = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'];
+  quals.sort((a, b) => { const ia = order.indexOf(a), ib = order.indexOf(b); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib); });
+  const savedQ = localStorage.getItem('openmusic_lx_quality') || '128k';
+  sel.innerHTML = quals.map((x) => `<option value="${esc(x)}" ${x === savedQ ? 'selected' : ''}>${esc(lxQualityLabel(x))}</option>`).join('');
+  sel.addEventListener('change', () => localStorage.setItem('openmusic_lx_quality', sel.value));
+
+  let res; try { res = await api.lxSearch(q, { limit: 20 }); } catch (err) { body.innerHTML = `<div class="lx-empty">LX 搜索失败：${esc(err.message)}</div>`; return; }
+  if (isStale && isStale()) return;
+  const hits = res.results || [];
+  if (!hits.length) {
+    body.innerHTML = `<div class="lx-empty">未找到 LX 在线结果${res.errors && res.errors.length ? ' · ' + esc(res.errors[0]).slice(0, 160) : ''}</div>`;
+    return;
+  }
+  const albums = new Map(); hits.forEach((h) => { const k = h.albumName || '未知专辑'; if (!albums.has(k)) albums.set(k, []); albums.get(k).push(h); });
+  const albumChips = [...albums.entries()].slice(0, 8).map(([name, list]) => `<button type="button" class="lx-album-chip" data-lx-album="${esc(name)}">${esc(name)} <span>${list.length}</span></button>`).join('');
+  const rowsHtml = (items) => items.map((h, i) => `<div class="lx-result-row" data-lx-token="${esc(h.token)}">
+      <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : '♪'}</div>
+      <div class="lx-result-main"><div class="lx-result-name">${esc(h.name)}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
+      <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(h.interval || '—')}</span>
+      <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button></div>
+    </div>`).join('');
+  body.innerHTML = `<div class="lx-album-strip"><span>专辑分组</span><button type="button" class="lx-album-chip active" data-lx-album="*">全部 ${hits.length}</button>${albumChips}</div><div class="lx-result-list">${rowsHtml(hits)}</div>${res.errors?.length ? `<div class="lx-errors">部分源失败：${esc(res.errors[0]).slice(0, 160)}</div>` : ''}`;
+
+  const allRows = hits;
+  body.querySelectorAll('[data-lx-album]').forEach((chip) => chip.addEventListener('click', () => {
+    body.querySelectorAll('[data-lx-album]').forEach((c) => c.classList.toggle('active', c === chip));
+    const key = chip.dataset.lxAlbum;
+    const filtered = key === '*' ? allRows : allRows.filter((h) => (h.albumName || '未知专辑') === key);
+    body.querySelector('.lx-result-list').innerHTML = rowsHtml(filtered);
+    bindRows();
+  }));
+
+  async function resolveHit(token, button) {
+    const prev = button.innerHTML; button.disabled = true; button.textContent = '解析中…';
+    try { const r = await api.lxResolve(token, sel.value); return r; }
+    catch (err) { opts.toast?.(`LX 解析失败: ${err.message}`, 'error'); return null; }
+    finally { button.disabled = false; button.innerHTML = prev; }
+  }
+  function bindRows() {
+    body.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
+      const hit = allRows.find((h) => h.token === btn.dataset.lxPlay); if (!hit) return;
+      const r = await resolveHit(hit.token, btn); if (!r) return;
+      if (r.quality && r.quality !== sel.value) opts.toast?.(`所选音质不可用，已回退为 ${lxQualityLabel(r.quality)}`, 'info');
+      opts.onPlay?.(hit, r);
+    }));
+    body.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
+      const hit = allRows.find((h) => h.token === btn.dataset.lxDownload); if (!hit) return;
+      const r = await resolveHit(hit.token, btn); if (!r) return;
+      const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
+      opts.toast?.('已开始下载 LX 在线歌曲', 'success');
+    }));
+  }
+  bindRows();
+}

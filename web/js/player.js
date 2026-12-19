@@ -334,7 +334,7 @@ export class Player {
     if (this.scrobbledTrackId !== track.id && Number.isFinite(dur) && dur > 5) {
       if (cur >= 30 || cur >= dur * 0.5) {
         this.scrobbledTrackId = track.id;
-        api.scrobble(track.id).catch(() => {});
+        if (track.sourceType !== 'lx') api.scrobble(track.id).catch(() => {});
       }
     }
 

@@ -1,0 +1,51 @@
+# LX 音乐源（可选在线源）
+
+Auralis 现在可以把 [lx-music-desktop](https://github.com/lyswhut/lx-music-desktop) 风格的「自定义源」JavaScript 脚本当成可选在线检索/解析源。
+
+## 配置入口
+
+`设置（右上角头像） → 音源与设置 → LX 音乐源`
+
+- 总开关：默认关闭；关闭时搜索页不会出现「在线音源 · LX」，现有界面完全不变
+- 脚本 URL 输入 + 导入；`示例源` 可一键导入：
+  - `https://raw.githubusercontent.com/pdone/lx-music-source/main/fish/latest.js`
+  - `https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js`
+- 已导入脚本卡片：名称、版本、描述、平台能力（播放/搜索）、音质清单、启用/停用、重载、删除
+- 状态存储：`DATA_DIR/lx/sources.json`，脚本原文：`DATA_DIR/lx/scripts/<id>.js`
+
+## 协议兼容
+
+Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿主 API：
+`globalThis.lx = { EVENT_NAMES, on, send, request, utils }`。
+
+- `inited` → 记录 `sources`：key / name / actions / qualitys / features / defaultQuality / supportSearchSuggestions
+- `request` → 调用脚本 handler `{source, action, info}`
+  - `action: 'musicUrl'` → 返回 URL（支持 `{url: ...}` 或字符串）
+  - `action: 'search'` → 返回数组 `[{name, singer, albumName, id, source, interval, meta}]`
+- 音质按 `inited` 的 `qualitys` 动态列出（不限于官方文档四档，suyin 的 hires/atmos/master 也支持）
+- 解析失败会按音质从高到低回退；返回结果中的实际 `quality` 会反馈给 UI
+- 支持 `showConfigView`：当前 Auralis 不弹脚本自定义配置窗口（suyin 的 QQ Key 使用脚本内置默认值）
+
+## API
+
+- `GET  /api/lx/status` → `{enabled, nodeAvailable, scripts}`
+- `POST /api/lx/toggle` → `{enabled:bool}`
+- `GET  /api/lx/sources` → state
+- `POST /api/lx/sources` → `{url}` 或 `{script}` 导入并 probe
+- `POST /api/lx/sources/{id}/reload | /toggle`，`DELETE /api/lx/sources/{id}`
+- `GET  /api/lx/search?q=周杰伦&limit=20` → `{results:[{token,name,singer,albumName,interval,source,sourceName,scriptId,scriptName,cover}],total,errors?}`
+- `POST /api/lx/resolve` `{token,quality}` → `{url,streamUrl,quality,scriptId,source}`；`streamUrl=/api/lx/stream?token=...`
+- `GET  /api/lx/stream?token=...` → 服务端代理远端音频（透传 `Range`），加 `&download=1` 触发附件下载
+
+## 搜索与专辑
+
+- 普通搜索仍先显示本地曲库结果；启用后，在页面底部 append「在线音源 · LX」区
+- 在线结果不写本地库；按 `albumName` 给「专辑分组」chips、按 `singer` 字串
+- LX 协议没有正式 album/searchAlbum action，所以「专辑」只是对 `search` 结果的 `albumName` 分组，不等于完整专辑曲目列表
+
+## 限制
+
+- `fish_music` 的 `inited` 只声明 `musicUrl`（无 `search`），只能作为 URL 解析源；当前能搜索的是 `溯音音源` 的 `kw`、`mg`
+- 两个脚本是第三方代码，会调用第三方接口；脚本在 Node VM 里运行（无 fs 访问，HTTP 只走 host 的 request），出问题可在设置页停用/删除
+- 解析出的 URL 会过期；当前成功结果缓存于内存（重启失效），流 token 30 分钟后过期，过期后重新搜索即可
+- Docker 镜像需 Node 18+：Dockerfile 已加 `apk add nodejs`（本地开发环境已有 node）
