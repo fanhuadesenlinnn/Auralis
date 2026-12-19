@@ -29,11 +29,13 @@ type LrcLibScraper struct {
 
 // NewLrcLibScraper constructs an LrcLibScraper with a bounded timeout.
 func NewLrcLibScraper(baseURL string) *LrcLibScraper {
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = "https://lrclib.net"
+	clean := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	clean = strings.TrimSuffix(clean, "/api/get")
+	if clean == "" {
+		clean = "https://lrclib.net"
 	}
 	return &LrcLibScraper{
-		BaseURL: strings.TrimRight(baseURL, "/"),
+		BaseURL: clean,
 		HTTPClient: &http.Client{
 			Timeout: 8 * time.Second,
 		},

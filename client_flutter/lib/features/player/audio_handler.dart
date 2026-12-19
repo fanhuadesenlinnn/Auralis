@@ -44,6 +44,19 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   int get currentIndex => _currentIndex;
   LyricsData get lyrics => _lyrics;
 
+  /// Keeps queued/current track models in sync after a star/unstar action.
+  void updateStarred(String trackId, bool starred) {
+    for (var i = 0; i < _tracks.length; i++) {
+      if (_tracks[i].id == trackId) {
+        _tracks[i] = _tracks[i].copyWith(starred: starred);
+      }
+    }
+    final cur = currentTrackNotifier.value;
+    if (cur != null && cur.id == trackId && cur.starred != starred) {
+      currentTrackNotifier.value = cur.copyWith(starred: starred);
+    }
+  }
+
   Future<void> _initSession() async {
     final session = await AudioSession.instance;
     await session.configure(const AudioSessionConfiguration.music());

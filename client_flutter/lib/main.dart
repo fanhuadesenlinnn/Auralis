@@ -63,8 +63,8 @@ class _OpenMusicAppState extends State<OpenMusicApp> {
         return MaterialApp(
           title: 'OpenMusic',
           debugShowCheckedModeBanner: false,
-          theme: AppleMusicTheme.light(),
-          darkTheme: AppleMusicTheme.dark(),
+          theme: AppleMusicTheme.light(accentStyle: widget.config.accentStyle),
+          darkTheme: AppleMusicTheme.dark(accentStyle: widget.config.accentStyle),
           themeMode: widget.config.darkMode ? ThemeMode.dark : ThemeMode.light,
           home: widget.config.credentials.isValid
               ? MainShell(
@@ -138,7 +138,7 @@ class _MainShellState extends State<MainShell> {
       ),
     ];
 
-    const titles = ['现在就听', '播放列表', '搜索', '设置'];
+    const titles = ['OpenMusic', '播放列表', '搜索', '设置'];
 
     return Scaffold(
       appBar: AppBar(title: Text(titles[_tabIndex])),

@@ -21,7 +21,7 @@ services:
       API_AUTH_ENABLED: "${API_AUTH_ENABLED:-false}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-*}"
       LYRICS_SCRAPER_ENABLED: "${LYRICS_SCRAPER_ENABLED:-true}"
-      LYRICS_SCRAPER_URL: "${LYRICS_SCRAPER_URL:-https://lrclib.net/api/get}"
+      LYRICS_SCRAPER_URL: "${LYRICS_SCRAPER_URL:-https://lrclib.net}"
       TZ: "${TZ:-Asia/Shanghai}"
     volumes:
       - ./music:/music:ro

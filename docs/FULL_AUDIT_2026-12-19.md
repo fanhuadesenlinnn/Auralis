@@ -85,3 +85,37 @@
 | Flutter 静态分析 | `flutter analyze` | **0 error**（仅 deprecation/style info） |
 | Flutter 单元测试 | `flutter test` | **通过** |
 | Web JS 语法 | `node --check web/js/*.js web/sw.js` | **通过** |
+
+---
+
+## 6. 第三轮全仓审计与整改回执（Spotify 融合与跨层缺陷清零）
+
+- **审计基线**：Git `126c16c`（`feat: OpenMusic v1.0.0 initial commit`）+ Apple Music / Spotify 视觉融合改造工作区
+- **覆盖率**：185 / 185 文件（184 个已追踪文件 + `web/js/color.js`，覆盖率 **100%**）
+
+### 整改回执（A3-01 → A3-10）
+
+| 编号 | 级别 | 修改文件 | 整改内容摘要 | 状态 |
+| --- | :---: | --- | --- | :---: |
+| A3-01 | P0 | `server/internal/lyrics/scraper.go`, `docker-compose.yml`, `.env.example` | `NewLrcLibScraper()` 剥离尾部 `/api/get` 后再拼接 `/api/get`，防止默认配置拼出 `/api/get/api/get` 404；同步将 `.env.example` 与 `docker-compose.yml` 默认值对齐为 `https://lrclib.net`。 | 已修复 |
+| A3-02 | P1 | `web/js/app.js` | 对齐后端 `connect/hub.go` 的 `positionMs`（毫秒）契约：`publishConnectState` 发送 `positionMs`，`onTransfer` 与 `onCommand(command_seek)` 优先按 `positionMs / 1000` 还原秒数并兼容 `positionSec` 回退。 | 已修复 |
+| A3-03 | P1 | `web/js/api.js`, `web/js/app.js` | 新增 `api.track(id)` 单曲接口，多端接管 `onTransfer` 改为按 `trackId` 精准拉取单曲，避免曲库超过 500 首时静默接管失败。 | 已修复 |
+| A3-04 | P1 | `server/internal/transcode/transcode.go` | `runFFmpegToResponse()` 在 `w.WriteHeader(http.StatusOK)` 提交响应头后返回 `nil`，避免流中断时调用方对已提交响应重复执行 `http.Error(..., 500)`。 | 已修复 |
+| A3-05 | P1 | `web/js/player.js` | 初始化 `this.deckBlobUrls = [null, null]`，引入 `setDeckUrl()` / `clearDeckUrl()` 统一管理双音频槽位 Blob URL 生命周期，并在切歌、预加载替换与 `startCrossfade` 结束时自动 `URL.revokeObjectURL()`，消除离线缓存播放的内存泄漏。 | 已修复 |
+| A3-06 | P1 | `server/internal/api/handlers.go` | `PUT /api/sources/{id}` 将 `Password` 改为 `*string`，仅在显式提供非空密码时更新，防止局部更新（改名/启停）静默清空已保存的 WebDAV 密码。 | 已修复 |
+| A3-07 | P1 | `Dockerfile` | 核验确认第 7 行已采用 `go mod download && CGO_ENABLED=0 GOOS=linux go build ...`，无需二次修改。 | 已核验无问题 |
+| A3-08 | P1 | `client_flutter/lib/core/storage/offline_cache_service.dart` | 离线缓存下载由全量内存缓冲 `http.get` 改造为 `http.Client` 流式分块写入 `IOSink`，增加 30 秒连接/流超时与写入期配额校验，失败自动清理半成品文件并关闭客户端。 | 已修复 |
+| A3-09 | P2 | `server/internal/connect/hub.go`, `server/internal/api/handlers.go` | `Hub` 新增 `AllowedOrigins` 与 `isOriginAllowed()`，在 `ServeWS` 握手前校验 `Origin`（不匹配返回 `403 Forbidden`），并在 `NewServer()` 中接入 `cfg.AllowedOrigins`。 | 已修复 |
+| A3-10 | P2 | `client_flutter/lib/shared/theme/apple_music_theme.dart`, `client_flutter/lib/features/player/player_widgets.dart`, `client_flutter/lib/features/library/library_screens.dart` | 全面替换 Flutter 客户端全部 10 处已弃用的 `.withOpacity(...)` 为 `.withValues(alpha: ...)`；`TrackListTile` 标题高亮改为 `ValueListenableBuilder<TrackModel?>` 监听 `currentTrackNotifier`，切歌自动响应。 | 已修复 |
+
+### 第三轮增量回归复审与零残留扫描结果
+
+| 验证项 | 检查方式 | 结果 |
+| --- | --- | :---: |
+| 100% 源码词法括号/字符串平衡校验 | Python 扫描 30 个 `.go`、8 个 `.js`、13 个 `.dart` 文件 | **通过**（0 错误） |
+| Go 导入完整性与单测契约兼容复审 | 静态扫描修改的 4 个 Go 文件并交叉核对 `transcode_test.go` / `scraper_test.go` / `hub_more_test.go` | **通过**（0 未使用导入、0 破坏性变更） |
+| Flutter `.withOpacity(` 零残留扫描 | 遍历 `client_flutter/lib/**/*.dart` | **通过**（0 处残留） |
+| LrcLib 双路径与 Blob URL 零残留扫描 | 检查 `.env.example`、`docker-compose.yml`、`web/js/player.js`、`web/js/app.js`、`web/js/connect.js` | **通过**（0 残留） |
+| Web 前端 DOM ID 一致性 / 字号 / 原生弹窗扫描 | 校验 `web/index.html`、`web/js/*.js`、`web/styles.css` | **通过**（0 缺失 ID、0 `<12px` 字号、0 原生弹窗） |
+| Go / Flutter / Docker 构建机回归命令 | `cd server && go test -race ./... && go vet ./...` / `cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机仅安装 `python3`，未安装 `go`/`flutter`/`docker`/`node`） |
+

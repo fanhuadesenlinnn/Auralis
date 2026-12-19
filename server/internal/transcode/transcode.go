@@ -121,13 +121,9 @@ func runFFmpegToResponse(ctx context.Context, w http.ResponseWriter, ffmpegPath 
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 
-	_, copyErr := io.Copy(w, stdout)
-	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		return nil // Client disconnected / cancelled cleanly
-	}
-	if copyErr != nil {
-		return copyErr
-	}
-	return waitErr
+	_, _ = io.Copy(w, stdout)
+	_ = cmd.Wait()
+	// Headers and 200 status are already committed; returning an error here
+	// would cause callers to call http.Error(w, ..., 500) on a committed stream.
+	return nil
 }

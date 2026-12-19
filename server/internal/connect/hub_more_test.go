@@ -111,6 +111,31 @@ func readEnvelope(t *testing.T, r net.Conn) Envelope {
 	return env
 }
 
+func TestHubOriginAllowList(t *testing.T) {
+	h := NewHub()
+	if !h.isOriginAllowed("https://app.example.com") {
+		t.Error("wildcard default should allow any origin")
+	}
+	h.AllowedOrigins = "https://app.example.com/, http://localhost:8080"
+	if !h.isOriginAllowed("https://app.example.com") || !h.isOriginAllowed("http://localhost:8080") {
+		t.Error("listed origins should be allowed")
+	}
+	if h.isOriginAllowed("https://evil.example.com") {
+		t.Error("unlisted origin should be rejected")
+	}
+
+	// Handshake from a disallowed origin is refused with 403.
+	req := httptest.NewRequest(http.MethodGet, "/api/ws/connect", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	rec := httptest.NewRecorder()
+	h.ServeWS(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("disallowed origin status = %d, want 403", rec.Code)
+	}
+}
+
 func TestHubServeWSValidation(t *testing.T) {
 	h := NewHub()
 	rec := httptest.NewRecorder()

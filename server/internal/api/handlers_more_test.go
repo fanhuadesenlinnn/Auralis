@@ -284,7 +284,7 @@ func TestPlaylistLifecycle(t *testing.T) {
 }
 
 func TestSourcesCRUDAndConnectivityTest(t *testing.T) {
-	mux, _, tmp := newTestAPI(t)
+	mux, st, tmp := newTestAPI(t)
 
 	// Invalid creations.
 	if rec := doJSON(t, mux, http.MethodPost, "/api/sources", "{bad", "", ""); rec.Code != http.StatusBadRequest {
@@ -337,6 +337,18 @@ func TestSourcesCRUDAndConnectivityTest(t *testing.T) {
 	rec = doJSON(t, mux, http.MethodPut, "/api/sources/"+dav.ID, `{"username":"bob"}`, "", "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"username":"bob"`) {
 		t.Fatalf("username update = %d %s", rec.Code, rec.Body.String())
+	}
+	// Partial updates (and explicit empty password) must keep the stored secret.
+	_ = doJSON(t, mux, http.MethodPut, "/api/sources/"+dav.ID, `{"name":"NAS v3","password":""}`, "", "")
+	stored, _ := st.GetSource(dav.ID)
+	if stored.Password != "topsecret" {
+		t.Fatalf("partial update cleared password: %q", stored.Password)
+	}
+	// Explicit non-empty password replaces the stored secret.
+	_ = doJSON(t, mux, http.MethodPut, "/api/sources/"+dav.ID, `{"password":"newsecret"}`, "", "")
+	stored, _ = st.GetSource(dav.ID)
+	if stored.Password != "newsecret" {
+		t.Fatalf("password update failed: %q", stored.Password)
 	}
 	if rec := doJSON(t, mux, http.MethodPut, "/api/sources/"+dav.ID, `{"url":"ftp://bad"}`, "", ""); rec.Code != http.StatusBadRequest {
 		t.Errorf("invalid url update = %d, want 400", rec.Code)

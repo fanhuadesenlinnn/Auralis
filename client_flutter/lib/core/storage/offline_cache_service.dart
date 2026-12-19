@@ -54,15 +54,42 @@ class OfflineCacheService extends ChangeNotifier {
     }
 
     final url = client.streamUrl(track.id, quality: quality);
-    final res = await http.get(Uri.parse(url));
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw HttpException('下载失败: HTTP ${res.statusCode}');
-    }
-
     final dir = await _cacheDir();
     final ext = track.suffix.isNotEmpty ? track.suffix : 'audio';
     final file = File('${dir.path}/${track.id}.$ext');
-    await file.writeAsBytes(res.bodyBytes, flush: true);
+
+    final httpClient = http.Client();
+    IOSink? sink;
+    try {
+      final req = http.Request('GET', Uri.parse(url));
+      final res = await httpClient
+          .send(req)
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw HttpException('下载失败: HTTP ${res.statusCode}');
+      }
+
+      sink = file.openWrite();
+      var written = 0;
+      await for (final chunk in res.stream.timeout(const Duration(seconds: 30))) {
+        written += chunk.length;
+        if (_totalBytes + written > quotaBytes) {
+          throw StateError('超出离线缓存配额 ($quotaMB MB)，请先清理部分缓存');
+        }
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+    } catch (_) {
+      await sink?.close();
+      if (await file.exists()) {
+        await file.delete();
+      }
+      rethrow;
+    } finally {
+      httpClient.close();
+    }
 
     await refreshIndex();
     return file;

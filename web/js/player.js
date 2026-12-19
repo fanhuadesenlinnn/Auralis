@@ -29,7 +29,7 @@ export class Player {
     this.preloadedTrackId = null;
     this.crossfading = false;
     this.scrobbledTrackId = null;
-    this.objectUrls = new Map();
+    this.deckBlobUrls = [null, null];
 
     // Web Audio API graph for ReplayGain (initialized lazily on user gesture)
     this.audioCtx = null;
@@ -156,6 +156,24 @@ export class Player {
     return api.streamUrl(track.id, this.quality);
   }
 
+  setDeckUrl(deckIdx, url) {
+    const prev = this.deckBlobUrls[deckIdx];
+    if (prev && prev.startsWith('blob:') && prev !== url) {
+      URL.revokeObjectURL(prev);
+    }
+    this.deckBlobUrls[deckIdx] = url && url.startsWith('blob:') ? url : null;
+    this.decks[deckIdx].src = url;
+  }
+
+  clearDeckUrl(deckIdx) {
+    const prev = this.deckBlobUrls[deckIdx];
+    if (prev && prev.startsWith('blob:')) {
+      URL.revokeObjectURL(prev);
+    }
+    this.deckBlobUrls[deckIdx] = null;
+    this.decks[deckIdx].removeAttribute('src');
+  }
+
   async preloadNext() {
     if (!this.gapless && this.crossfadeSec <= 0) return;
     const nextIdx = this.peekNextIndex();
@@ -166,7 +184,7 @@ export class Player {
     const standbyIdx = 1 - this.activeDeckIdx;
     const standby = this.decks[standbyIdx];
     const url = await this.resolveUrl(nextTrack);
-    standby.src = url;
+    this.setDeckUrl(standbyIdx, url);
     standby.load();
     this.preloadedTrackId = nextTrack.id;
   }
@@ -182,6 +200,7 @@ export class Player {
     this.crossfading = false;
 
     if (usePreloadedStandby && this.preloadedTrackId === track.id) {
+      const oldIdx = this.activeDeckIdx;
       const oldAudio = this.audio;
       this.activeDeckIdx = 1 - this.activeDeckIdx;
       this.audio = this.decks[this.activeDeckIdx];
@@ -189,19 +208,21 @@ export class Player {
 
       oldAudio.pause();
       oldAudio.currentTime = 0;
+      this.clearDeckUrl(oldIdx);
       this.audio.volume = this.muted ? 0 : this.volume;
       this.applyReplayGain(this.activeDeckIdx, track);
       this.audio.play().catch((err) => {
         this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
       });
     } else {
-      const standby = this.decks[1 - this.activeDeckIdx];
+      const standbyIdx = 1 - this.activeDeckIdx;
+      const standby = this.decks[standbyIdx];
       standby.pause();
-      standby.removeAttribute('src');
+      this.clearDeckUrl(standbyIdx);
       this.preloadedTrackId = null;
 
       const url = await this.resolveUrl(track);
-      this.audio.src = url;
+      this.setDeckUrl(this.activeDeckIdx, url);
       this.audio.volume = this.muted ? 0 : this.volume;
       this.applyReplayGain(this.activeDeckIdx, track);
       this.audio.play().catch((err) => {
@@ -247,6 +268,7 @@ export class Player {
   startCrossfade(nextIdx, durationSec) {
     this.crossfading = true;
     const nextTrack = this.queue[nextIdx];
+    const outgoingIdx = this.activeDeckIdx;
     const outgoing = this.audio;
     const incomingIdx = 1 - this.activeDeckIdx;
     const incoming = this.decks[incomingIdx];
@@ -279,6 +301,7 @@ export class Player {
         outgoing.pause();
         outgoing.currentTime = 0;
         outgoing.volume = targetVol;
+        this.clearDeckUrl(outgoingIdx);
         this.crossfading = false;
       }
     }, stepMs);

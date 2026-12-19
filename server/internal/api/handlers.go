@@ -49,12 +49,14 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 	if cfg.LyricsScraperEnabled {
 		scr = lyrics.NewLrcLibScraper(cfg.LyricsScraperURL)
 	}
+	hub := connect.NewHub()
+	hub.AllowedOrigins = cfg.AllowedOrigins
 	return &Server{
 		Cfg:     cfg,
 		Store:   st,
 		WebDAV:  dav,
 		Scraper: scr,
-		Hub:     connect.NewHub(),
+		Hub:     hub,
 	}
 }
 
@@ -1005,7 +1007,7 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			Path     string  `json:"path"`
 			URL      string  `json:"url"`
 			Username *string `json:"username"`
-			Password string  `json:"password"`
+			Password *string `json:"password"`
 			Enabled  *bool   `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1028,7 +1030,9 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 		if req.Username != nil {
 			existing.Username = strings.TrimSpace(*req.Username)
 		}
-		existing.Password = req.Password
+		if req.Password != nil && *req.Password != "" {
+			existing.Password = *req.Password
+		}
 		if req.Enabled != nil {
 			existing.Enabled = *req.Enabled
 		}

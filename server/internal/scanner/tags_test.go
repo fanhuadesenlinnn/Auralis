@@ -158,7 +158,7 @@ func TestFLACMetadataAndCover(t *testing.T) {
 	}
 	streamInfo := make([]byte, 34)
 	streamInfo[10], streamInfo[11], streamInfo[12] = 0x0A, 0xC4, 0x40 // sample rate 44100
-	binary.BigEndian.PutUint32(streamInfo[14:18], 441000)            // 10 seconds
+	binary.BigEndian.PutUint32(streamInfo[14:18], 441000)             // 10 seconds
 
 	vc := buildVorbisComment("openmusic-test", []string{
 		"TITLE=FLAC Song",
@@ -226,7 +226,7 @@ func TestFLACMetadataAndCover(t *testing.T) {
 func TestReadAudioMetadataUnsupportedAndHelpers(t *testing.T) {
 	dir := t.TempDir()
 	for name, content := range map[string][]byte{
-		"empty.mp3": nil,
+		"empty.mp3":  nil,
 		"short.flac": []byte("fLa"),
 		"junk.m4a":   []byte("not an mp4"),
 		"random.ogg": []byte("OggS"),

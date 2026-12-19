@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { applyAmbientColor, defaultAccentRGB, extractCoverColor } from './color.js';
 import { ConnectClient } from './connect.js';
 import { findActiveLyricIndex, formatTime } from './lrc.js';
 import { OfflineCacheManager } from './offline.js';
@@ -8,6 +9,7 @@ const offline = new OfflineCacheManager();
 
 const state = {
   view: 'home',
+  homeFilter: 'all', // all | smart | albums | tracks | starred
   search: '',
   playlists: [],
   smartPlaylists: [],
@@ -16,7 +18,7 @@ const state = {
   connectOnline: false,
   lyrics: { synced: false, raw: '', lines: [], source: '' },
   activeLyricIdx: -1,
-  drawerTab: 'lyrics',
+  drawerTab: 'now',
   isSeeking: false,
   tracksCache: [],
   tracksTotal: 0,
@@ -32,16 +34,20 @@ const els = {
   mobileSearchInput: $('mobileSearchInput'),
   quickScanBtn: $('quickScanBtn'),
   newPlaylistBtn: $('newPlaylistBtn'),
+  accentToggle: $('accentToggle'),
+  accentLabel: $('accentLabel'),
   themeToggle: $('themeToggle'),
   themeLabel: $('themeLabel'),
   toast: $('toast'),
   sideDrawer: $('sideDrawer'),
   closeDrawerBtn: $('closeDrawerBtn'),
+  drawerNow: $('drawerNow'),
   drawerLyrics: $('drawerLyrics'),
   drawerQueue: $('drawerQueue'),
   playerCover: $('playerCover'),
   playerTitle: $('playerTitle'),
   playerArtist: $('playerArtist'),
+  playerStarBtn: $('playerStarBtn'),
   shuffleBtn: $('shuffleBtn'),
   prevBtn: $('prevBtn'),
   playPauseBtn: $('playPauseBtn'),
@@ -53,23 +59,53 @@ const els = {
   seekBar: $('seekBar'),
   volumeBar: $('volumeBar'),
   muteBtn: $('muteBtn'),
+  nowPlayingToggleBtn: $('nowPlayingToggleBtn'),
   lyricsToggleBtn: $('lyricsToggleBtn'),
   queueToggleBtn: $('queueToggleBtn'),
+  connectToggleBtn: $('connectToggleBtn'),
+  connectPopover: $('connectPopover'),
+  connectPopoverList: $('connectPopoverList'),
+  connectStatusDot: $('connectStatusDot'),
   modalBackdrop: $('modalBackdrop'),
   modalCard: $('modalCard'),
 };
 
 let lastPublishAt = 0;
 
+function updateRangeFill(inputEl, ratio) {
+  if (!inputEl) return;
+  const pct = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100));
+  inputEl.style.setProperty('--progress', `${pct.toFixed(2)}%`);
+}
+
+function getTimeGreeting() {
+  const h = new Date().getHours();
+  if (h < 6) return '夜深了，听点音乐';
+  if (h < 12) return '早上好';
+  if (h < 18) return '下午好';
+  return '晚上好';
+}
+
+async function applyAmbientFromCover(coverUrl) {
+  const rgb = await extractCoverColor(coverUrl);
+  applyAmbientColor(rgb);
+}
+
 const player = new Player($('audioEl'), {
   resolveUrl: (track, quality) => offline.resolvePlaybackUrl(track, quality),
   onTrackChange: (track) => {
     els.playerTitle.textContent = track.title;
     els.playerArtist.textContent = `${track.artist} · ${track.album}`;
-    els.playerCover.src = api.coverUrl(track.id);
+    const cover = api.coverUrl(track.id);
+    els.playerCover.src = cover;
+    syncPlayerStarBtn();
     loadLyrics(track.id);
+    renderNowPlaying();
     highlightPlayingRows();
     publishConnectState(true);
+    if (state.view === 'home') {
+      applyAmbientFromCover(cover);
+    }
   },
   onStateChange: (playing) => {
     els.playIcon.innerHTML = playing
@@ -81,34 +117,42 @@ const player = new Player($('audioEl'), {
     els.currentTime.textContent = formatTime(cur);
     els.durationTime.textContent = formatTime(dur);
     if (!state.isSeeking && Number.isFinite(dur) && dur > 0) {
-      els.seekBar.value = Math.round((cur / dur) * 1000);
+      const ratio = cur / dur;
+      els.seekBar.value = Math.round(ratio * 1000);
+      updateRangeFill(els.seekBar, ratio);
     }
     syncLyricsHighlight(cur * 1000);
     publishConnectState(false);
   },
-  onQueueChange: (queue, idx) => renderQueue(queue, idx),
+  onQueueChange: (queue, idx) => {
+    renderQueue(queue, idx);
+    renderNowPlaying();
+  },
   onError: (msg) => showToast(msg, 'error'),
 });
 
 const connect = new ConnectClient({
   onConnectionChange: (online) => {
     state.connectOnline = online;
+    renderConnectPopover();
     if (state.view === 'settings') renderConnectPanel();
   },
   onDevicesChange: (devices) => {
     state.connectDevices = devices || [];
+    renderConnectPopover();
     if (state.view === 'settings') renderConnectPanel();
   },
   onTransfer: async (targetDeviceId, remoteState) => {
     if (targetDeviceId === connect.deviceId && remoteState?.trackId) {
       try {
-        const res = await api.tracks({ limit: 500 });
-        const list = res.tracks || [];
-        const idx = list.findIndex((t) => t.id === remoteState.trackId);
-        if (idx >= 0) {
-          player.playQueue(list, idx);
-          if (remoteState.positionSec > 1) {
-            setTimeout(() => player.seekSeconds(remoteState.positionSec), 350);
+        const track = await api.track(remoteState.trackId);
+        if (track?.id) {
+          player.playQueue([track], 0);
+          const targetSec = typeof remoteState.positionMs === 'number'
+            ? remoteState.positionMs / 1000
+            : (remoteState.positionSec || 0);
+          if (targetSec > 1) {
+            setTimeout(() => player.seekSeconds(targetSec), 350);
           }
           showToast('已接管多端播放', 'success');
         }
@@ -119,6 +163,7 @@ const connect = new ConnectClient({
       player.audio.pause();
       showToast('播放已切换至其他设备');
     }
+    renderConnectPopover();
     if (state.view === 'settings') renderConnectPanel();
   },
   onCommand: (msg) => {
@@ -127,8 +172,11 @@ const connect = new ConnectClient({
     if (msg.type === 'command_pause') player.audio.pause();
     if (msg.type === 'command_next') player.next();
     if (msg.type === 'command_prev') player.prev();
-    if (msg.type === 'command_seek' && typeof msg.positionSec === 'number') {
-      player.seekSeconds(msg.positionSec);
+    if (msg.type === 'command_seek') {
+      const sec = typeof msg.positionMs === 'number' ? msg.positionMs / 1000 : msg.positionSec;
+      if (typeof sec === 'number' && Number.isFinite(sec)) {
+        player.seekSeconds(sec);
+      }
     }
   },
 });
@@ -144,8 +192,7 @@ function publishConnectState(force) {
     trackId: cur.id,
     title: cur.title,
     artist: cur.artist,
-    positionSec: Number.isFinite(player.audio.currentTime) ? player.audio.currentTime : 0,
-    durationSec: Number.isFinite(player.audio.duration) ? player.audio.duration : 0,
+    positionMs: Number.isFinite(player.audio.currentTime) ? Math.round(player.audio.currentTime * 1000) : 0,
     playing: !player.audio.paused,
   });
 }
@@ -183,14 +230,176 @@ function applyTheme(theme) {
   els.themeLabel.textContent = theme === 'dark' ? '浅色模式' : '深色模式';
 }
 
+function initAccent() {
+  const saved = localStorage.getItem('openmusic-accent') || 'apple';
+  applyAccent(saved);
+}
+
+function applyAccent(accent) {
+  const normalized = accent === 'spotify' ? 'spotify' : 'apple';
+  document.documentElement.setAttribute('data-accent', normalized);
+  localStorage.setItem('openmusic-accent', normalized);
+  els.accentLabel.textContent = normalized === 'spotify' ? 'Apple 绯红' : 'Spotify 翡翠绿';
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute('content', normalized === 'spotify' ? '#1db954' : '#fa243c');
+  }
+  const cur = player.currentTrack();
+  if (cur) applyAmbientFromCover(api.coverUrl(cur.id));
+  else applyAmbientColor(defaultAccentRGB());
+}
+
 function openDrawer(tab) {
   state.drawerTab = tab;
   els.sideDrawer.classList.remove('hidden');
   document.querySelectorAll('.drawer-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.drawer === tab);
   });
+  els.drawerNow.classList.toggle('hidden', tab !== 'now');
   els.drawerLyrics.classList.toggle('hidden', tab !== 'lyrics');
   els.drawerQueue.classList.toggle('hidden', tab !== 'queue');
+  els.nowPlayingToggleBtn.classList.toggle('active', tab === 'now');
+  els.lyricsToggleBtn.classList.toggle('active', tab === 'lyrics');
+  els.queueToggleBtn.classList.toggle('active', tab === 'queue');
+  if (tab === 'now') renderNowPlaying();
+}
+
+function closeDrawer() {
+  els.sideDrawer.classList.add('hidden');
+  els.nowPlayingToggleBtn.classList.remove('active');
+  els.lyricsToggleBtn.classList.remove('active');
+  els.queueToggleBtn.classList.remove('active');
+}
+
+function syncPlayerStarBtn() {
+  const cur = player.currentTrack();
+  if (!cur) {
+    els.playerStarBtn.textContent = '♡';
+    els.playerStarBtn.classList.remove('active');
+    return;
+  }
+  const starred = state.starredIds.has(cur.id);
+  els.playerStarBtn.textContent = starred ? '♥' : '♡';
+  els.playerStarBtn.classList.toggle('active', starred);
+}
+
+async function toggleStarTrack(trackId) {
+  if (!trackId) return false;
+  const starred = state.starredIds.has(trackId);
+  if (starred) {
+    await api.unstarTrack(trackId);
+    state.starredIds.delete(trackId);
+    showToast('已取消收藏');
+  } else {
+    await api.starTrack(trackId);
+    state.starredIds.add(trackId);
+    showToast('已加入收藏', 'success');
+  }
+  syncPlayerStarBtn();
+  renderNowPlaying();
+  document.querySelectorAll(`[data-star-id="${CSS.escape(trackId)}"]`).forEach((btn) => {
+    const nowStarred = state.starredIds.has(trackId);
+    btn.textContent = nowStarred ? '♥' : '♡';
+    btn.classList.toggle('active', nowStarred);
+  });
+  return !starred;
+}
+
+function renderNowPlaying() {
+  const cur = player.currentTrack();
+  if (!cur) {
+    els.drawerNow.innerHTML = `<div class="empty-state" style="padding:28px 16px"><p style="margin:0">选择一首歌曲后，这里会展示正在播放与下一首预告</p></div>`;
+    return;
+  }
+  const isStarred = state.starredIds.has(cur.id);
+  const isCached = offline.isCached(cur.id);
+  const nextIdx = player.peekNextIndex();
+  const nextTrack = nextIdx >= 0 ? player.queue[nextIdx] : null;
+
+  els.drawerNow.innerHTML = `
+    <img class="now-cover" src="${api.coverUrl(cur.id)}" alt="" />
+    <div class="now-header-row">
+      <div style="min-width:0">
+        <h3 class="now-title">${escapeHtml(cur.title)}</h3>
+        <p class="now-sub">${escapeHtml(cur.artist)} · ${escapeHtml(cur.album)}</p>
+      </div>
+      <div style="display:flex;gap:4px;flex-shrink:0">
+        <button class="icon-btn ${isStarred ? 'active' : ''}" id="nowStarBtn" title="${isStarred ? '取消收藏' : '收藏'}">${isStarred ? '♥' : '♡'}</button>
+        <button class="icon-btn ${isCached ? 'active' : ''}" id="nowCacheBtn" title="${isCached ? '移除离线缓存' : '离线缓存'}">${isCached ? '✓' : '↓'}</button>
+      </div>
+    </div>
+    <div class="now-badges">
+      <span class="badge">${escapeHtml(cur.suffix || 'audio')}</span>
+      <span class="badge">${player.quality === 'original' ? '原声直出' : escapeHtml(player.quality)}</span>
+      ${player.replayGainMode !== 'off' ? `<span class="badge badge-accent">ReplayGain: ${escapeHtml(player.replayGainMode)}</span>` : ''}
+    </div>
+    ${
+      nextTrack
+        ? `<div class="next-up-card">
+            <div class="next-up-label">下一首播放</div>
+            <div class="queue-item" id="nowNextUpItem" style="padding:4px 0">
+              <img class="queue-thumb" src="${api.coverUrl(nextTrack.id)}" alt="" />
+              <div class="queue-meta">
+                <div class="queue-title">${escapeHtml(nextTrack.title)}</div>
+                <div class="queue-sub">${escapeHtml(nextTrack.artist)}</div>
+              </div>
+            </div>
+          </div>`
+        : ''
+    }
+  `;
+
+  $('nowStarBtn')?.addEventListener('click', () => {
+    toggleStarTrack(cur.id).catch((err) => showToast(`操作失败: ${err.message}`, 'error'));
+  });
+  $('nowCacheBtn')?.addEventListener('click', async () => {
+    try {
+      if (offline.isCached(cur.id)) {
+        await offline.removeTrack(cur.id);
+        showToast('已移除离线缓存');
+      } else {
+        await offline.cacheTrack(cur, player.quality);
+        showToast(`已离线缓存「${cur.title}」`, 'success');
+      }
+      renderNowPlaying();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  $('nowNextUpItem')?.addEventListener('click', () => player.next());
+}
+
+function renderConnectPopover() {
+  if (!els.connectPopoverList) return;
+  els.connectStatusDot.textContent = state.connectOnline ? '在线' : '重连中';
+  const hasOthers = state.connectDevices.some((d) => d.deviceId !== connect.deviceId);
+  els.connectToggleBtn.classList.toggle('active', hasOthers || !els.connectPopover.classList.contains('hidden'));
+
+  if (!state.connectDevices.length) {
+    els.connectPopoverList.innerHTML = `<div class="source-meta" style="padding:8px 4px">${state.connectOnline ? '当前仅此设备在线，打开其他浏览器或 Flutter 客户端即可实时发现。' : '正在连接 WebSocket…'}</div>`;
+    return;
+  }
+
+  els.connectPopoverList.innerHTML = state.connectDevices
+    .map(
+      (dev) => `
+      <button class="connect-dev-btn ${dev.active ? 'active' : ''}" data-pop-transfer="${escapeHtml(dev.deviceId)}" type="button">
+        <div style="min-width:0">
+          <div class="source-name" style="font-size:13px">${escapeHtml(dev.name)}</div>
+          <div class="source-meta">${dev.deviceId === connect.deviceId ? '当前设备' : escapeHtml(dev.platform || 'client')}${dev.active ? ' · 正在播放' : ''}</div>
+        </div>
+        <span class="badge ${dev.active ? 'badge-accent' : ''}">${dev.active ? '主控' : '切换'}</span>
+      </button>`
+    )
+    .join('');
+
+  els.connectPopoverList.querySelectorAll('[data-pop-transfer]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      connect.transferTo(btn.dataset.popTransfer);
+      els.connectPopover.classList.add('hidden');
+      showToast('已发送播放接管指令', 'success');
+    });
+  });
 }
 
 async function loadLyrics(trackId, scrape = false) {
@@ -297,6 +506,7 @@ async function refreshStarredIds() {
   try {
     const res = await api.starred();
     state.starredIds = new Set((res.tracks || []).map((t) => t.id));
+    syncPlayerStarBtn();
   } catch {
     // ignore
   }
@@ -343,44 +553,67 @@ async function navigate(view, params = {}) {
 }
 
 async function renderHome() {
-  els.viewTitle.textContent = '现在就听';
-  const [health, albumsRes, tracksRes, smartRes] = await Promise.all([
+  els.viewTitle.textContent = getTimeGreeting();
+  const [health, albumsRes, tracksRes, smartRes, starredRes] = await Promise.all([
     api.health(),
     api.albums({ sort: 'newest' }),
     api.tracks({ sort: 'newest', limit: 12 }),
     api.smartPlaylists().catch(() => ({ playlists: [] })),
+    api.starred().catch(() => ({ tracks: [] })),
   ]);
   const albums = (albumsRes.albums || []).slice(0, 8);
   const tracks = tracksRes.tracks || [];
+  const starredTracks = starredRes.tracks || [];
   state.smartPlaylists = smartRes.playlists || [];
 
+  // Build Spotify 2x3 Quick-Access Grid items (Smart Playlists + Recent Albums)
+  const quickItems = [];
+  for (const sp of state.smartPlaylists) {
+    const cover = sp.tracks?.[0] ? api.coverUrl(sp.tracks[0].id) : '/icons/icon.svg';
+    quickItems.push({
+      kind: 'smart',
+      id: sp.id,
+      title: sp.name,
+      sub: `${(sp.tracks || []).length} 首曲目`,
+      cover,
+      tracks: sp.tracks || [],
+    });
+  }
+  for (const al of albums) {
+    if (quickItems.length >= 6) break;
+    quickItems.push({
+      kind: 'album',
+      id: al.id,
+      title: al.name,
+      sub: al.artist,
+      cover: api.coverUrl(al.coverId || al.id),
+    });
+  }
+
+  const cur = player.currentTrack();
+  if (cur) {
+    applyAmbientFromCover(api.coverUrl(cur.id));
+  } else if (quickItems[0]) {
+    applyAmbientFromCover(quickItems[0].cover);
+  } else {
+    applyAmbientColor(defaultAccentRGB());
+  }
+
+  const f = state.homeFilter;
+  const showQuick = f === 'all' || f === 'smart';
+  const showAlbums = f === 'all' || f === 'albums';
+  const showTracks = f === 'all' || f === 'tracks';
+  const showStarred = f === 'starred';
+
   els.viewContainer.innerHTML = `
-    <div class="stats-grid">
-      <div class="stat-card"><div class="stat-value">${health.trackCount}</div><div class="stat-label">曲目总数</div></div>
-      <div class="stat-card"><div class="stat-value">${health.albumCount}</div><div class="stat-label">专辑数量</div></div>
-      <div class="stat-card"><div class="stat-value">${health.artistCount}</div><div class="stat-label">艺人数量</div></div>
-      <div class="stat-card"><div class="stat-value">${health.sourceCount}</div><div class="stat-label">音源连接</div></div>
+    <div class="filter-pills">
+      <button class="filter-pill ${f === 'all' ? 'active' : ''}" data-home-filter="all">全部</button>
+      <button class="filter-pill ${f === 'smart' ? 'active' : ''}" data-home-filter="smart">智能推荐</button>
+      <button class="filter-pill ${f === 'albums' ? 'active' : ''}" data-home-filter="albums">最近专辑</button>
+      <button class="filter-pill ${f === 'tracks' ? 'active' : ''}" data-home-filter="tracks">最新曲目</button>
+      <button class="filter-pill ${f === 'starred' ? 'active' : ''}" data-home-filter="starred">我的收藏 (${starredTracks.length})</button>
     </div>
-    ${
-      state.smartPlaylists.length
-        ? `<div class="section-block">
-            <div class="section-header">
-              <h2 class="section-title">智能推荐</h2>
-            </div>
-            <div class="stats-grid">
-              ${state.smartPlaylists
-                .map(
-                  (sp) => `
-                <div class="stat-card" style="cursor:pointer" data-smart-id="${escapeHtml(sp.id)}">
-                  <div class="album-title" style="margin-bottom:4px">${escapeHtml(sp.name)}</div>
-                  <div class="stat-label">${escapeHtml(sp.description)} · ${(sp.tracks || []).length} 首</div>
-                </div>`
-                )
-                .join('')}
-            </div>
-          </div>`
-        : ''
-    }
+
     ${
       tracks.length === 0
         ? `<div class="empty-state">
@@ -392,33 +625,111 @@ async function renderHome() {
             </div>
           </div>`
         : `
-          <div class="section-block">
-            <div class="section-header">
-              <h2 class="section-title">最近添加专辑</h2>
-              <button class="link-btn" id="seeAllAlbumsBtn">查看全部</button>
-            </div>
-            ${buildAlbumGridHTML(albums)}
-          </div>
-          <div class="section-block">
-            <div class="section-header">
-              <h2 class="section-title">最新曲目</h2>
-              <button class="link-btn" id="seeAllTracksBtn">查看全部</button>
-            </div>
-            ${buildTrackTableHTML(tracks)}
+          ${
+            showQuick && quickItems.length
+              ? `<div class="quick-grid">
+                  ${quickItems
+                    .map(
+                      (item, idx) => `
+                    <div class="quick-card" data-quick-idx="${idx}">
+                      <img class="quick-thumb" src="${item.cover}" alt="" loading="lazy" />
+                      <div class="quick-meta">
+                        <div class="quick-title">${escapeHtml(item.title)}</div>
+                        <div class="quick-sub">${escapeHtml(item.sub)}</div>
+                      </div>
+                      <button class="quick-play-btn" data-quick-play="${idx}" title="立即播放" type="button">
+                        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+                      </button>
+                    </div>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+          ${
+            showStarred
+              ? `<div class="section-block">
+                  <div class="section-header">
+                    <h2 class="section-title">我的收藏</h2>
+                    ${starredTracks.length ? `<button class="btn btn-primary btn-sm" id="playStarredHomeBtn">播放全部</button>` : ''}
+                  </div>
+                  ${starredTracks.length ? buildTrackTableHTML(starredTracks) : `<div class="empty-state"><p style="margin:0">还没有收藏歌曲，点击任意歌曲行的「♡」即可加入。</p></div>`}
+                </div>`
+              : ''
+          }
+          ${
+            showAlbums
+              ? `<div class="section-block">
+                  <div class="section-header">
+                    <h2 class="section-title">最近添加专辑</h2>
+                    <button class="link-btn" id="seeAllAlbumsBtn">查看全部</button>
+                  </div>
+                  ${buildAlbumGridHTML(albums)}
+                </div>`
+              : ''
+          }
+          ${
+            showTracks
+              ? `<div class="section-block">
+                  <div class="section-header">
+                    <h2 class="section-title">最新曲目</h2>
+                    <button class="link-btn" id="seeAllTracksBtn">查看全部</button>
+                  </div>
+                  ${buildTrackTableHTML(tracks)}
+                </div>`
+              : ''
+          }
+          <div class="stats-grid">
+            <div class="stat-card"><div class="stat-value">${health.trackCount}</div><div class="stat-label">曲目总数</div></div>
+            <div class="stat-card"><div class="stat-value">${health.albumCount}</div><div class="stat-label">专辑数量</div></div>
+            <div class="stat-card"><div class="stat-value">${health.artistCount}</div><div class="stat-label">艺人数量</div></div>
+            <div class="stat-card"><div class="stat-value">${health.sourceCount}</div><div class="stat-label">音源连接</div></div>
           </div>
         `
     }
   `;
 
+  els.viewContainer.querySelectorAll('[data-home-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.homeFilter = btn.dataset.homeFilter;
+      renderHome();
+    });
+  });
+
+  els.viewContainer.querySelectorAll('[data-quick-idx]').forEach((card) => {
+    const item = quickItems[Number(card.dataset.quickIdx)];
+    if (!item) return;
+    card.addEventListener('mouseenter', () => applyAmbientFromCover(item.cover));
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('[data-quick-play]')) return;
+      if (item.kind === 'smart') navigate('smart-playlist', { id: item.id });
+      else navigate('album', { id: item.id });
+    });
+  });
+
+  els.viewContainer.querySelectorAll('[data-quick-play]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const item = quickItems[Number(btn.dataset.quickPlay)];
+      if (!item) return;
+      if (item.kind === 'smart') {
+        if (item.tracks?.length) player.playQueue(item.tracks, 0);
+        else showToast('该推荐歌单暂无曲目');
+      } else {
+        const res = await api.album(item.id);
+        if (res.tracks?.length) player.playQueue(res.tracks, 0);
+      }
+    });
+  });
+
   $('emptyScanBtn')?.addEventListener('click', triggerScan);
   $('emptySettingsBtn')?.addEventListener('click', () => navigate('settings'));
   $('seeAllAlbumsBtn')?.addEventListener('click', () => navigate('albums'));
   $('seeAllTracksBtn')?.addEventListener('click', () => navigate('tracks'));
-  els.viewContainer.querySelectorAll('[data-smart-id]').forEach((card) => {
-    card.addEventListener('click', () => navigate('smart-playlist', { id: card.dataset.smartId }));
-  });
+  $('playStarredHomeBtn')?.addEventListener('click', () => player.playQueue(starredTracks, 0));
+
   bindAlbumCards(albums);
-  bindTrackRows(tracks);
+  bindTrackRows(showStarred ? starredTracks : tracks);
 }
 
 async function renderSmartPlaylistDetail(id) {
@@ -429,10 +740,12 @@ async function renderSmartPlaylistDetail(id) {
   const sp = state.smartPlaylists.find((p) => p.id === id);
   if (!sp) return navigate('home');
   const tracks = sp.tracks || [];
+  const cover = tracks[0] ? api.coverUrl(tracks[0].id) : '/icons/icon.svg';
+  applyAmbientFromCover(cover);
   els.viewTitle.textContent = sp.name;
   els.viewContainer.innerHTML = `
     <div class="detail-hero">
-      <img src="${tracks[0] ? api.coverUrl(tracks[0].id) : '/icons/icon.svg'}" alt="" class="detail-cover" />
+      <img src="${cover}" alt="" class="detail-cover" />
       <div class="detail-meta">
         <h2>${escapeHtml(sp.name)}</h2>
         <p>${escapeHtml(sp.description)} · ${tracks.length} 首曲目</p>
@@ -451,6 +764,7 @@ async function renderSmartPlaylistDetail(id) {
 
 async function renderAlbums() {
   els.viewTitle.textContent = '专辑';
+  applyAmbientColor(defaultAccentRGB());
   const res = await api.albums({ sort: 'name' });
   const albums = res.albums || [];
   els.viewContainer.innerHTML = albums.length
@@ -462,10 +776,12 @@ async function renderAlbums() {
 async function renderAlbumDetail(id) {
   const res = await api.album(id);
   const { album, tracks } = res;
+  const cover = api.coverUrl(album.coverId || album.id);
+  applyAmbientFromCover(cover);
   els.viewTitle.textContent = album.name;
   els.viewContainer.innerHTML = `
     <div class="detail-hero">
-      <img src="${api.coverUrl(album.coverId || album.id)}" alt="" class="detail-cover" />
+      <img src="${cover}" alt="" class="detail-cover" />
       <div class="detail-meta">
         <h2>${escapeHtml(album.name)}</h2>
         <p>${escapeHtml(album.artist)}${album.year ? ` · ${album.year}` : ''} · ${tracks.length} 首曲目</p>
@@ -488,6 +804,7 @@ async function renderAlbumDetail(id) {
 
 async function renderArtists() {
   els.viewTitle.textContent = '艺人';
+  applyAmbientColor(defaultAccentRGB());
   const res = await api.artists();
   const artists = res.artists || [];
   els.viewContainer.innerHTML = artists.length
@@ -512,10 +829,12 @@ async function renderArtists() {
 async function renderArtistDetail(id) {
   const res = await api.artist(id);
   const { artist, albums, tracks } = res;
+  const cover = api.coverUrl(artist.coverId || artist.id);
+  applyAmbientFromCover(cover);
   els.viewTitle.textContent = artist.name;
   els.viewContainer.innerHTML = `
     <div class="detail-hero">
-      <img src="${api.coverUrl(artist.coverId || artist.id)}" alt="" class="detail-cover" style="border-radius:50%" />
+      <img src="${cover}" alt="" class="detail-cover" style="border-radius:50%" />
       <div class="detail-meta">
         <h2>${escapeHtml(artist.name)}</h2>
         <p>${artist.albumCount} 张专辑 · ${artist.trackCount} 首曲目</p>
@@ -540,6 +859,7 @@ async function renderArtistDetail(id) {
 
 async function renderTracks(append = false) {
   els.viewTitle.textContent = '歌曲';
+  if (!append) applyAmbientColor(defaultAccentRGB());
   const pageSize = 200;
   const offset = append ? state.tracksCache.length : 0;
   const res = await api.tracks({ sort: 'title', limit: pageSize, offset });
@@ -564,6 +884,7 @@ async function renderTracks(append = false) {
 
 async function renderPlaylistsView() {
   els.viewTitle.textContent = '播放列表';
+  applyAmbientColor(defaultAccentRGB());
   await refreshSidebarPlaylists();
   els.viewContainer.innerHTML = `
     <div style="margin-bottom:16px">
@@ -597,10 +918,12 @@ async function renderPlaylistsView() {
 async function renderPlaylistDetail(id) {
   const res = await api.playlist(id);
   const { playlist, tracks } = res;
+  const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg';
+  applyAmbientFromCover(cover);
   els.viewTitle.textContent = playlist.name;
   els.viewContainer.innerHTML = `
     <div class="detail-hero">
-      <img src="${playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg'}" alt="" class="detail-cover" />
+      <img src="${cover}" alt="" class="detail-cover" />
       <div class="detail-meta">
         <h2>${escapeHtml(playlist.name)}</h2>
         <p>${escapeHtml(playlist.description || '自定义播放列表')} · ${tracks.length} 首曲目</p>
@@ -632,6 +955,7 @@ async function renderPlaylistDetail(id) {
 
 async function renderSearch(q) {
   els.viewTitle.textContent = `搜索：${q}`;
+  applyAmbientColor(defaultAccentRGB());
   const [albumsRes, tracksRes] = await Promise.all([
     api.albums({ q }),
     api.tracks({ q, limit: 100 }),
@@ -683,6 +1007,7 @@ function renderConnectPanel() {
 
 async function renderSettings() {
   els.viewTitle.textContent = '音源与设置';
+  applyAmbientColor(defaultAccentRGB());
   const [sourcesRes, subInfo, usersRes] = await Promise.all([
     api.sources(),
     api.subsonicInfo(),
@@ -691,9 +1016,24 @@ async function renderSettings() {
   const sources = sourcesRes.sources || [];
   const users = usersRes.users || [];
   const cachedTracks = offline.listCached();
+  const curAccent = document.documentElement.getAttribute('data-accent') || 'apple';
 
   els.viewContainer.innerHTML = `
     <div class="settings-grid">
+      <div class="panel-card">
+        <h3>外观与视觉风味</h3>
+        <p class="panel-desc">融合 Apple Music 毛玻璃质感与 Spotify 动态环境光，可自由切换强调色。</p>
+        <div class="form-grid">
+          <div class="field">
+            <label>视觉强调色</label>
+            <select id="settingAccent">
+              <option value="apple" ${curAccent === 'apple' ? 'selected' : ''}>Apple 绯红 (#FA243C)</option>
+              <option value="spotify" ${curAccent === 'spotify' ? 'selected' : ''}>Spotify 翡翠绿 (#1DB954)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
       <div class="panel-card">
         <h3>播放与转码设置</h3>
         <p class="panel-desc">支持 FFmpeg 实时转码、双缓冲无缝切歌（Gapless）、平滑淡入淡出（Crossfade）及 Web Audio ReplayGain 响度均衡。</p>
@@ -731,7 +1071,7 @@ async function renderSettings() {
 
       <div class="panel-card">
         <h3>多端连接与投送 (Connect)</h3>
-        <p class="panel-desc">通过 WebSocket 实时发现同一服务端下的 Web / 移动端设备，随时切换播放接管。</p>
+        <p class="panel-desc">通过 WebSocket 实时发现同一服务端下的 Web / 移动端设备，随时切换播放接管（也可在底部播放栏右侧一键弹出）。</p>
         <div id="connectDevicesList"></div>
       </div>
 
@@ -792,7 +1132,7 @@ async function renderSettings() {
             </div>
             <div class="field">
               <label>WebDAV 地址</label>
-              <input name="url" type="url" required placeholder="http://192.168.1.10:5244/dav/music" />
+              <input name="url" type="url" required placeholder="http://localhost:5244/dav/music" />
             </div>
             <div class="field">
               <label>用户名（可选）</label>
@@ -872,12 +1212,19 @@ async function renderSettings() {
 
   renderConnectPanel();
 
+  $('settingAccent')?.addEventListener('change', (e) => {
+    applyAccent(e.target.value);
+    showToast(e.target.value === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
+  });
+
   $('settingQuality')?.addEventListener('change', (e) => {
     player.setQuality(e.target.value);
+    renderNowPlaying();
     showToast('已更新串流音质，将在下一首生效', 'success');
   });
   $('settingReplayGain')?.addEventListener('change', (e) => {
     player.setReplayGainMode(e.target.value);
+    renderNowPlaying();
     showToast('已更新 ReplayGain 模式', 'success');
   });
   $('settingGapless')?.addEventListener('change', (e) => {
@@ -1014,7 +1361,7 @@ function buildAlbumGridHTML(albums) {
         <div class="album-cover-wrap">
           <img src="${api.coverUrl(al.coverId || al.id)}" alt="" loading="lazy" />
           <button class="card-play-overlay" data-play-album="${escapeHtml(al.id)}" title="播放专辑" type="button">
-            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+            <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
           </button>
         </div>
         <div class="album-title">${escapeHtml(al.name)}</div>
@@ -1029,7 +1376,7 @@ function buildTrackTableHTML(tracks, opts = {}) {
   return `<table class="track-table">
     <thead>
       <tr>
-        <th style="width:42px">#</th>
+        <th style="width:42px;text-align:center">#</th>
         <th>歌曲</th>
         <th>专辑</th>
         <th>格式</th>
@@ -1043,7 +1390,11 @@ function buildTrackTableHTML(tracks, opts = {}) {
           const isCached = offline.isCached(tr.id);
           return `
         <tr class="track-row" data-track-idx="${idx}" data-track-id="${escapeHtml(tr.id)}">
-          <td style="color:var(--text-tertiary)">${tr.trackNumber || idx + 1}</td>
+          <td class="track-idx-cell">
+            <span class="track-num">${tr.trackNumber || idx + 1}</span>
+            <span class="track-hover-play" aria-hidden="true">▶</span>
+            <span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span></span>
+          </td>
           <td>
             <div class="track-cell-main">
               <img src="${api.coverUrl(tr.id)}" alt="" class="track-thumb" loading="lazy" />
@@ -1098,22 +1449,8 @@ function bindTrackRows(tracks, opts = {}) {
   els.viewContainer.querySelectorAll('[data-star-id]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const id = btn.dataset.starId;
-      const starred = state.starredIds.has(id);
       try {
-        if (starred) {
-          await api.unstarTrack(id);
-          state.starredIds.delete(id);
-          btn.textContent = '♡';
-          btn.classList.remove('active');
-          showToast('已取消收藏');
-        } else {
-          await api.starTrack(id);
-          state.starredIds.add(id);
-          btn.textContent = '♥';
-          btn.classList.add('active');
-          showToast('已加入收藏', 'success');
-        }
+        await toggleStarTrack(btn.dataset.starId);
       } catch (err) {
         showToast(`操作失败: ${err.message}`, 'error');
       }
@@ -1129,6 +1466,7 @@ function bindTrackRows(tracks, opts = {}) {
         btn.textContent = '↓';
         btn.classList.remove('active');
         showToast('已移除离线缓存');
+        renderNowPlaying();
         return;
       }
       btn.disabled = true;
@@ -1138,6 +1476,7 @@ function bindTrackRows(tracks, opts = {}) {
         btn.textContent = '✓';
         btn.classList.add('active');
         showToast(`已离线缓存「${tr.title}」`, 'success');
+        renderNowPlaying();
       } catch (err) {
         btn.textContent = '↓';
         showToast(err.message, 'error');
@@ -1298,6 +1637,18 @@ function bindEvents() {
     const cur = document.documentElement.getAttribute('data-theme');
     applyTheme(cur === 'dark' ? 'light' : 'dark');
   });
+  els.accentToggle.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-accent');
+    const next = cur === 'spotify' ? 'apple' : 'spotify';
+    applyAccent(next);
+    showToast(next === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
+  });
+
+  els.playerCover.addEventListener('click', () => openDrawer('now'));
+  els.playerStarBtn.addEventListener('click', () => {
+    const cur = player.currentTrack();
+    if (cur) toggleStarTrack(cur.id).catch((err) => showToast(err.message, 'error'));
+  });
 
   els.playPauseBtn.addEventListener('click', () => player.togglePlay());
   els.prevBtn.addEventListener('click', () => player.prev());
@@ -1317,38 +1668,55 @@ function bindEvents() {
   els.seekBar.addEventListener('pointercancel', () => { state.isSeeking = false; });
   els.seekBar.addEventListener('change', (e) => {
     state.isSeeking = false;
-    player.seekRatio(Number(e.target.value) / 1000);
+    const ratio = Number(e.target.value) / 1000;
+    updateRangeFill(els.seekBar, ratio);
+    player.seekRatio(ratio);
   });
   els.seekBar.addEventListener('input', (e) => {
+    const ratio = Number(e.target.value) / 1000;
+    updateRangeFill(els.seekBar, ratio);
     if (!state.isSeeking) {
-      player.seekRatio(Number(e.target.value) / 1000);
+      player.seekRatio(ratio);
     }
   });
   els.volumeBar.addEventListener('input', (e) => {
-    player.setVolume(Number(e.target.value));
+    const v = Number(e.target.value);
+    updateRangeFill(els.volumeBar, v);
+    player.setVolume(v);
   });
   els.muteBtn.addEventListener('click', () => {
     const muted = player.toggleMute();
     els.muteBtn.classList.toggle('active', muted);
+    updateRangeFill(els.volumeBar, muted ? 0 : player.volume);
   });
 
+  els.nowPlayingToggleBtn.addEventListener('click', () => {
+    if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'now') closeDrawer();
+    else openDrawer('now');
+  });
   els.lyricsToggleBtn.addEventListener('click', () => {
-    if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'lyrics') {
-      els.sideDrawer.classList.add('hidden');
-    } else {
-      openDrawer('lyrics');
-    }
+    if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'lyrics') closeDrawer();
+    else openDrawer('lyrics');
   });
   els.queueToggleBtn.addEventListener('click', () => {
-    if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'queue') {
-      els.sideDrawer.classList.add('hidden');
-    } else {
-      openDrawer('queue');
-    }
+    if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'queue') closeDrawer();
+    else openDrawer('queue');
   });
-  els.closeDrawerBtn.addEventListener('click', () => els.sideDrawer.classList.add('hidden'));
+  els.closeDrawerBtn.addEventListener('click', closeDrawer);
   document.querySelectorAll('.drawer-tab').forEach((btn) => {
     btn.addEventListener('click', () => openDrawer(btn.dataset.drawer));
+  });
+
+  els.connectToggleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    els.connectPopover.classList.toggle('hidden');
+    renderConnectPopover();
+  });
+  document.addEventListener('click', (e) => {
+    if (!els.connectPopover.classList.contains('hidden') && !e.target.closest('#connectPopover') && !e.target.closest('#connectToggleBtn')) {
+      els.connectPopover.classList.add('hidden');
+      renderConnectPopover();
+    }
   });
 
   els.modalBackdrop.addEventListener('click', (e) => {
@@ -1366,8 +1734,11 @@ function bindEvents() {
 
 async function boot() {
   initTheme();
+  initAccent();
+  updateRangeFill(els.volumeBar, player.volume);
   bindEvents();
   connect.connect();
+  renderConnectPopover();
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }

@@ -46,6 +46,26 @@ class SettingsScreen extends StatelessWidget {
               child: Column(
                 children: [
                   ListTile(
+                    title: const Text('视觉强调色'),
+                    subtitle: const Text('Apple Music 绯红 / Spotify 翡翠绿'),
+                    trailing: DropdownButton<String>(
+                      value: config.accentStyle,
+                      underline: const SizedBox.shrink(),
+                      items: const [
+                        DropdownMenuItem(value: 'apple', child: Text('Apple 绯红')),
+                        DropdownMenuItem(value: 'spotify', child: Text('Spotify 翡翠绿')),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) config.setAccentStyle(v);
+                      },
+                    ),
+                  ),
+                  SwitchListTile(
+                    title: const Text('深色外观'),
+                    value: config.darkMode,
+                    onChanged: config.setDarkMode,
+                  ),
+                  ListTile(
                     title: const Text('串流音质 / FFmpeg 转码'),
                     subtitle: const Text('移动网络建议选择 Opus 128 kbps 节省流量'),
                     trailing: DropdownButton<String>(
@@ -61,11 +81,6 @@ class SettingsScreen extends StatelessWidget {
                         if (v != null) config.setStreamQuality(v);
                       },
                     ),
-                  ),
-                  SwitchListTile(
-                    title: const Text('深色外观'),
-                    value: config.darkMode,
-                    onChanged: config.setDarkMode,
                   ),
                 ],
               ),

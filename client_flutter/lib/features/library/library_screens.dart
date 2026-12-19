@@ -4,7 +4,16 @@ import '../../core/config/app_config.dart';
 import '../../core/models/media_models.dart';
 import '../../core/network/subsonic_client.dart';
 import '../../core/storage/offline_cache_service.dart';
+import '../../shared/theme/apple_music_theme.dart';
 import '../player/audio_handler.dart';
+
+String _timeGreeting() {
+  final hour = DateTime.now().hour;
+  if (hour < 6) return '夜深了，听点音乐';
+  if (hour < 12) return '早上好';
+  if (hour < 18) return '下午好';
+  return '晚上好';
+}
 
 class LibraryHomeScreen extends StatefulWidget {
   final SubsonicClient client;
@@ -27,6 +36,7 @@ class LibraryHomeScreen extends StatefulWidget {
 class _LibraryHomeScreenState extends State<LibraryHomeScreen> {
   List<AlbumModel> _albums = [];
   List<TrackModel> _starred = [];
+  String _filter = 'all'; // all | starred | albums
   bool _loading = true;
   String? _error;
 
@@ -58,6 +68,20 @@ class _LibraryHomeScreenState extends State<LibraryHomeScreen> {
     }
   }
 
+  Future<void> _playAlbum(AlbumModel album) async {
+    try {
+      final (_, tracks) = await widget.client.getAlbum(album.id);
+      if (tracks.isNotEmpty) {
+        await widget.handler.playTracks(tracks, 0);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('播放专辑失败: $e')));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) return const Center(child: CircularProgressIndicator());
@@ -74,87 +98,254 @@ class _LibraryHomeScreenState extends State<LibraryHomeScreen> {
       );
     }
 
-    return RefreshIndicator(
-      onRefresh: _load,
-      child: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          if (_starred.isNotEmpty) ...[
-            Text('我的收藏 (${_starred.length})',
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
-            const SizedBox(height: 8),
-            ..._starred.take(5).toList().asMap().entries.map((entry) {
-              final tr = entry.value;
-              return TrackListTile(
-                track: tr,
-                client: widget.client,
-                offlineCache: widget.offlineCache,
-                config: widget.config,
-                onTap: () => widget.handler.playTracks(_starred, entry.key),
-              );
-            }),
-            const SizedBox(height: 20),
-          ],
-          Text('最近添加专辑',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
-          const SizedBox(height: 12),
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 190,
-              childAspectRatio: 0.78,
-              crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
+    final quickAlbums = _albums.take(_starred.isNotEmpty ? 5 : 6).toList();
+
+    return Container(
+      decoration: BoxDecoration(
+        gradient: AppleMusicTheme.ambientHeaderGradient(context),
+      ),
+      child: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          children: [
+            Text(
+              _timeGreeting(),
+              style: Theme.of(context)
+                  .textTheme
+                  .headlineSmall
+                  ?.copyWith(fontWeight: FontWeight.w800),
             ),
-            itemCount: _albums.length,
-            itemBuilder: (context, idx) {
-              final album = _albums[idx];
-              return InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () {
-                  Navigator.of(context).push(MaterialPageRoute(
-                    builder: (_) => AlbumDetailScreen(
-                      albumId: album.id,
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              children: [
+                ChoiceChip(
+                  label: const Text('全部'),
+                  selected: _filter == 'all',
+                  onSelected: (_) => setState(() => _filter = 'all'),
+                ),
+                ChoiceChip(
+                  label: Text('我的收藏 (${_starred.length})'),
+                  selected: _filter == 'starred',
+                  onSelected: (_) => setState(() => _filter = 'starred'),
+                ),
+                ChoiceChip(
+                  label: const Text('最近专辑'),
+                  selected: _filter == 'albums',
+                  onSelected: (_) => setState(() => _filter = 'albums'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            if (_filter == 'all' && (_starred.isNotEmpty || quickAlbums.isNotEmpty)) ...[
+              GridView.count(
+                crossAxisCount: MediaQuery.of(context).size.width > 720 ? 3 : 2,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 3.1,
+                children: [
+                  if (_starred.isNotEmpty)
+                    _QuickAccessCard(
+                      title: '我的收藏',
+                      imageUrl: widget.client.coverArtUrl(_starred.first.coverArtId, size: 120),
+                      onTap: () => setState(() => _filter = 'starred'),
+                      onPlay: () => widget.handler.playTracks(_starred, 0),
+                    ),
+                  ...quickAlbums.map((al) => _QuickAccessCard(
+                        title: al.name,
+                        imageUrl: widget.client.coverArtUrl(al.coverArtId, size: 120),
+                        onTap: () {
+                          Navigator.of(context).push(MaterialPageRoute(
+                            builder: (_) => AlbumDetailScreen(
+                              albumId: al.id,
+                              client: widget.client,
+                              handler: widget.handler,
+                              offlineCache: widget.offlineCache,
+                              config: widget.config,
+                            ),
+                          ));
+                        },
+                        onPlay: () => _playAlbum(al),
+                      )),
+                ],
+              ),
+              const SizedBox(height: 22),
+            ],
+            if (_filter == 'starred') ...[
+              Text('我的收藏 (${_starred.length})',
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              if (_starred.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 32),
+                  child: Center(child: Text('暂无收藏歌曲')),
+                )
+              else
+                ..._starred.asMap().entries.map((entry) => TrackListTile(
+                      track: entry.value,
                       client: widget.client,
                       handler: widget.handler,
                       offlineCache: widget.offlineCache,
                       config: widget.config,
-                    ),
-                  ));
-                },
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Image.network(
-                          widget.client.coverArtUrl(album.coverArtId, size: 300),
-                          width: double.infinity,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => Container(
-                            color: Theme.of(context).cardColor,
-                            child: const Center(child: Icon(Icons.album_rounded, size: 48)),
+                      onTap: () => widget.handler.playTracks(_starred, entry.key),
+                    )),
+            ],
+            if (_filter == 'all' || _filter == 'albums') ...[
+              Text('最近添加专辑',
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: 196,
+                  childAspectRatio: 0.76,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                ),
+                itemCount: _albums.length,
+                itemBuilder: (context, idx) {
+                  final album = _albums[idx];
+                  return Card(
+                    elevation: 0,
+                    color: Theme.of(context).cardColor.withValues(alpha: 0.72),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () {
+                        Navigator.of(context).push(MaterialPageRoute(
+                          builder: (_) => AlbumDetailScreen(
+                            albumId: album.id,
+                            client: widget.client,
+                            handler: widget.handler,
+                            offlineCache: widget.offlineCache,
+                            config: widget.config,
                           ),
+                        ));
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Stack(
+                                children: [
+                                  Positioned.fill(
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(10),
+                                      child: Image.network(
+                                        widget.client.coverArtUrl(album.coverArtId, size: 300),
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, __, ___) => Container(
+                                          color: Theme.of(context).colorScheme.surface,
+                                          child: const Center(
+                                              child: Icon(Icons.album_rounded, size: 48)),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    right: 8,
+                                    bottom: 8,
+                                    child: Material(
+                                      color: Theme.of(context).colorScheme.primary,
+                                      shape: const CircleBorder(),
+                                      elevation: 4,
+                                      child: InkWell(
+                                        customBorder: const CircleBorder(),
+                                        onTap: () => _playAlbum(album),
+                                        child: const Padding(
+                                          padding: EdgeInsets.all(7),
+                                          child: Icon(Icons.play_arrow_rounded,
+                                              color: Colors.white, size: 20),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(album.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontWeight: FontWeight.w700)),
+                            Text(album.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall),
+                          ],
                         ),
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    Text(album.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w600)),
-                    Text(album.artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall),
-                  ],
-                ),
-              );
-            },
-          ),
-        ],
+                  );
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickAccessCard extends StatelessWidget {
+  final String title;
+  final String imageUrl;
+  final VoidCallback onTap;
+  final VoidCallback onPlay;
+
+  const _QuickAccessCard({
+    required this.title,
+    required this.imageUrl,
+    required this.onTap,
+    required this.onPlay,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Theme.of(context).cardColor.withValues(alpha: 0.85),
+      borderRadius: BorderRadius.circular(10),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Row(
+          children: [
+            AspectRatio(
+              aspectRatio: 1,
+              child: Image.network(
+                imageUrl,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => const Icon(Icons.music_note_rounded),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+              ),
+            ),
+            IconButton(
+              icon: Icon(Icons.play_circle_fill_rounded,
+                  color: Theme.of(context).colorScheme.primary),
+              onPressed: onPlay,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -211,56 +402,63 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
       appBar: AppBar(title: Text(_album?.name ?? '专辑')),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                if (_album != null)
-                  Row(
-                    children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(14),
-                        child: Image.network(
-                          widget.client.coverArtUrl(_album!.coverArtId, size: 300),
-                          width: 112,
-                          height: 112,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => const Icon(Icons.album_rounded, size: 80),
+          : Container(
+              decoration: BoxDecoration(
+                gradient: AppleMusicTheme.ambientHeaderGradient(context),
+              ),
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  if (_album != null)
+                    Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(14),
+                          child: Image.network(
+                            widget.client.coverArtUrl(_album!.coverArtId, size: 300),
+                            width: 116,
+                            height: 116,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) =>
+                                const Icon(Icons.album_rounded, size: 80),
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 16),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(_album!.name,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .titleLarge
-                                    ?.copyWith(fontWeight: FontWeight.bold)),
-                            const SizedBox(height: 4),
-                            Text('${_album!.artist} · ${_tracks.length} 首曲目'),
-                            const SizedBox(height: 10),
-                            FilledButton.icon(
-                              onPressed: _tracks.isEmpty
-                                  ? null
-                                  : () => widget.handler.playTracks(_tracks, 0),
-                              icon: const Icon(Icons.play_arrow_rounded),
-                              label: const Text('播放全部'),
-                            ),
-                          ],
+                        const SizedBox(width: 16),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(_album!.name,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleLarge
+                                      ?.copyWith(fontWeight: FontWeight.w800)),
+                              const SizedBox(height: 4),
+                              Text('${_album!.artist} · ${_tracks.length} 首曲目'),
+                              const SizedBox(height: 12),
+                              FilledButton.icon(
+                                onPressed: _tracks.isEmpty
+                                    ? null
+                                    : () => widget.handler.playTracks(_tracks, 0),
+                                icon: const Icon(Icons.play_arrow_rounded),
+                                label: const Text('播放全部'),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                const SizedBox(height: 16),
-                ..._tracks.asMap().entries.map((entry) => TrackListTile(
-                      track: entry.value,
-                      client: widget.client,
-                      offlineCache: widget.offlineCache,
-                      config: widget.config,
-                      onTap: () => widget.handler.playTracks(_tracks, entry.key),
-                    )),
-              ],
+                      ],
+                    ),
+                  const SizedBox(height: 18),
+                  ..._tracks.asMap().entries.map((entry) => TrackListTile(
+                        track: entry.value,
+                        client: widget.client,
+                        handler: widget.handler,
+                        offlineCache: widget.offlineCache,
+                        config: widget.config,
+                        onTap: () => widget.handler.playTracks(_tracks, entry.key),
+                      )),
+                ],
+              ),
             ),
     );
   }
@@ -321,9 +519,13 @@ class _SearchScreenState extends State<SearchScreen> {
             textInputAction: TextInputAction.search,
             onSubmitted: _doSearch,
             decoration: InputDecoration(
-              hintText: '搜索歌曲、艺人、专辑…',
+              hintText: '想听点什么？搜索歌曲、艺人、专辑…',
               prefixIcon: const Icon(Icons.search_rounded),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+              filled: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(999),
+                borderSide: BorderSide.none,
+              ),
             ),
           ),
         ),
@@ -334,6 +536,7 @@ class _SearchScreenState extends State<SearchScreen> {
             itemBuilder: (_, idx) => TrackListTile(
               track: _songs[idx],
               client: widget.client,
+              handler: widget.handler,
               offlineCache: widget.offlineCache,
               config: widget.config,
               onTap: () => widget.handler.playTracks(_songs, idx),
@@ -397,8 +600,9 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
           final pl = _playlists[idx];
           return ListTile(
             leading: const Icon(Icons.queue_music_rounded),
-            title: Text(pl.name),
+            title: Text(pl.name, style: const TextStyle(fontWeight: FontWeight.w600)),
             subtitle: Text('${pl.songCount} 首曲目'),
+            trailing: const Icon(Icons.play_arrow_rounded),
             onTap: () async {
               final (_, tracks) = await widget.client.getPlaylist(pl.id);
               if (tracks.isNotEmpty) {
@@ -415,6 +619,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
 class TrackListTile extends StatefulWidget {
   final TrackModel track;
   final SubsonicClient client;
+  final OpenMusicAudioHandler? handler;
   final OfflineCacheService offlineCache;
   final AppConfig config;
   final VoidCallback onTap;
@@ -423,6 +628,7 @@ class TrackListTile extends StatefulWidget {
     super.key,
     required this.track,
     required this.client,
+    this.handler,
     required this.offlineCache,
     required this.config,
     required this.onTap,
@@ -434,10 +640,54 @@ class TrackListTile extends StatefulWidget {
 
 class _TrackListTileState extends State<TrackListTile> {
   bool _downloading = false;
+  late bool _starred;
+
+  @override
+  void initState() {
+    super.initState();
+    _starred = widget.track.starred;
+  }
+
+  @override
+  void didUpdateWidget(covariant TrackListTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.track.id != widget.track.id ||
+        oldWidget.track.starred != widget.track.starred) {
+      _starred = widget.track.starred;
+    }
+  }
+
+  Future<void> _toggleStar() async {
+    final next = !_starred;
+    setState(() => _starred = next);
+    try {
+      if (next) {
+        await widget.client.star(widget.track.id);
+      } else {
+        await widget.client.unstar(widget.track.id);
+      }
+      widget.handler?.updateStarred(widget.track.id, next);
+    } catch (_) {
+      if (mounted) setState(() => _starred = !next);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final cached = widget.offlineCache.isCached(widget.track.id);
+    final accent = Theme.of(context).colorScheme.primary;
+    final handler = widget.handler;
+
+    Widget buildTitle(bool isPlaying) => Text(
+          widget.track.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            color: isPlaying ? accent : null,
+          ),
+        );
+
     return ListTile(
       onTap: widget.onTap,
       leading: ClipRRect(
@@ -450,43 +700,68 @@ class _TrackListTileState extends State<TrackListTile> {
           errorBuilder: (_, __, ___) => const Icon(Icons.music_note_rounded),
         ),
       ),
-      title: Text(widget.track.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text('${widget.track.artist} · ${widget.track.album}',
-          maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: IconButton(
-        icon: _downloading
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : Icon(cached ? Icons.download_done_rounded : Icons.download_rounded),
-        tooltip: cached ? '移除离线缓存' : '缓存离线播放',
-        onPressed: _downloading
-            ? null
-            : () async {
-                if (cached) {
-                  await widget.offlineCache.removeTrack(widget.track.id);
-                  if (mounted) setState(() {});
-                  return;
-                }
-                setState(() => _downloading = true);
-                try {
-                  await widget.offlineCache.downloadTrack(
-                    client: widget.client,
-                    track: widget.track,
-                    quality: widget.config.streamQuality,
-                    quotaMB: widget.config.cacheQuotaMB,
-                  );
-                } catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text('缓存失败: $e')));
-                  }
-                } finally {
-                  if (mounted) setState(() => _downloading = false);
-                }
-              },
+      title: handler == null
+          ? buildTitle(false)
+          : ValueListenableBuilder<TrackModel?>(
+              valueListenable: handler.currentTrackNotifier,
+              builder: (_, cur, __) => buildTitle(cur?.id == widget.track.id),
+            ),
+      subtitle: Text(
+        '${widget.track.artist} · ${widget.track.album}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            icon: Icon(
+              _starred ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+              color: _starred ? accent : null,
+              size: 20,
+            ),
+            onPressed: _toggleStar,
+          ),
+          IconButton(
+            icon: _downloading
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(
+                    cached ? Icons.download_done_rounded : Icons.download_rounded,
+                    color: cached ? accent : null,
+                    size: 20,
+                  ),
+            tooltip: cached ? '移除离线缓存' : '缓存离线播放',
+            onPressed: _downloading
+                ? null
+                : () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    if (cached) {
+                      await widget.offlineCache.removeTrack(widget.track.id);
+                      if (mounted) setState(() {});
+                      return;
+                    }
+                    setState(() => _downloading = true);
+                    try {
+                      await widget.offlineCache.downloadTrack(
+                        client: widget.client,
+                        track: widget.track,
+                        quality: widget.config.streamQuality,
+                        quotaMB: widget.config.cacheQuotaMB,
+                      );
+                    } catch (e) {
+                      if (mounted) {
+                        messenger.showSnackBar(SnackBar(content: Text('缓存失败: $e')));
+                      }
+                    } finally {
+                      if (mounted) setState(() => _downloading = false);
+                    }
+                  },
+          ),
+        ],
       ),
     );
   }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/media_models.dart';
 import '../../core/network/subsonic_client.dart';
+import '../../shared/theme/apple_music_theme.dart';
 import 'audio_handler.dart';
 
 String formatDuration(Duration d) {
@@ -27,63 +28,91 @@ class MiniPlayerBar extends StatelessWidget {
       valueListenable: handler.currentTrackNotifier,
       builder: (context, track, _) {
         if (track == null) return const SizedBox.shrink();
-        return Material(
-          color: Theme.of(context).colorScheme.surface,
-          elevation: 8,
-          child: InkWell(
-            onTap: () {
-              showModalBottomSheet(
-                context: context,
-                isScrollControlled: true,
-                useSafeArea: true,
-                builder: (_) => FullScreenPlayerSheet(handler: handler, client: client),
-              );
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              child: Row(
+        final primary = Theme.of(context).colorScheme.primary;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+          child: Material(
+            color: Theme.of(context).cardColor,
+            elevation: 8,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () {
+                showModalBottomSheet(
+                  context: context,
+                  isScrollControlled: true,
+                  useSafeArea: true,
+                  builder: (_) => FullScreenPlayerSheet(handler: handler, client: client),
+                );
+              },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Image.network(
-                      client.coverArtUrl(track.coverArtId, size: 120),
-                      width: 44,
-                      height: 44,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => const Icon(Icons.music_note, size: 36),
+                  ValueListenableBuilder<Duration>(
+                    valueListenable: handler.positionNotifier,
+                    builder: (_, pos, __) => ValueListenableBuilder<Duration>(
+                      valueListenable: handler.durationNotifier,
+                      builder: (_, dur, ___) {
+                        final ratio = dur.inMilliseconds > 0
+                            ? (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0)
+                            : 0.0;
+                        return LinearProgressIndicator(
+                          value: ratio,
+                          minHeight: 2.5,
+                          color: primary,
+                          backgroundColor: primary.withValues(alpha: 0.15),
+                        );
+                      },
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Row(
                       children: [
-                        Text(
-                          track.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.network(
+                            client.coverArtUrl(track.coverArtId, size: 120),
+                            width: 44,
+                            height: 44,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => const Icon(Icons.music_note, size: 36),
+                          ),
                         ),
-                        Text(
-                          track.artist,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall,
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                track.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                              Text(
+                                track.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: handler.isPlayingNotifier,
+                          builder: (_, playing, __) => IconButton(
+                            icon: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
+                            onPressed: () => playing ? handler.pause() : handler.play(),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.skip_next_rounded),
+                          onPressed: handler.skipToNext,
                         ),
                       ],
                     ),
-                  ),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: handler.isPlayingNotifier,
-                    builder: (_, playing, __) => IconButton(
-                      icon: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
-                      onPressed: () => playing ? handler.pause() : handler.play(),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.skip_next_rounded),
-                    onPressed: handler.skipToNext,
                   ),
                 ],
               ),
@@ -111,6 +140,7 @@ class FullScreenPlayerSheet extends StatefulWidget {
 
 class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
   bool _showLyrics = false;
+  final Map<String, bool> _starOverrides = {};
 
   int _findActiveLine(List<LyricLine> lines, int posMs) {
     var active = -1;
@@ -124,12 +154,31 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
     return active;
   }
 
+  Future<void> _toggleStar(TrackModel track, bool currentlyStarred) async {
+    final next = !currentlyStarred;
+    setState(() => _starOverrides[track.id] = next);
+    try {
+      if (next) {
+        await widget.client.star(track.id);
+      } else {
+        await widget.client.unstar(track.id);
+      }
+      widget.handler.updateStarred(track.id, next);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _starOverrides[track.id] = currentlyStarred);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<TrackModel?>(
       valueListenable: widget.handler.currentTrackNotifier,
       builder: (context, track, _) {
         if (track == null) return const SizedBox.shrink();
+        final primary = Theme.of(context).colorScheme.primary;
+        final starred = _starOverrides[track.id] ?? track.starred;
         return Scaffold(
           appBar: AppBar(
             leading: IconButton(
@@ -145,95 +194,123 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
               ),
             ],
           ),
-          body: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-            child: Column(
-              children: [
-                Expanded(
-                  child: _showLyrics ? _buildLyricsView() : _buildCoverView(track),
-                ),
-                const SizedBox(height: 16),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    track.title,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+          body: Container(
+            decoration: BoxDecoration(
+              gradient: AppleMusicTheme.ambientHeaderGradient(context),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+              child: Column(
+                children: [
+                  Expanded(
+                    child: _showLyrics ? _buildLyricsView() : _buildCoverView(track),
                   ),
-                ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    '${track.artist} · ${track.album}',
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurface.withOpacity(0.7),
-                        ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                ValueListenableBuilder<Duration>(
-                  valueListenable: widget.handler.positionNotifier,
-                  builder: (_, pos, __) {
-                    return ValueListenableBuilder<Duration>(
-                      valueListenable: widget.handler.durationNotifier,
-                      builder: (_, dur, ___) {
-                        final maxMs = dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
-                        final curMs = pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
-                        return Column(
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Slider(
-                              value: curMs,
-                              max: maxMs,
-                              onChanged: (v) => widget.handler.seek(Duration(milliseconds: v.toInt())),
+                            Text(
+                              track.title,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.copyWith(fontWeight: FontWeight.w800),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(formatDuration(pos), style: Theme.of(context).textTheme.bodySmall),
-                                Text(formatDuration(dur), style: Theme.of(context).textTheme.bodySmall),
-                              ],
+                            Text(
+                              '${track.artist} · ${track.album}',
+                              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurface
+                                        .withValues(alpha: 0.7),
+                                  ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ],
-                        );
-                      },
-                    );
-                  },
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    IconButton(
-                      iconSize: 36,
-                      icon: const Icon(Icons.skip_previous_rounded),
-                      onPressed: widget.handler.skipToPrevious,
-                    ),
-                    ValueListenableBuilder<bool>(
-                      valueListenable: widget.handler.isPlayingNotifier,
-                      builder: (_, playing, __) => FilledButton(
-                        style: FilledButton.styleFrom(
-                          shape: const CircleBorder(),
-                          padding: const EdgeInsets.all(16),
-                        ),
-                        onPressed: () => playing ? widget.handler.pause() : widget.handler.play(),
-                        child: Icon(
-                          playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                          size: 36,
                         ),
                       ),
-                    ),
-                    IconButton(
-                      iconSize: 36,
-                      icon: const Icon(Icons.skip_next_rounded),
-                      onPressed: widget.handler.skipToNext,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-              ],
+                      IconButton(
+                        icon: Icon(
+                          starred ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                          color: starred ? primary : null,
+                        ),
+                        onPressed: () => _toggleStar(track, starred),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  ValueListenableBuilder<Duration>(
+                    valueListenable: widget.handler.positionNotifier,
+                    builder: (_, pos, __) {
+                      return ValueListenableBuilder<Duration>(
+                        valueListenable: widget.handler.durationNotifier,
+                        builder: (_, dur, ___) {
+                          final maxMs =
+                              dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
+                          final curMs = pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
+                          return Column(
+                            children: [
+                              Slider(
+                                value: curMs,
+                                max: maxMs,
+                                onChanged: (v) =>
+                                    widget.handler.seek(Duration(milliseconds: v.toInt())),
+                              ),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(formatDuration(pos),
+                                      style: Theme.of(context).textTheme.bodySmall),
+                                  Text(formatDuration(dur),
+                                      style: Theme.of(context).textTheme.bodySmall),
+                                ],
+                              ),
+                            ],
+                          );
+                        },
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      IconButton(
+                        iconSize: 36,
+                        icon: const Icon(Icons.skip_previous_rounded),
+                        onPressed: widget.handler.skipToPrevious,
+                      ),
+                      ValueListenableBuilder<bool>(
+                        valueListenable: widget.handler.isPlayingNotifier,
+                        builder: (_, playing, __) => FilledButton(
+                          style: FilledButton.styleFrom(
+                            shape: const CircleBorder(),
+                            padding: const EdgeInsets.all(16),
+                          ),
+                          onPressed: () =>
+                              playing ? widget.handler.pause() : widget.handler.play(),
+                          child: Icon(
+                            playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            size: 36,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        iconSize: 36,
+                        icon: const Icon(Icons.skip_next_rounded),
+                        onPressed: widget.handler.skipToNext,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                ],
+              ),
             ),
           ),
         );
@@ -293,7 +370,7 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                         fontWeight: isActive ? FontWeight.bold : FontWeight.normal,
                         color: isActive
                             ? Theme.of(context).colorScheme.primary
-                            : Theme.of(context).colorScheme.onSurface.withOpacity(0.55),
+                            : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.55),
                       ),
                     ),
                   ),

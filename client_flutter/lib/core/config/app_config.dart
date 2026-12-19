@@ -21,6 +21,7 @@ class AppConfig extends ChangeNotifier {
   static const _kPassword = 'openmusic_password';
   static const _kQuality = 'openmusic_stream_quality';
   static const _kDarkMode = 'openmusic_dark_mode';
+  static const _kAccentStyle = 'openmusic_accent_style';
   static const _kCacheQuotaMB = 'openmusic_cache_quota_mb';
 
   ServerCredentials _credentials = const ServerCredentials(
@@ -30,11 +31,13 @@ class AppConfig extends ChangeNotifier {
   );
   String _streamQuality = 'raw'; // raw | mp3-320 | mp3-192 | opus-128
   bool _darkMode = true;
+  String _accentStyle = 'apple'; // apple | spotify
   int _cacheQuotaMB = 500;
 
   ServerCredentials get credentials => _credentials;
   String get streamQuality => _streamQuality;
   bool get darkMode => _darkMode;
+  String get accentStyle => _accentStyle;
   int get cacheQuotaMB => _cacheQuotaMB;
 
   Future<void> load() async {
@@ -46,6 +49,7 @@ class AppConfig extends ChangeNotifier {
     );
     _streamQuality = prefs.getString(_kQuality) ?? 'raw';
     _darkMode = prefs.getBool(_kDarkMode) ?? true;
+    _accentStyle = prefs.getString(_kAccentStyle) ?? 'apple';
     _cacheQuotaMB = prefs.getInt(_kCacheQuotaMB) ?? 500;
     notifyListeners();
   }
@@ -84,6 +88,14 @@ class AppConfig extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kDarkMode, dark);
     _darkMode = dark;
+    notifyListeners();
+  }
+
+  Future<void> setAccentStyle(String style) async {
+    final clean = style == 'spotify' ? 'spotify' : 'apple';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kAccentStyle, clean);
+    _accentStyle = clean;
     notifyListeners();
   }
 

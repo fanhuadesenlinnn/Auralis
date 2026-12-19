@@ -24,6 +24,7 @@ export const api = {
     const qs = new URLSearchParams(params).toString();
     return request(`/api/tracks${qs ? `?${qs}` : ''}`);
   },
+  track: (id) => request(`/api/tracks/${encodeURIComponent(id)}`),
   starred: () => request('/api/starred'),
   starTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'POST' }),
   unstarTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'DELETE' }),

@@ -44,3 +44,18 @@ func TestLrcLibScraperAndCache(t *testing.T) {
 		t.Fatalf("ReadCached mismatch: ok=%v cached=%q", ok, cached)
 	}
 }
+
+func TestNewLrcLibScraperNormalizesBaseURL(t *testing.T) {
+	cases := map[string]string{
+		"":                              "https://lrclib.net",
+		"https://lrclib.net/":           "https://lrclib.net",
+		"https://lrclib.net/api/get":    "https://lrclib.net",
+		"https://lrclib.net/api/get/":   "https://lrclib.net",
+		" https://mirror.example.com/ ": "https://mirror.example.com",
+	}
+	for input, want := range cases {
+		if got := NewLrcLibScraper(input).BaseURL; got != want {
+			t.Errorf("NewLrcLibScraper(%q).BaseURL = %q, want %q", input, got, want)
+		}
+	}
+}

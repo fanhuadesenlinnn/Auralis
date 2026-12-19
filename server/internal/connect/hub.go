@@ -86,16 +86,18 @@ func (c *clientConn) sendJSON(v any) error {
 
 // Hub coordinates connected devices and cross-device playback commands over WebSocket.
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[string]*clientConn
-	state   PlaybackState
+	mu             sync.RWMutex
+	clients        map[string]*clientConn
+	state          PlaybackState
+	AllowedOrigins string
 }
 
 // NewHub creates a new WebSocket Connect Hub.
 func NewHub() *Hub {
 	return &Hub{
-		clients: make(map[string]*clientConn),
-		state:   PlaybackState{Volume: 0.85},
+		clients:        make(map[string]*clientConn),
+		state:          PlaybackState{Volume: 0.85},
+		AllowedOrigins: "*",
 	}
 }
 
@@ -105,8 +107,27 @@ func ComputeAcceptKey(secKey string) string {
 	return base64.StdEncoding.EncodeToString(h[:])
 }
 
+func (h *Hub) isOriginAllowed(origin string) bool {
+	allowed := strings.TrimSpace(h.AllowedOrigins)
+	if allowed == "" || allowed == "*" || origin == "" {
+		return true
+	}
+	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+	for _, candidate := range strings.Split(allowed, ",") {
+		c := strings.TrimRight(strings.TrimSpace(candidate), "/")
+		if c != "" && strings.EqualFold(c, origin) {
+			return true
+		}
+	}
+	return false
+}
+
 // ServeWS upgrades an HTTP connection to RFC 6455 WebSocket and registers the client.
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	if !h.isOriginAllowed(r.Header.Get("Origin")) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
 		return
