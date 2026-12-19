@@ -33,6 +33,12 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   final ValueNotifier<bool> shuffleNotifier = ValueNotifier(false);
   // 'off' | 'all' | 'one'
   final ValueNotifier<String> repeatModeNotifier = ValueNotifier('off');
+  final ValueNotifier<String?> sleepTimerLabelNotifier = ValueNotifier(null);
+
+  Timer? _sleepTimer;
+  Timer? _sleepTicker;
+  DateTime? _sleepEndsAt;
+  bool _sleepAfterCurrentTrack = false;
 
   OpenMusicAudioHandler({
     required this.config,
@@ -52,6 +58,48 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
 
   void _emitQueue() {
     queueNotifier.value = List<TrackModel>.unmodifiable(_tracks);
+  }
+
+  /// Sets a sleep timer that pauses playback after [duration], or cancels if null.
+  void setSleepTimer(Duration? duration) {
+    cancelSleepTimer();
+    if (duration == null) return;
+    _sleepEndsAt = DateTime.now().add(duration);
+    _updateSleepLabel();
+    _sleepTicker = Timer.periodic(const Duration(seconds: 15), (_) => _updateSleepLabel());
+    _sleepTimer = Timer(duration, () {
+      pause();
+      cancelSleepTimer();
+    });
+  }
+
+  /// Pauses playback right when the active track finishes.
+  void setSleepAfterCurrentTrack() {
+    cancelSleepTimer();
+    _sleepAfterCurrentTrack = true;
+    sleepTimerLabelNotifier.value = '本曲播完后停止';
+  }
+
+  void cancelSleepTimer() {
+    _sleepTimer?.cancel();
+    _sleepTicker?.cancel();
+    _sleepTimer = null;
+    _sleepTicker = null;
+    _sleepEndsAt = null;
+    _sleepAfterCurrentTrack = false;
+    sleepTimerLabelNotifier.value = null;
+  }
+
+  void _updateSleepLabel() {
+    final end = _sleepEndsAt;
+    if (end == null) return;
+    final rem = end.difference(DateTime.now());
+    if (rem.isNegative) {
+      sleepTimerLabelNotifier.value = null;
+      return;
+    }
+    final mins = rem.inMinutes + (rem.inSeconds % 60 > 0 ? 1 : 0);
+    sleepTimerLabelNotifier.value = '$mins 分钟后停止';
   }
 
   /// Keeps queued/current track models in sync after a star/unstar action.
@@ -157,6 +205,11 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
 
     _player.processingStateStream.listen((state) {
       if (state == ProcessingState.completed) {
+        if (_sleepAfterCurrentTrack) {
+          cancelSleepTimer();
+          pause();
+          return;
+        }
         if (repeatModeNotifier.value == 'one') {
           _player.seek(Duration.zero);
           _player.play();
@@ -288,6 +341,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
 
   @override
   Future<void> stop() async {
+    cancelSleepTimer();
     await _player.stop();
     return super.stop();
   }

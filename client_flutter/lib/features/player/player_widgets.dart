@@ -150,6 +150,15 @@ class FullScreenPlayerSheet extends StatefulWidget {
 
 class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
   bool _showLyrics = false;
+  final ScrollController _lyricsScrollCtrl = ScrollController();
+  int _lastScrolledLyricIdx = -1;
+  String? _lastLyricsTrackId;
+
+  @override
+  void dispose() {
+    _lyricsScrollCtrl.dispose();
+    super.dispose();
+  }
 
   int _findActiveLine(List<LyricLine> lines, int posMs) {
     var active = -1;
@@ -161,6 +170,23 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
       }
     }
     return active;
+  }
+
+  void _scrollToLyricLine(int activeIdx) {
+    if (activeIdx < 0 || activeIdx == _lastScrolledLyricIdx) return;
+    _lastScrolledLyricIdx = activeIdx;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_lyricsScrollCtrl.hasClients) return;
+      const estimatedRowHeight = 44.0;
+      final viewport = _lyricsScrollCtrl.position.viewportDimension;
+      final target = (activeIdx * estimatedRowHeight - viewport * 0.38)
+          .clamp(0.0, _lyricsScrollCtrl.position.maxScrollExtent);
+      _lyricsScrollCtrl.animateTo(
+        target,
+        duration: const Duration(milliseconds: 360),
+        curve: Curves.easeOutCubic,
+      );
+    });
   }
 
   Future<void> _toggleStar(TrackModel track) async {
@@ -186,6 +212,59 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
     );
   }
 
+  void _openSleepTimerSheet(BuildContext context) {
+    final messenger = ScaffoldMessenger.of(context);
+    showModalBottomSheet(
+      context: context,
+      useSafeArea: true,
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                '睡眠定时',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              ),
+              subtitle: Text('到时后自动暂停播放'),
+            ),
+            const Divider(height: 1),
+            for (final mins in [15, 30, 45, 60])
+              ListTile(
+                leading: const Icon(Icons.timer_outlined),
+                title: Text('$mins 分钟后停止'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  widget.handler.setSleepTimer(Duration(minutes: mins));
+                  messenger.showSnackBar(SnackBar(content: Text('已设置 $mins 分钟后自动暂停')));
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.music_off_rounded),
+              title: const Text('本曲播完后停止'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                widget.handler.setSleepAfterCurrentTrack();
+                messenger.showSnackBar(const SnackBar(content: Text('本曲播完后将自动暂停')));
+              },
+            ),
+            if (widget.handler.sleepTimerLabelNotifier.value != null)
+              ListTile(
+                leading: const Icon(Icons.cancel_outlined),
+                title: const Text('关闭睡眠定时'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  widget.handler.cancelSleepTimer();
+                  messenger.showSnackBar(const SnackBar(content: Text('已取消睡眠定时')));
+                },
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<TrackModel?>(
@@ -200,8 +279,37 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
               icon: const Icon(Icons.keyboard_arrow_down_rounded),
               onPressed: () => Navigator.of(context).pop(),
             ),
-            title: Text(track.album, style: const TextStyle(fontSize: 15)),
+            title: ValueListenableBuilder<String?>(
+              valueListenable: widget.handler.sleepTimerLabelNotifier,
+              builder: (_, sleepLabel, __) => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    track.album,
+                    style: const TextStyle(fontSize: 15),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  if (sleepLabel != null)
+                    Text(
+                      sleepLabel,
+                      style: TextStyle(fontSize: 12, color: primary, fontWeight: FontWeight.w600),
+                    ),
+                ],
+              ),
+            ),
             actions: [
+              ValueListenableBuilder<String?>(
+                valueListenable: widget.handler.sleepTimerLabelNotifier,
+                builder: (_, sleepLabel, __) => IconButton(
+                  icon: Icon(
+                    Icons.bedtime_rounded,
+                    color: sleepLabel != null ? primary : null,
+                  ),
+                  tooltip: sleepLabel ?? '睡眠定时',
+                  onPressed: () => _openSleepTimerSheet(context),
+                ),
+              ),
               IconButton(
                 icon: const Icon(Icons.queue_music_rounded),
                 tooltip: '待播队列',
@@ -210,7 +318,10 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
               IconButton(
                 icon: Icon(_showLyrics ? Icons.album_rounded : Icons.lyrics_rounded),
                 tooltip: _showLyrics ? '显示封面' : '显示同步歌词',
-                onPressed: () => setState(() => _showLyrics = !_showLyrics),
+                onPressed: () {
+                  _lastScrolledLyricIdx = -1;
+                  setState(() => _showLyrics = !_showLyrics);
+                },
               ),
             ],
           ),
@@ -365,17 +476,39 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
   }
 
   Widget _buildCoverView(TrackModel track) {
-    return Center(
-      child: AspectRatio(
-        aspectRatio: 1,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(20),
-          child: Image.network(
-            widget.client.coverArtUrl(track.coverArtId, size: 600),
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => Container(
-              color: Theme.of(context).cardColor,
-              child: const Icon(Icons.music_note_rounded, size: 96),
+    return GestureDetector(
+      onHorizontalDragEnd: (details) {
+        final velocity = details.primaryVelocity ?? 0;
+        if (velocity < -260) {
+          widget.handler.skipToNext();
+        } else if (velocity > 260) {
+          widget.handler.skipToPrevious();
+        }
+      },
+      child: Center(
+        child: AspectRatio(
+          aspectRatio: 1,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(22),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.35),
+                  blurRadius: 28,
+                  offset: const Offset(0, 14),
+                ),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(22),
+              child: Image.network(
+                widget.client.coverArtUrl(track.coverArtId, size: 600),
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => Container(
+                  color: Theme.of(context).cardColor,
+                  child: const Icon(Icons.music_note_rounded, size: 96),
+                ),
+              ),
             ),
           ),
         ),
@@ -398,8 +531,16 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
         return ValueListenableBuilder<Duration>(
           valueListenable: widget.handler.positionNotifier,
           builder: (_, pos, ___) {
+            final curId = widget.handler.currentTrackNotifier.value?.id;
+            if (curId != _lastLyricsTrackId) {
+              _lastLyricsTrackId = curId;
+              _lastScrolledLyricIdx = -1;
+            }
             final activeIdx = _findActiveLine(data.lines, pos.inMilliseconds);
+            _scrollToLyricLine(activeIdx);
             return ListView.builder(
+              controller: _lyricsScrollCtrl,
+              padding: const EdgeInsets.symmetric(vertical: 80),
               itemCount: data.lines.length,
               itemBuilder: (_, idx) {
                 final line = data.lines[idx];
@@ -407,16 +548,19 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                 return InkWell(
                   onTap: () => widget.handler.seek(Duration(milliseconds: line.timeMs)),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(
-                      line.text.isEmpty ? '♪' : line.text,
-                      textAlign: TextAlign.center,
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: AnimatedDefaultTextStyle(
+                      duration: const Duration(milliseconds: 220),
                       style: TextStyle(
-                        fontSize: isActive ? 20 : 16,
-                        fontWeight: isActive ? FontWeight.bold : FontWeight.normal,
+                        fontSize: isActive ? 22 : 16,
+                        fontWeight: isActive ? FontWeight.w800 : FontWeight.normal,
                         color: isActive
                             ? Theme.of(context).colorScheme.primary
-                            : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.55),
+                            : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.45),
+                      ),
+                      child: Text(
+                        line.text.isEmpty ? '♪' : line.text,
+                        textAlign: TextAlign.center,
                       ),
                     ),
                   ),

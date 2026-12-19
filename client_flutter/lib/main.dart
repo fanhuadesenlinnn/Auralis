@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
 
@@ -139,23 +141,66 @@ class _MainShellState extends State<MainShell> {
     ];
 
     const titles = ['OpenMusic', '播放列表', '搜索', '设置'];
+    final surface = Theme.of(context).colorScheme.surface;
 
     return Scaffold(
+      extendBody: true,
       appBar: AppBar(title: Text(titles[_tabIndex])),
-      body: Column(
+      body: Stack(
         children: [
-          Expanded(child: pages[_tabIndex]),
-          MiniPlayerBar(handler: widget.audioHandler, client: _client),
-        ],
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.home_rounded), label: '首页'),
-          NavigationDestination(icon: Icon(Icons.queue_music_rounded), label: '歌单'),
-          NavigationDestination(icon: Icon(Icons.search_rounded), label: '搜索'),
-          NavigationDestination(icon: Icon(Icons.settings_rounded), label: '设置'),
+          Positioned.fill(
+            child: ValueListenableBuilder(
+              valueListenable: widget.audioHandler.currentTrackNotifier,
+              builder: (context, currentTrack, child) {
+                final bottomInset = MediaQuery.of(context).padding.bottom;
+                final clearance = bottomInset + (currentTrack != null ? 148.0 : 84.0);
+                return Padding(
+                  padding: EdgeInsets.only(bottom: clearance),
+                  child: child,
+                );
+              },
+              child: pages[_tabIndex],
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: ClipRect(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: surface.withValues(alpha: 0.78),
+                    border: Border(
+                      top: BorderSide(
+                        color: Theme.of(context).dividerColor.withValues(alpha: 0.2),
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox(height: 6),
+                      MiniPlayerBar(handler: widget.audioHandler, client: _client),
+                      NavigationBar(
+                        backgroundColor: Colors.transparent,
+                        elevation: 0,
+                        selectedIndex: _tabIndex,
+                        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
+                        destinations: const [
+                          NavigationDestination(icon: Icon(Icons.home_rounded), label: '首页'),
+                          NavigationDestination(icon: Icon(Icons.queue_music_rounded), label: '歌单'),
+                          NavigationDestination(icon: Icon(Icons.search_rounded), label: '搜索'),
+                          NavigationDestination(icon: Icon(Icons.settings_rounded), label: '设置'),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );

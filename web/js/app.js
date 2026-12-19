@@ -36,6 +36,16 @@ const state = {
   searchHistory: loadSearchHistory(),
   history: [], // { view, params, scrollTop }
   historyIdx: -1,
+  sidebarCollapsed: false,
+  sidebarFilter: '',
+  selectedTrackIds: new Set(),
+  lastSelectedIdx: -1,
+  currentTrackList: [],
+  stickyPlayAction: null,
+  stageOpen: false,
+  cmdOpen: false,
+  cmdItems: [],
+  cmdActiveIdx: 0,
   playlists: [],
   smartPlaylists: [],
   starredIds: new Set(),
@@ -52,11 +62,43 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  appShell: $('appShell'),
+  sidebar: $('sidebar'),
+  sidebarCollapseBtn: $('sidebarCollapseBtn'),
+  sidebarLibFilter: $('sidebarLibFilter'),
+  topbar: $('topbar'),
+  stickyPlayBtn: $('stickyPlayBtn'),
+  cmdPaletteBtn: $('cmdPaletteBtn'),
   mainScroll: $('mainScroll'),
   navBackBtn: $('navBackBtn'),
   navForwardBtn: $('navForwardBtn'),
   shortcutsBtn: $('shortcutsBtn'),
   contextMenu: $('contextMenu'),
+  batchActionBar: $('batchActionBar'),
+  batchCountLabel: $('batchCountLabel'),
+  batchPlayNextBtn: $('batchPlayNextBtn'),
+  batchAddQueueBtn: $('batchAddQueueBtn'),
+  batchAddPlBtn: $('batchAddPlBtn'),
+  batchCacheBtn: $('batchCacheBtn'),
+  batchClearBtn: $('batchClearBtn'),
+  cmdPaletteBackdrop: $('cmdPaletteBackdrop'),
+  cmdPaletteInput: $('cmdPaletteInput'),
+  cmdPaletteList: $('cmdPaletteList'),
+  stageOverlay: $('stageOverlay'),
+  stageCloseBtn: $('stageCloseBtn'),
+  stageCover: $('stageCover'),
+  stageTitle: $('stageTitle'),
+  stageSub: $('stageSub'),
+  stageStarBtn: $('stageStarBtn'),
+  stageCurrentTime: $('stageCurrentTime'),
+  stageSeekBar: $('stageSeekBar'),
+  stageDurationTime: $('stageDurationTime'),
+  stagePrevBtn: $('stagePrevBtn'),
+  stagePlayBtn: $('stagePlayBtn'),
+  stagePlayIcon: $('stagePlayIcon'),
+  stageNextBtn: $('stageNextBtn'),
+  stageLyrics: $('stageLyrics'),
+  stageToggleBtn: $('stageToggleBtn'),
   viewTitle: $('viewTitle'),
   viewContainer: $('viewContainer'),
   sidebarPlaylists: $('sidebarPlaylists'),
@@ -219,27 +261,39 @@ const player = new Player($('audioEl'), {
     syncPlayerStarBtn();
     loadLyrics(track.id);
     renderNowPlaying();
+    if (state.stageOpen) renderStage();
     highlightPlayingRows();
     publishConnectState(true);
     savePlaybackSession(true);
-    if (state.view === 'home') {
+    if (state.view === 'home' || state.stageOpen) {
       applyAmbientFromCover(cover);
     }
   },
   onStateChange: (playing) => {
-    els.playIcon.innerHTML = playing
+    const iconSvg = playing
       ? '<path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>'
       : '<path fill="currentColor" d="M8 5v14l11-7z"/>';
+    els.playIcon.innerHTML = iconSvg;
+    if (els.stagePlayIcon) els.stagePlayIcon.innerHTML = iconSvg;
     publishConnectState(true);
     savePlaybackSession(true);
   },
   onTimeUpdate: (cur, dur) => {
-    els.currentTime.textContent = formatTime(cur);
-    els.durationTime.textContent = formatTime(dur);
+    const curText = formatTime(cur);
+    const durText = formatTime(dur);
+    els.currentTime.textContent = curText;
+    els.durationTime.textContent = durText;
+    if (els.stageCurrentTime) els.stageCurrentTime.textContent = curText;
+    if (els.stageDurationTime) els.stageDurationTime.textContent = durText;
     if (!state.isSeeking && Number.isFinite(dur) && dur > 0) {
       const ratio = cur / dur;
-      els.seekBar.value = Math.round(ratio * 1000);
+      const val = Math.round(ratio * 1000);
+      els.seekBar.value = val;
       updateRangeFill(els.seekBar, ratio);
+      if (els.stageSeekBar) {
+        els.stageSeekBar.value = val;
+        updateRangeFill(els.stageSeekBar, ratio);
+      }
     }
     syncLyricsHighlight(cur * 1000);
     publishConnectState(false);
@@ -398,11 +452,19 @@ function syncPlayerStarBtn() {
   if (!cur) {
     els.playerStarBtn.textContent = '♡';
     els.playerStarBtn.classList.remove('active');
+    if (els.stageStarBtn) {
+      els.stageStarBtn.textContent = '♡';
+      els.stageStarBtn.classList.remove('active');
+    }
     return;
   }
   const starred = state.starredIds.has(cur.id);
   els.playerStarBtn.textContent = starred ? '♥' : '♡';
   els.playerStarBtn.classList.toggle('active', starred);
+  if (els.stageStarBtn) {
+    els.stageStarBtn.textContent = starred ? '♥' : '♡';
+    els.stageStarBtn.classList.toggle('active', starred);
+  }
 }
 
 async function toggleStarTrack(trackId) {
@@ -545,6 +607,7 @@ async function loadLyrics(trackId, scrape = false) {
     state.lyrics = { synced: false, raw: '', lines: [], source: '' };
   }
   renderLyrics();
+  if (state.stageOpen) renderStageLyrics();
 }
 
 function renderLyrics() {
@@ -602,6 +665,7 @@ function syncLyricsHighlight(currentMs) {
   if (idx >= 0 && items[idx]) {
     items[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
+  syncStageLyrics(idx);
 }
 
 function renderQueue(queue, currentIndex) {
@@ -714,22 +778,350 @@ async function refreshStarredIds() {
   }
 }
 
+function applySidebarCollapse(collapsed) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  els.appShell?.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+  localStorage.setItem('openmusic-sidebar-collapsed', state.sidebarCollapsed ? '1' : '0');
+}
+
+function setStickyPlayContext(actionFn) {
+  state.stickyPlayAction = typeof actionFn === 'function' ? actionFn : null;
+  const top = els.mainScroll ? els.mainScroll.scrollTop : 0;
+  els.stickyPlayBtn?.classList.toggle('hidden', !state.stickyPlayAction || top <= 180);
+}
+
+function getSelectedTracks() {
+  if (!state.selectedTrackIds.size) return [];
+  return state.currentTrackList.filter((t) => state.selectedTrackIds.has(t.id));
+}
+
+function syncBatchBar(rootEl = els.viewContainer) {
+  const count = state.selectedTrackIds.size;
+  if (els.batchCountLabel) els.batchCountLabel.textContent = `已选 ${count} 首`;
+  els.batchActionBar?.classList.toggle('hidden', count === 0);
+  rootEl.querySelectorAll('.track-row').forEach((row) => {
+    row.classList.toggle('selected', state.selectedTrackIds.has(row.dataset.trackId));
+  });
+}
+
+function clearSelection() {
+  state.selectedTrackIds.clear();
+  state.lastSelectedIdx = -1;
+  syncBatchBar();
+}
+
+async function openBatchAddToPlaylistModal(trackIds) {
+  await refreshSidebarPlaylists();
+  if (!state.playlists.length) {
+    showToast('请先创建一个播放列表');
+    openNewPlaylistModal();
+    return;
+  }
+  openModal(`
+    <h3 style="margin:0 0 14px">将 ${trackIds.length} 首歌曲添加到播放列表</h3>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      ${state.playlists
+        .map(
+          (pl) => `<button class="btn btn-secondary" style="text-align:left" data-batch-pl="${escapeHtml(pl.id)}">${escapeHtml(pl.name)} (${pl.trackCount})</button>`
+        )
+        .join('')}
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" id="modalCancelBtn">关闭</button>
+    </div>
+  `);
+  $('modalCancelBtn')?.addEventListener('click', closeModal);
+  els.modalCard.querySelectorAll('[data-batch-pl]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const plId = btn.dataset.batchPl;
+      let added = 0;
+      for (const tid of trackIds) {
+        try {
+          await api.addTrackToPlaylist(plId, tid);
+          added++;
+        } catch {
+          // continue
+        }
+      }
+      closeModal();
+      clearSelection();
+      showToast(`已将 ${added} 首歌曲加入播放列表`, 'success');
+      refreshSidebarPlaylists();
+    });
+  });
+}
+
+function openStage() {
+  if (!player.currentTrack()) {
+    showToast('请先选择一首歌曲播放');
+    return;
+  }
+  state.stageOpen = true;
+  els.stageOverlay?.classList.remove('hidden');
+  els.stageToggleBtn?.classList.add('active');
+  renderStage();
+}
+
+function closeStage() {
+  state.stageOpen = false;
+  els.stageOverlay?.classList.add('hidden');
+  els.stageToggleBtn?.classList.remove('active');
+}
+
+function renderStage() {
+  if (!els.stageOverlay) return;
+  const cur = player.currentTrack();
+  if (!cur) return;
+  const cover = api.coverUrl(cur.id);
+  els.stageCover.src = cover;
+  els.stageTitle.textContent = cur.title;
+  els.stageSub.textContent = `${cur.artist} · ${cur.album}`;
+  const starred = state.starredIds.has(cur.id);
+  els.stageStarBtn.textContent = starred ? '♥' : '♡';
+  els.stageStarBtn.classList.toggle('active', starred);
+  const playing = !player.audio.paused;
+  els.stagePlayIcon.innerHTML = playing
+    ? '<path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>'
+    : '<path fill="currentColor" d="M8 5v14l11-7z"/>';
+  const curSec = Number.isFinite(player.audio.currentTime) ? player.audio.currentTime : 0;
+  const durSec = Number.isFinite(player.audio.duration) ? player.audio.duration : 0;
+  if (els.stageCurrentTime) els.stageCurrentTime.textContent = formatTime(curSec);
+  if (els.stageDurationTime) els.stageDurationTime.textContent = formatTime(durSec);
+  if (els.stageSeekBar) {
+    const ratio = durSec > 0 ? curSec / durSec : 0;
+    els.stageSeekBar.value = String(Math.round(ratio * 1000));
+    updateRangeFill(els.stageSeekBar, ratio);
+  }
+  applyAmbientFromCover(cover);
+  renderStageLyrics();
+}
+
+function renderStageLyrics() {
+  if (!els.stageLyrics) return;
+  const cur = player.currentTrack();
+  const { synced, raw, lines } = state.lyrics;
+  if (synced && lines.length) {
+    els.stageLyrics.innerHTML = lines
+      .map((ln, idx) => `<div class="stage-lyric-line" data-stage-idx="${idx}" data-ms="${ln.timeMs}">${escapeHtml(ln.text || '♪')}</div>`)
+      .join('');
+    els.stageLyrics.querySelectorAll('.stage-lyric-line').forEach((el) => {
+      el.addEventListener('click', () => {
+        player.seekSeconds(Number(el.dataset.ms) / 1000);
+      });
+    });
+    syncStageLyrics(state.activeLyricIdx);
+    return;
+  }
+  if (raw && raw.trim()) {
+    els.stageLyrics.innerHTML = `<pre style="white-space:pre-wrap;font-family:inherit;font-size:20px;line-height:1.9;color:rgba(255,255,255,0.82)">${escapeHtml(raw)}</pre>`;
+    return;
+  }
+  els.stageLyrics.innerHTML = `<div style="color:rgba(255,255,255,0.65);font-size:18px;margin:auto 0;display:flex;flex-direction:column;align-items:flex-start;gap:14px">
+    <span>暂无同步歌词</span>
+    ${cur ? `<button class="btn btn-secondary btn-sm" id="stageScrapeLyricsBtn" type="button">在线刮削歌词 (LrcLib)</button>` : ''}
+  </div>`;
+  $('stageScrapeLyricsBtn')?.addEventListener('click', async () => {
+    const btn = $('stageScrapeLyricsBtn');
+    if (!btn || !cur) return;
+    btn.disabled = true;
+    btn.textContent = '刮削中…';
+    try {
+      await loadLyrics(cur.id, true);
+      if (state.lyrics.lines?.length || state.lyrics.raw) {
+        showToast('已在线获取并缓存歌词', 'success');
+      } else {
+        showToast('未找到匹配的在线歌词');
+      }
+    } catch (err) {
+      showToast(`歌词刮削失败: ${err.message}`, 'error');
+    }
+  });
+}
+
+function syncStageLyrics(activeIdx) {
+  if (!state.stageOpen || !els.stageLyrics) return;
+  const items = els.stageLyrics.querySelectorAll('.stage-lyric-line');
+  items.forEach((el, i) => el.classList.toggle('active', i === activeIdx));
+  if (activeIdx >= 0 && items[activeIdx]) {
+    items[activeIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+}
+
+function openCmdPalette() {
+  state.cmdOpen = true;
+  els.cmdPaletteBackdrop?.classList.remove('hidden');
+  if (els.cmdPaletteInput) {
+    els.cmdPaletteInput.value = '';
+    els.cmdPaletteInput.focus();
+  }
+  renderCmdPalette('');
+}
+
+function closeCmdPalette() {
+  state.cmdOpen = false;
+  els.cmdPaletteBackdrop?.classList.add('hidden');
+}
+
+function highlightCmdItem() {
+  els.cmdPaletteList?.querySelectorAll('.cmd-item').forEach((el, idx) => {
+    const active = idx === state.cmdActiveIdx;
+    el.classList.toggle('active', active);
+    if (active) el.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+async function execCmdItem(item, { shiftKey = false } = {}) {
+  closeCmdPalette();
+  if (!item) return;
+  if (item.kind === 'track') {
+    if (shiftKey) {
+      player.playNext(item.data);
+      showToast(`已将「${item.data.title}」插队到下一首`, 'success');
+    } else {
+      player.playQueue([item.data], 0);
+    }
+  } else if (item.kind === 'album') {
+    navigate('album', { id: item.data.id });
+  } else if (item.kind === 'playlist') {
+    navigate('playlist', { id: item.data.id });
+  } else if (item.kind === 'action') {
+    item.run();
+  }
+}
+
+async function renderCmdPalette(rawQuery) {
+  if (!els.cmdPaletteList) return;
+  const q = String(rawQuery || '').trim();
+  const quickActions = [
+    { kind: 'action', title: '沉浸式全屏歌词舞台', sub: '快捷键 F', run: () => openStage() },
+    { kind: 'action', title: '扫描本地与 WebDAV 曲库', sub: '立即索引新增音乐', run: () => triggerScan() },
+    { kind: 'action', title: '新建播放列表', sub: '创建自定义歌单', run: () => openNewPlaylistModal() },
+    { kind: 'action', title: '切换 Apple 绯红 / Spotify 翡翠绿', sub: '即时切换视觉强调色', run: () => els.accentToggle.click() },
+    { kind: 'action', title: '切换深色 / 浅色模式', sub: '界面明暗主题', run: () => els.themeToggle.click() },
+    { kind: 'action', title: '打开音源与设置', sub: '转码、ReplayGain、WebDAV 与多端连接', run: () => navigate('settings') },
+  ];
+
+  const items = [];
+  if (!q) {
+    for (const pl of state.playlists.slice(0, 4)) {
+      items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg', data: pl });
+    }
+    quickActions.forEach((a) => items.push(a));
+  } else {
+    const [albumsRes, tracksRes] = await Promise.all([
+      api.albums({ q }).catch(() => ({ albums: [] })),
+      api.tracks({ q, limit: 8 }).catch(() => ({ tracks: [] })),
+    ]);
+    for (const tr of (tracksRes.tracks || []).slice(0, 6)) {
+      items.push({ kind: 'track', title: tr.title, sub: `歌曲 · ${tr.artist} · ${tr.album}`, cover: api.coverUrl(tr.id), data: tr });
+    }
+    for (const al of (albumsRes.albums || []).slice(0, 4)) {
+      items.push({ kind: 'album', title: al.name, sub: `专辑 · ${al.artist}`, cover: api.coverUrl(al.coverId || al.id), data: al });
+    }
+    const lower = q.toLowerCase();
+    for (const pl of state.playlists) {
+      if (pl.name.toLowerCase().includes(lower)) {
+        items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg', data: pl });
+      }
+    }
+    for (const a of quickActions) {
+      if (a.title.toLowerCase().includes(lower) || a.sub.toLowerCase().includes(lower)) {
+        items.push(a);
+      }
+    }
+  }
+
+  state.cmdItems = items;
+  state.cmdActiveIdx = 0;
+
+  if (!items.length) {
+    els.cmdPaletteList.innerHTML = `<div class="source-meta" style="padding:18px;text-align:center">未找到匹配「${escapeHtml(q)}」的结果</div>`;
+    return;
+  }
+
+  els.cmdPaletteList.innerHTML = items
+    .map(
+      (it, idx) => `
+      <button class="cmd-item ${idx === 0 ? 'active' : ''}" data-cmd-idx="${idx}" type="button">
+        ${it.cover ? `<img class="cmd-item-thumb" src="${it.cover}" alt="" />` : `<span class="cmd-item-thumb" style="display:inline-flex;align-items:center;justify-content:center;font-size:15px">⌘</span>`}
+        <div class="cmd-item-meta">
+          <div class="cmd-item-title">${escapeHtml(it.title)}</div>
+          <div class="cmd-item-sub">${escapeHtml(it.sub)}</div>
+        </div>
+        ${it.kind === 'track' ? `<span class="badge">播放</span>` : ''}
+      </button>`
+    )
+    .join('');
+
+  els.cmdPaletteList.querySelectorAll('[data-cmd-idx]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      const idx = Number(btn.dataset.cmdIdx);
+      execCmdItem(state.cmdItems[idx], { shiftKey: e.shiftKey });
+    });
+    btn.addEventListener('mouseenter', () => {
+      state.cmdActiveIdx = Number(btn.dataset.cmdIdx);
+      highlightCmdItem();
+    });
+  });
+}
+
+function renderSidebarPlaylistsDOM() {
+  const kw = state.sidebarFilter || '';
+  const list = kw
+    ? state.playlists.filter((pl) => pl.name.toLowerCase().includes(kw))
+    : state.playlists;
+
+  els.sidebarPlaylists.innerHTML = list
+    .map(
+      (pl) => `
+      <button class="pl-nav-item" data-playlist-id="${escapeHtml(pl.id)}" title="${escapeHtml(pl.name)} (${pl.trackCount} 首)" type="button">
+        <img class="pl-nav-thumb" src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" />
+        <div class="pl-nav-meta">
+          <div class="pl-nav-name">${escapeHtml(pl.name)}</div>
+          <div class="pl-nav-count">歌单 · ${pl.trackCount} 首</div>
+        </div>
+      </button>`
+    )
+    .join('');
+
+  els.sidebarPlaylists.querySelectorAll('[data-playlist-id]').forEach((btn) => {
+    const plId = btn.dataset.playlistId;
+    btn.addEventListener('click', () => navigate('playlist', { id: plId }));
+    btn.addEventListener('dragover', (e) => {
+      if (e.dataTransfer.types.includes('application/x-openmusic-tracks')) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        btn.classList.add('drop-target');
+      }
+    });
+    btn.addEventListener('dragleave', () => btn.classList.remove('drop-target'));
+    btn.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      btn.classList.remove('drop-target');
+      const raw = e.dataTransfer.getData('application/x-openmusic-tracks');
+      if (!raw) return;
+      try {
+        const ids = JSON.parse(raw);
+        if (!Array.isArray(ids) || !ids.length) return;
+        let added = 0;
+        for (const tid of ids) {
+          await api.addTrackToPlaylist(plId, tid);
+          added++;
+        }
+        showToast(`已拖入 ${added} 首歌曲到歌单`, 'success');
+        await refreshSidebarPlaylists();
+      } catch (err) {
+        showToast(`添加失败: ${err.message}`, 'error');
+      }
+    });
+  });
+}
+
 async function refreshSidebarPlaylists() {
   try {
     const res = await api.playlists();
     state.playlists = res.playlists || [];
-    els.sidebarPlaylists.innerHTML = state.playlists
-      .map(
-        (pl) => `
-        <button class="nav-item" data-playlist-id="${escapeHtml(pl.id)}">
-          <svg viewBox="0 0 24 24" class="icon"><path fill="currentColor" d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
-          <span>${escapeHtml(pl.name)}</span>
-        </button>`
-      )
-      .join('');
-    els.sidebarPlaylists.querySelectorAll('button').forEach((btn) => {
-      btn.addEventListener('click', () => navigate('playlist', { id: btn.dataset.playlistId }));
-    });
+    renderSidebarPlaylistsDOM();
   } catch (err) {
     console.warn('playlists load failed', err);
   }
@@ -762,6 +1154,8 @@ function goForward() {
 
 async function navigate(view, params = {}, opts = {}) {
   closeContextMenu();
+  clearSelection();
+  setStickyPlayContext(null);
   if (!opts.fromHistory) {
     if (state.historyIdx >= 0 && state.history[state.historyIdx] && els.mainScroll) {
       state.history[state.historyIdx].scrollTop = els.mainScroll.scrollTop;
@@ -798,6 +1192,7 @@ async function navigate(view, params = {}, opts = {}) {
 
   if (els.mainScroll) {
     els.mainScroll.scrollTop = opts.fromHistory ? (opts.scrollTop || 0) : 0;
+    els.topbar?.classList.toggle('scrolled', els.mainScroll.scrollTop > 24);
   }
 }
 
@@ -1062,6 +1457,7 @@ async function renderSmartPlaylistDetail(id) {
     <div id="smartTrackHost"></div>
   `;
   $('playSmartPlBtn')?.addEventListener('click', () => player.playQueue(tracks, 0));
+  if (tracks.length) setStickyPlayContext(() => player.playQueue(tracks, 0));
   $('backHomeBtn')?.addEventListener('click', () => navigate('home'));
   mountFilterableTrackList('smartTrackHost', tracks, { emptyText: '暂无符合条件的曲目，多听几首歌后会自动生成。' });
 }
@@ -1102,6 +1498,7 @@ async function renderAlbumDetail(id) {
   `;
   $('albumHeroArtistBtn')?.addEventListener('click', () => navigate('artist', { id: album.artistId }));
   $('playAlbumBtn')?.addEventListener('click', () => player.playQueue(tracks, 0));
+  if (tracks.length) setStickyPlayContext(() => player.playQueue(tracks, 0));
   $('shuffleAlbumBtn')?.addEventListener('click', () => {
     player.shuffle = true;
     els.shuffleBtn.classList.add('active');
@@ -1161,6 +1558,7 @@ async function renderArtistDetail(id) {
     </div>
   `;
   $('playArtistBtn')?.addEventListener('click', () => player.playQueue(tracks, 0));
+  if (tracks.length) setStickyPlayContext(() => player.playQueue(tracks, 0));
   bindAlbumCards(albums);
   mountFilterableTrackList('artistTrackHost', tracks);
 }
@@ -1244,6 +1642,7 @@ async function renderPlaylistDetail(id) {
     <div id="playlistTrackHost"></div>
   `;
   $('playPlaylistBtn')?.addEventListener('click', () => player.playQueue(tracks, 0));
+  if (tracks.length) setStickyPlayContext(() => player.playQueue(tracks, 0));
   $('deletePlaylistBtn')?.addEventListener('click', () => {
     openConfirmModal({
       title: '删除播放列表',
@@ -1274,6 +1673,10 @@ async function renderSearch(q) {
     : [{ albums: [] }, { tracks: [] }];
   const albums = albumsRes.albums || [];
   const tracks = tracksRes.tracks || [];
+  const topTrack = tracks[0] || null;
+  const topAlbum = !topTrack ? albums[0] || null : null;
+  const topSongs = tracks.slice(0, 4);
+
   const historyHtml = state.searchHistory.length
     ? `<div class="search-history-row">
         <span class="source-meta">最近搜索：</span>
@@ -1283,14 +1686,69 @@ async function renderSearch(q) {
         <button class="link-btn" id="clearSearchHistoryBtn" type="button" style="font-size:12px">清空</button>
       </div>`
     : '';
+
+  const topSplitHtml =
+    topTrack || topAlbum
+      ? `<div class="search-top-grid">
+          <div class="top-result-card" id="topResultCard">
+            <img class="top-result-cover" src="${topTrack ? api.coverUrl(topTrack.id) : api.coverUrl(topAlbum.coverId || topAlbum.id)}" alt="" />
+            <h3 class="top-result-title">${escapeHtml(topTrack ? topTrack.title : topAlbum.name)}</h3>
+            <div class="top-result-sub">
+              <span class="badge badge-accent">${topTrack ? '最佳匹配 · 歌曲' : '最佳匹配 · 专辑'}</span>
+              <span>${escapeHtml(topTrack ? topTrack.artist : topAlbum.artist)}</span>
+            </div>
+            <button class="top-result-play" id="topResultPlayBtn" type="button" title="立即播放">
+              <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+            </button>
+          </div>
+          <div>
+            <h2 class="section-title" style="margin:0 0 10px">热门匹配歌曲</h2>
+            <div class="top-songs-list">
+              ${topSongs
+                .map(
+                  (tr, i) => `
+                <div class="top-song-row" data-top-song-idx="${i}">
+                  <img class="queue-thumb" src="${api.coverUrl(tr.id)}" alt="" loading="lazy" />
+                  <div class="queue-meta">
+                    <div class="queue-title">${escapeHtml(tr.title)}</div>
+                    <div class="queue-sub">${escapeHtml(tr.artist)} · ${escapeHtml(tr.album)}</div>
+                  </div>
+                  <span class="track-duration-cell">${tr.duration ? formatTime(tr.duration) : ''}</span>
+                </div>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>`
+      : '';
+
   els.viewContainer.innerHTML = `
     ${historyHtml}
-    ${albums.length ? `<div class="section-block"><h2 class="section-title" style="margin-bottom:14px">专辑</h2>${buildAlbumGridHTML(albums)}</div>` : ''}
+    ${topSplitHtml}
+    ${albums.length ? `<div class="section-block"><h2 class="section-title" style="margin-bottom:14px">专辑 (${albums.length})</h2>${buildAlbumGridHTML(albums)}</div>` : ''}
     <div class="section-block">
-      <h2 class="section-title" style="margin-bottom:14px">歌曲 (${tracks.length})</h2>
+      <h2 class="section-title" style="margin-bottom:14px">全部匹配歌曲 (${tracks.length})</h2>
       ${tracks.length ? buildTrackTableHTML(tracks) : `<div class="empty-state"><p style="margin:0">没有找到匹配的歌曲</p></div>`}
     </div>
   `;
+
+  $('topResultPlayBtn')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (topTrack) {
+      player.playQueue(tracks, 0);
+    } else if (topAlbum) {
+      const res = await api.album(topAlbum.id);
+      if (res.tracks?.length) player.playQueue(res.tracks, 0);
+    }
+  });
+  $('topResultCard')?.addEventListener('click', () => {
+    if (topTrack && topTrack.albumId) navigate('album', { id: topTrack.albumId });
+    else if (topAlbum) navigate('album', { id: topAlbum.id });
+  });
+  els.viewContainer.querySelectorAll('[data-top-song-idx]').forEach((row) => {
+    row.addEventListener('click', () => player.playQueue(tracks, Number(row.dataset.topSongIdx)));
+  });
+
   els.viewContainer.querySelectorAll('[data-history-q]').forEach((chip) => {
     chip.addEventListener('click', () => {
       const kw = chip.dataset.historyQ;
@@ -1707,6 +2165,10 @@ function buildAlbumGridHTML(albums) {
   </div>`;
 }
 
+function isLosslessSuffix(suffix) {
+  return ['flac', 'alac', 'wav', 'aiff', 'aif', 'ape', 'dsf', 'dff'].includes(String(suffix || '').toLowerCase());
+}
+
 function buildTrackTableHTML(tracks, opts = {}) {
   return `<table class="track-table">
     <thead>
@@ -1714,7 +2176,8 @@ function buildTrackTableHTML(tracks, opts = {}) {
         <th style="width:42px;text-align:center">#</th>
         <th>歌曲</th>
         <th>专辑</th>
-        <th>格式</th>
+        <th>音质</th>
+        <th style="width:68px;text-align:right">时长</th>
         <th style="width:162px;text-align:right">操作</th>
       </tr>
     </thead>
@@ -1723,6 +2186,11 @@ function buildTrackTableHTML(tracks, opts = {}) {
         .map((tr, idx) => {
           const isStarred = state.starredIds.has(tr.id) || Boolean(tr.starred);
           const isCached = offline.isCached(tr.id);
+          const isSelected = state.selectedTrackIds.has(tr.id);
+          const lossless = isLosslessSuffix(tr.suffix);
+          const qualityLabel = lossless
+            ? `${String(tr.suffix || 'FLAC').toUpperCase()} · Lossless`
+            : `${String(tr.suffix || 'audio').toUpperCase()}${tr.bitRate ? ` ${tr.bitRate}k` : ''}`;
           const artistHtml = tr.artistId
             ? `<button class="meta-link" data-jump-artist="${escapeHtml(tr.artistId)}" type="button">${escapeHtml(tr.artist)}</button>`
             : escapeHtml(tr.artist);
@@ -1730,8 +2198,8 @@ function buildTrackTableHTML(tracks, opts = {}) {
             ? `<button class="meta-link" data-jump-album="${escapeHtml(tr.albumId)}" type="button">${escapeHtml(tr.album)}</button>`
             : escapeHtml(tr.album);
           return `
-        <tr class="track-row" data-track-idx="${idx}" data-track-id="${escapeHtml(tr.id)}">
-          <td class="track-idx-cell">
+        <tr class="track-row ${isSelected ? 'selected' : ''}" draggable="true" data-track-idx="${idx}" data-track-id="${escapeHtml(tr.id)}">
+          <td class="track-idx-cell" title="点击立即播放">
             <span class="track-num">${tr.trackNumber || idx + 1}</span>
             <span class="track-hover-play" aria-hidden="true">▶</span>
             <span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span></span>
@@ -1746,7 +2214,8 @@ function buildTrackTableHTML(tracks, opts = {}) {
             </div>
           </td>
           <td style="color:var(--text-secondary)">${albumHtml}</td>
-          <td><span class="badge">${escapeHtml(tr.suffix || 'audio')}</span></td>
+          <td><span class="badge ${lossless ? 'badge-lossless' : ''}">${escapeHtml(qualityLabel)}</span></td>
+          <td class="track-duration-cell">${tr.duration ? formatTime(tr.duration) : '—'}</td>
           <td style="text-align:right;white-space:nowrap">
             <button class="icon-btn ${isStarred ? 'active' : ''}" data-star-id="${escapeHtml(tr.id)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}">${isStarred ? '♥' : '♡'}</button>
             <button class="icon-btn ${isCached ? 'active' : ''}" data-cache-idx="${idx}" title="${isCached ? '已离线缓存（点击移除）' : '缓存到本地离线播放'}">${isCached ? '✓' : '↓'}</button>
@@ -1853,16 +2322,50 @@ function bindAlbumCards() {
 }
 
 function bindTrackRows(tracks, opts = {}, rootEl = els.viewContainer) {
+  state.currentTrackList = tracks;
   rootEl.querySelectorAll('.track-row').forEach((row) => {
     const idx = Number(row.dataset.trackIdx);
+    const tr = tracks[idx];
+    if (!tr) return;
+
+    // Single-click index/play cell plays immediately; single-click row selects (Shift/Cmd multi-select); double-click row plays
+    row.querySelector('.track-idx-cell')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      player.playQueue(tracks, idx);
+    });
     row.addEventListener('click', (e) => {
+      if (e.target.closest('button') || e.target.closest('.track-idx-cell')) return;
+      if (e.shiftKey && state.lastSelectedIdx >= 0) {
+        const start = Math.min(state.lastSelectedIdx, idx);
+        const end = Math.max(state.lastSelectedIdx, idx);
+        for (let i = start; i <= end; i++) {
+          if (tracks[i]) state.selectedTrackIds.add(tracks[i].id);
+        }
+      } else if (e.metaKey || e.ctrlKey) {
+        if (state.selectedTrackIds.has(tr.id)) state.selectedTrackIds.delete(tr.id);
+        else state.selectedTrackIds.add(tr.id);
+      } else {
+        const onlyThis = state.selectedTrackIds.size === 1 && state.selectedTrackIds.has(tr.id);
+        state.selectedTrackIds.clear();
+        if (!onlyThis) state.selectedTrackIds.add(tr.id);
+      }
+      state.lastSelectedIdx = idx;
+      syncBatchBar(rootEl);
+    });
+    row.addEventListener('dblclick', (e) => {
       if (e.target.closest('button')) return;
       player.playQueue(tracks, idx);
     });
     row.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      const tr = tracks[idx];
-      if (tr) openTrackContextMenu(tr, tracks, idx, e.clientX, e.clientY, opts);
+      openTrackContextMenu(tr, tracks, idx, e.clientX, e.clientY, opts);
+    });
+    row.addEventListener('dragstart', (e) => {
+      const ids = state.selectedTrackIds.has(tr.id) && state.selectedTrackIds.size > 1
+        ? Array.from(state.selectedTrackIds)
+        : [tr.id];
+      e.dataTransfer.setData('application/x-openmusic-tracks', JSON.stringify(ids));
+      e.dataTransfer.effectAllowed = 'copy';
     });
   });
   rootEl.querySelectorAll('[data-jump-artist]').forEach((btn) => {
@@ -2055,18 +2558,20 @@ function openShortcutsModal() {
     <h3 style="margin:0 0 12px">键盘快捷键</h3>
     <div class="shortcut-grid">
       <span>播放 / 暂停</span><kbd>Space</kbd>
+      <span>打开悬浮命令面板</span><kbd>⌘ / Ctrl + K</kbd>
+      <span>沉浸式全屏歌词舞台</span><kbd>F</kbd>
       <span>聚焦全局搜索</span><kbd>/</kbd>
-      <span>快捷命令搜索</span><kbd>⌘ / Ctrl + K</kbd>
       <span>快退 / 快进 5 秒</span><kbd>← / →</kbd>
       <span>上一首 / 下一首</span><kbd>Shift + ← / →</kbd>
       <span>音量增大 / 减小</span><kbd>↑ / ↓</kbd>
       <span>静音切换</span><kbd>M</kbd>
       <span>随机播放切换</span><kbd>S</kbd>
       <span>循环模式切换</span><kbd>R</kbd>
-      <span>打开 / 关闭歌词面板</span><kbd>L</kbd>
+      <span>打开 / 关闭歌词抽屉</span><kbd>L</kbd>
       <span>打开 / 关闭待播队列</span><kbd>Q</kbd>
       <span>页面后退 / 前进</span><kbd>Alt + ← / →</kbd>
-      <span>关闭弹窗 / 菜单 / 抽屉</span><kbd>Esc</kbd>
+      <span>多选歌曲（列表内）</span><kbd>Shift / ⌘ + 点击</kbd>
+      <span>关闭舞台 / 面板 / 弹窗</span><kbd>Esc</kbd>
       <span>显示快捷键说明</span><kbd>?</kbd>
     </div>
     <div class="modal-actions">
@@ -2084,6 +2589,139 @@ function bindEvents() {
   els.navBackBtn?.addEventListener('click', goBack);
   els.navForwardBtn?.addEventListener('click', goForward);
   els.shortcutsBtn?.addEventListener('click', openShortcutsModal);
+  els.cmdPaletteBtn?.addEventListener('click', openCmdPalette);
+  els.stickyPlayBtn?.addEventListener('click', () => {
+    if (typeof state.stickyPlayAction === 'function') state.stickyPlayAction();
+  });
+
+  els.sidebarCollapseBtn?.addEventListener('click', () => {
+    applySidebarCollapse(!state.sidebarCollapsed);
+  });
+  els.sidebarLibFilter?.addEventListener('input', (e) => {
+    state.sidebarFilter = e.target.value.trim().toLowerCase();
+    renderSidebarPlaylistsDOM();
+  });
+
+  // Scroll-linked sticky topbar & floating play button
+  els.mainScroll?.addEventListener('scroll', () => {
+    closeContextMenu();
+    const top = els.mainScroll.scrollTop;
+    els.topbar?.classList.toggle('scrolled', top > 24);
+    const showStickyPlay = Boolean(state.stickyPlayAction) && top > 180;
+    els.stickyPlayBtn?.classList.toggle('hidden', !showStickyPlay);
+  }, { passive: true });
+
+  // Full-screen Apple Music Fluid Stage controls
+  els.stageToggleBtn?.addEventListener('click', () => {
+    if (state.stageOpen) closeStage();
+    else openStage();
+  });
+  els.stageCloseBtn?.addEventListener('click', closeStage);
+  els.stagePrevBtn?.addEventListener('click', () => player.prev());
+  els.stageNextBtn?.addEventListener('click', () => player.next());
+  els.stagePlayBtn?.addEventListener('click', () => player.togglePlay());
+  els.stageStarBtn?.addEventListener('click', () => {
+    const cur = player.currentTrack();
+    if (cur) toggleStarTrack(cur.id).catch((err) => showToast(err.message, 'error'));
+  });
+  els.stageSeekBar?.addEventListener('pointerdown', () => { state.isSeeking = true; });
+  els.stageSeekBar?.addEventListener('pointerup', () => { state.isSeeking = false; });
+  els.stageSeekBar?.addEventListener('pointercancel', () => { state.isSeeking = false; });
+  els.stageSeekBar?.addEventListener('change', (e) => {
+    state.isSeeking = false;
+    const ratio = Number(e.target.value) / 1000;
+    updateRangeFill(els.stageSeekBar, ratio);
+    player.seekRatio(ratio);
+  });
+  els.stageSeekBar?.addEventListener('input', (e) => {
+    const ratio = Number(e.target.value) / 1000;
+    updateRangeFill(els.stageSeekBar, ratio);
+    if (!state.isSeeking) {
+      player.seekRatio(ratio);
+    }
+  });
+
+  // Command Palette events
+  els.cmdPaletteBackdrop?.addEventListener('click', (e) => {
+    if (e.target === els.cmdPaletteBackdrop) closeCmdPalette();
+  });
+  let cmdTimer;
+  els.cmdPaletteInput?.addEventListener('input', (e) => {
+    clearTimeout(cmdTimer);
+    cmdTimer = setTimeout(() => renderCmdPalette(e.target.value), 120);
+  });
+  els.cmdPaletteInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (state.cmdItems.length) {
+        state.cmdActiveIdx = (state.cmdActiveIdx + 1) % state.cmdItems.length;
+        highlightCmdItem();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (state.cmdItems.length) {
+        state.cmdActiveIdx = (state.cmdActiveIdx - 1 + state.cmdItems.length) % state.cmdItems.length;
+        highlightCmdItem();
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const item = state.cmdItems[state.cmdActiveIdx];
+      if (item) execCmdItem(item, { shiftKey: e.shiftKey });
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCmdPalette();
+    }
+  });
+
+  // Multi-Select Batch Action Bar
+  els.batchClearBtn?.addEventListener('click', clearSelection);
+  els.batchPlayNextBtn?.addEventListener('click', () => {
+    const picked = getSelectedTracks();
+    if (!picked.length) return;
+    for (let i = picked.length - 1; i >= 0; i--) {
+      player.playNext(picked[i]);
+    }
+    showToast(`已将 ${picked.length} 首歌曲插队到下一首`, 'success');
+    clearSelection();
+  });
+  els.batchAddQueueBtn?.addEventListener('click', () => {
+    const picked = getSelectedTracks();
+    if (!picked.length) return;
+    picked.forEach((tr) => player.addToQueue(tr));
+    showToast(`已将 ${picked.length} 首歌曲加入待播队列`, 'success');
+    clearSelection();
+  });
+  els.batchAddPlBtn?.addEventListener('click', () => {
+    const picked = getSelectedTracks();
+    if (picked.length) openBatchAddToPlaylistModal(picked.map((t) => t.id));
+  });
+  els.batchCacheBtn?.addEventListener('click', async () => {
+    const picked = getSelectedTracks();
+    if (!picked.length) return;
+    showToast(`开始批量离线缓存 ${picked.length} 首歌曲…`);
+    let ok = 0;
+    for (const tr of picked) {
+      try {
+        if (!offline.isCached(tr.id)) {
+          await offline.cacheTrack(tr, player.quality);
+        }
+        ok++;
+      } catch {
+        // continue remaining tracks
+      }
+    }
+    els.viewContainer.querySelectorAll('.track-row').forEach((row) => {
+      const tid = row.dataset.trackId;
+      const cacheBtn = row.querySelector('[data-cache-idx]');
+      if (cacheBtn && tid && offline.isCached(tid)) {
+        cacheBtn.textContent = '✓';
+        cacheBtn.classList.add('active');
+      }
+    });
+    renderNowPlaying();
+    showToast(`已完成 ${ok}/${picked.length} 首离线缓存`, 'success');
+    clearSelection();
+  });
 
   const handleSearch = (val) => {
     state.search = val.trim();
@@ -2114,7 +2752,7 @@ function bindEvents() {
     showToast(next === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
   });
 
-  els.playerCover.addEventListener('click', () => openDrawer('now'));
+  els.playerCover.addEventListener('click', () => openStage());
   els.playerStarBtn.addEventListener('click', () => {
     const cur = player.currentTrack();
     if (cur) toggleStarTrack(cur.id).catch((err) => showToast(err.message, 'error'));
@@ -2191,7 +2829,6 @@ function bindEvents() {
       closeContextMenu();
     }
   });
-  els.mainScroll?.addEventListener('scroll', closeContextMenu, { passive: true });
   window.addEventListener('resize', closeContextMenu);
 
   els.modalBackdrop.addEventListener('click', (e) => {
@@ -2201,14 +2838,17 @@ function bindEvents() {
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      els.globalSearch?.focus();
-      els.globalSearch?.select();
+      if (state.cmdOpen) closeCmdPalette();
+      else openCmdPalette();
       return;
     }
     if (e.key === 'Escape') {
       closeContextMenu();
-      if (!els.modalBackdrop.classList.contains('hidden')) closeModal();
+      if (state.cmdOpen) closeCmdPalette();
+      else if (state.stageOpen) closeStage();
+      else if (!els.modalBackdrop.classList.contains('hidden')) closeModal();
       else if (!els.sideDrawer.classList.contains('hidden')) closeDrawer();
+      else if (state.selectedTrackIds.size) clearSelection();
       return;
     }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
@@ -2226,6 +2866,10 @@ function bindEvents() {
     if (e.code === 'Space') {
       e.preventDefault();
       player.togglePlay();
+    } else if (e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      if (state.stageOpen) closeStage();
+      else openStage();
     } else if (e.key === '/') {
       e.preventDefault();
       els.globalSearch?.focus();
@@ -2282,6 +2926,7 @@ function bindEvents() {
 async function boot() {
   initTheme();
   initAccent();
+  applySidebarCollapse(localStorage.getItem('openmusic-sidebar-collapsed') === '1');
   updateRangeFill(els.volumeBar, player.volume);
   bindEvents();
   connect.connect();
