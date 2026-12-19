@@ -24,6 +24,7 @@ Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿�
   - `action: 'search'` → 返回数组 `[{name, singer, albumName, id, source, interval, meta}]`
 - 音质按 `inited` 的 `qualitys` 动态列出（不限于官方文档四档，suyin 的 hires/atmos/master 也支持）
 - 解析失败会按音质从高到低回退；返回结果中的实际 `quality` 会反馈给 UI
+- 兼容补丁：`oiapi.net/api/Music_163` 现在把结果放到 `data.items[]`，host 会把第一条折回 `data`，让 suyin 的网易分支继续可用；实测 kw/kg/tx/wy/mg 五源首条结果 `musicUrl` 均可解析
 - 支持 `showConfigView`：当前 Auralis 不弹脚本自定义配置窗口（suyin 的 QQ Key 使用脚本内置默认值）
 
 ## API

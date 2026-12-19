@@ -64,7 +64,16 @@ function requestImpl(url, options, callback) {
       }
       if (body && typeof body === 'object' && !(body instanceof FormData)) body = JSON.stringify(body);
       const res = await fetch(url, { method: (options?.method || 'GET').toUpperCase(), headers, body, signal: ctrl.signal, redirect: 'follow' });
-      const text = await res.text();
+      let text = await res.text();
+      // Compatibility: oiapi.net/api/Music_163 now returns data.items[] instead of data.url.
+      // suyin (LX source script) still reads data.url; fold the first item back so it works.
+      try {
+        const j = JSON.parse(text);
+        if (j && j.code === 0 && j.data && Array.isArray(j.data.items) && j.data.items[0] && !j.data.url) {
+          j.data = j.data.items[0] || j.data;
+          text = JSON.stringify(j);
+        }
+      } catch {}
       const h = {};
       for (const [k, v] of res.headers.entries()) h[k] = v;
       const resp = { statusCode: res.status, status: res.status, headers: h, body: text };
