@@ -1,0 +1,399 @@
+import { api } from './api.js';
+
+/**
+ * Audio playback controller with:
+ * - Dual <audio> preloading for Gapless playback & optional Crossfade (0-8s)
+ * - ReplayGain loudness normalization via Web Audio API GainNode
+ * - Optional FFmpeg transcode quality selection
+ * - Automatic scrobble reporting & OS Media Session API integration
+ */
+export class Player {
+  constructor(primaryAudioEl, callbacks = {}) {
+    this.decks = [primaryAudioEl, this.createSecondaryAudio()];
+    this.activeDeckIdx = 0;
+    this.audio = this.decks[0];
+    this.cb = callbacks;
+    this.queue = [];
+    this.currentIndex = -1;
+    this.shuffle = false;
+    this.repeat = 'off'; // 'off' | 'all' | 'one'
+    this.volume = 0.85;
+    this.muted = false;
+
+    // Phase 3 settings persisted in localStorage
+    this.quality = localStorage.getItem('openmusic_quality') || 'original';
+    this.gapless = localStorage.getItem('openmusic_gapless') !== 'false';
+    this.crossfadeSec = Number(localStorage.getItem('openmusic_crossfade') || 0);
+    this.replayGainMode = localStorage.getItem('openmusic_replaygain') || 'track'; // 'off' | 'track' | 'album'
+
+    this.preloadedTrackId = null;
+    this.crossfading = false;
+    this.scrobbledTrackId = null;
+    this.objectUrls = new Map();
+
+    // Web Audio API graph for ReplayGain (initialized lazily on user gesture)
+    this.audioCtx = null;
+    this.gainNodes = [null, null];
+
+    this.decks.forEach((el, idx) => {
+      el.volume = this.volume;
+      el.crossOrigin = 'anonymous';
+      el.addEventListener('timeupdate', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.handleTimeUpdate(el);
+      });
+      el.addEventListener('loadedmetadata', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.cb.onTimeUpdate?.(el.currentTime, el.duration);
+      });
+      el.addEventListener('play', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.cb.onStateChange?.(true);
+      });
+      el.addEventListener('pause', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.cb.onStateChange?.(false);
+      });
+      el.addEventListener('ended', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.handleEnded();
+      });
+      el.addEventListener('error', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.cb.onError?.('音频加载失败，请检查文件或 WebDAV 连通性');
+      });
+    });
+
+    this.bindMediaSession();
+  }
+
+  createSecondaryAudio() {
+    const el = document.createElement('audio');
+    el.preload = 'auto';
+    el.style.display = 'none';
+    document.body.appendChild(el);
+    return el;
+  }
+
+  setQuality(q) {
+    this.quality = q || 'original';
+    localStorage.setItem('openmusic_quality', this.quality);
+  }
+
+  setGapless(enabled) {
+    this.gapless = Boolean(enabled);
+    localStorage.setItem('openmusic_gapless', String(this.gapless));
+  }
+
+  setCrossfade(sec) {
+    this.crossfadeSec = Math.max(0, Math.min(8, Number(sec) || 0));
+    localStorage.setItem('openmusic_crossfade', String(this.crossfadeSec));
+  }
+
+  setReplayGainMode(mode) {
+    this.replayGainMode = mode || 'off';
+    localStorage.setItem('openmusic_replaygain', this.replayGainMode);
+    this.applyReplayGain(this.activeDeckIdx, this.currentTrack());
+  }
+
+  ensureAudioGraph() {
+    if (this.audioCtx || typeof AudioContext === 'undefined') return;
+    try {
+      this.audioCtx = new AudioContext();
+      this.decks.forEach((el, idx) => {
+        const src = this.audioCtx.createMediaElementSource(el);
+        const gain = this.audioCtx.createGain();
+        src.connect(gain);
+        gain.connect(this.audioCtx.destination);
+        this.gainNodes[idx] = gain;
+      });
+    } catch {
+      this.audioCtx = null;
+    }
+  }
+
+  applyReplayGain(deckIdx, track) {
+    const gainNode = this.gainNodes[deckIdx];
+    if (!gainNode) return;
+    if (!track || this.replayGainMode === 'off') {
+      gainNode.gain.value = 1.0;
+      return;
+    }
+    const db = this.replayGainMode === 'album'
+      ? (track.replayGainAlbum || track.replayGainTrack || 0)
+      : (track.replayGainTrack || track.replayGainAlbum || 0);
+    // Clamp gain between -18dB and +6dB to avoid clipping
+    const clamped = Math.max(-18, Math.min(6, db));
+    gainNode.gain.value = Math.pow(10, clamped / 20);
+  }
+
+  currentTrack() {
+    if (this.currentIndex < 0 || this.currentIndex >= this.queue.length) return null;
+    return this.queue[this.currentIndex];
+  }
+
+  peekNextIndex() {
+    if (!this.queue.length) return -1;
+    if (this.repeat === 'one') return this.currentIndex;
+    if (this.shuffle && this.queue.length > 1) return -1;
+    if (this.currentIndex + 1 < this.queue.length) return this.currentIndex + 1;
+    if (this.repeat === 'all') return 0;
+    return -1;
+  }
+
+  playQueue(tracks, startIndex = 0) {
+    if (!tracks || !tracks.length) return;
+    this.queue = [...tracks];
+    this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
+    this.loadAndPlay(this.queue[this.currentIndex]);
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  async resolveUrl(track) {
+    if (this.cb.resolveUrl) {
+      return await this.cb.resolveUrl(track, this.quality);
+    }
+    return api.streamUrl(track.id, this.quality);
+  }
+
+  async preloadNext() {
+    if (!this.gapless && this.crossfadeSec <= 0) return;
+    const nextIdx = this.peekNextIndex();
+    if (nextIdx < 0 || nextIdx === this.currentIndex) return;
+    const nextTrack = this.queue[nextIdx];
+    if (!nextTrack || this.preloadedTrackId === nextTrack.id) return;
+
+    const standbyIdx = 1 - this.activeDeckIdx;
+    const standby = this.decks[standbyIdx];
+    const url = await this.resolveUrl(nextTrack);
+    standby.src = url;
+    standby.load();
+    this.preloadedTrackId = nextTrack.id;
+  }
+
+  async loadAndPlay(track, usePreloadedStandby = false) {
+    if (!track) return;
+    this.ensureAudioGraph();
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+
+    this.scrobbledTrackId = null;
+    this.crossfading = false;
+
+    if (usePreloadedStandby && this.preloadedTrackId === track.id) {
+      const oldAudio = this.audio;
+      this.activeDeckIdx = 1 - this.activeDeckIdx;
+      this.audio = this.decks[this.activeDeckIdx];
+      this.preloadedTrackId = null;
+
+      oldAudio.pause();
+      oldAudio.currentTime = 0;
+      this.audio.volume = this.muted ? 0 : this.volume;
+      this.applyReplayGain(this.activeDeckIdx, track);
+      this.audio.play().catch((err) => {
+        this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
+      });
+    } else {
+      const standby = this.decks[1 - this.activeDeckIdx];
+      standby.pause();
+      standby.removeAttribute('src');
+      this.preloadedTrackId = null;
+
+      const url = await this.resolveUrl(track);
+      this.audio.src = url;
+      this.audio.volume = this.muted ? 0 : this.volume;
+      this.applyReplayGain(this.activeDeckIdx, track);
+      this.audio.play().catch((err) => {
+        this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
+      });
+    }
+
+    this.updateMediaSession(track);
+    this.cb.onTrackChange?.(track, this.currentIndex);
+  }
+
+  handleTimeUpdate(el) {
+    const cur = el.currentTime;
+    const dur = el.duration;
+    this.cb.onTimeUpdate?.(cur, dur);
+
+    const track = this.currentTrack();
+    if (!track) return;
+
+    // Scrobble once after 30s or 50% of track
+    if (this.scrobbledTrackId !== track.id && Number.isFinite(dur) && dur > 5) {
+      if (cur >= 30 || cur >= dur * 0.5) {
+        this.scrobbledTrackId = track.id;
+        api.scrobble(track.id).catch(() => {});
+      }
+    }
+
+    // Preload next track 15s before end
+    if (Number.isFinite(dur) && dur > 15 && dur - cur <= 15) {
+      this.preloadNext();
+    }
+
+    // Crossfade trigger when enabled
+    if (this.crossfadeSec > 0 && !this.crossfading && Number.isFinite(dur) && dur > this.crossfadeSec + 2) {
+      const remaining = dur - cur;
+      const nextIdx = this.peekNextIndex();
+      if (remaining <= this.crossfadeSec && nextIdx >= 0 && nextIdx !== this.currentIndex && this.preloadedTrackId === this.queue[nextIdx].id) {
+        this.startCrossfade(nextIdx, remaining);
+      }
+    }
+  }
+
+  startCrossfade(nextIdx, durationSec) {
+    this.crossfading = true;
+    const nextTrack = this.queue[nextIdx];
+    const outgoing = this.audio;
+    const incomingIdx = 1 - this.activeDeckIdx;
+    const incoming = this.decks[incomingIdx];
+
+    this.currentIndex = nextIdx;
+    this.activeDeckIdx = incomingIdx;
+    this.audio = incoming;
+    this.preloadedTrackId = null;
+    this.scrobbledTrackId = null;
+
+    incoming.volume = 0;
+    this.applyReplayGain(incomingIdx, nextTrack);
+    incoming.play().catch(() => {});
+
+    this.updateMediaSession(nextTrack);
+    this.cb.onTrackChange?.(nextTrack, this.currentIndex);
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+
+    const steps = 20;
+    const stepMs = Math.max(50, (durationSec * 1000) / steps);
+    let step = 0;
+    const timer = setInterval(() => {
+      step += 1;
+      const ratio = Math.min(1, step / steps);
+      const targetVol = this.muted ? 0 : this.volume;
+      incoming.volume = targetVol * ratio;
+      outgoing.volume = targetVol * (1 - ratio);
+      if (step >= steps) {
+        clearInterval(timer);
+        outgoing.pause();
+        outgoing.currentTime = 0;
+        outgoing.volume = targetVol;
+        this.crossfading = false;
+      }
+    }, stepMs);
+  }
+
+  togglePlay() {
+    if (!this.currentTrack()) return;
+    if (this.audio.paused) {
+      this.audio.play().catch(() => {});
+    } else {
+      this.audio.pause();
+    }
+  }
+
+  seekRatio(ratio) {
+    if (!Number.isFinite(this.audio.duration) || this.audio.duration <= 0) return;
+    this.audio.currentTime = Math.max(0, Math.min(1, ratio)) * this.audio.duration;
+  }
+
+  seekSeconds(sec) {
+    if (!Number.isFinite(this.audio.duration)) return;
+    this.audio.currentTime = Math.max(0, Math.min(this.audio.duration, sec));
+  }
+
+  setVolume(val) {
+    this.muted = false;
+    this.volume = Math.max(0, Math.min(1, val));
+    this.audio.muted = false;
+    this.audio.volume = this.volume;
+  }
+
+  toggleMute() {
+    this.muted = !this.muted;
+    this.audio.muted = this.muted;
+    return this.muted;
+  }
+
+  toggleShuffle() {
+    this.shuffle = !this.shuffle;
+    return this.shuffle;
+  }
+
+  cycleRepeat() {
+    this.repeat = this.repeat === 'off' ? 'all' : this.repeat === 'all' ? 'one' : 'off';
+    return this.repeat;
+  }
+
+  next(preferPreloaded = false) {
+    if (!this.queue.length) return;
+    if (this.shuffle && this.queue.length > 1) {
+      let nextIdx = this.currentIndex;
+      while (nextIdx === this.currentIndex) {
+        nextIdx = Math.floor(Math.random() * this.queue.length);
+      }
+      this.currentIndex = nextIdx;
+    } else if (this.currentIndex + 1 < this.queue.length) {
+      this.currentIndex += 1;
+    } else if (this.repeat === 'all') {
+      this.currentIndex = 0;
+    } else {
+      return;
+    }
+    this.loadAndPlay(this.queue[this.currentIndex], preferPreloaded);
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  prev() {
+    if (!this.queue.length) return;
+    if (this.audio.currentTime > 3) {
+      this.audio.currentTime = 0;
+      return;
+    }
+    if (this.currentIndex > 0) {
+      this.currentIndex -= 1;
+    } else if (this.repeat === 'all') {
+      this.currentIndex = this.queue.length - 1;
+    } else {
+      this.audio.currentTime = 0;
+      return;
+    }
+    this.loadAndPlay(this.queue[this.currentIndex], false);
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  handleEnded() {
+    if (this.crossfading) return;
+    if (this.repeat === 'one') {
+      this.audio.currentTime = 0;
+      this.audio.play().catch(() => {});
+      return;
+    }
+    this.next(this.gapless);
+  }
+
+  bindMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    ms.setActionHandler('play', () => this.audio.play().catch(() => {}));
+    ms.setActionHandler('pause', () => this.audio.pause());
+    ms.setActionHandler('previoustrack', () => this.prev());
+    ms.setActionHandler('nexttrack', () => this.next());
+    ms.setActionHandler('seekto', (details) => {
+      if (details.seekTime != null) this.seekSeconds(details.seekTime);
+    });
+  }
+
+  updateMediaSession(track) {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      artwork: [
+        { src: api.coverUrl(track.id), sizes: '400x400', type: 'image/svg+xml' },
+      ],
+    });
+  }
+}

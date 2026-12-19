@@ -1,0 +1,85 @@
+async function request(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+  if (res.status === 204) return null;
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) {
+    throw new Error((data && data.error) || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export const api = {
+  health: () => request('/api/health'),
+  scanLibrary: () => request('/api/library/scan', { method: 'POST' }),
+  tracks: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/api/tracks${qs ? `?${qs}` : ''}`);
+  },
+  starred: () => request('/api/starred'),
+  starTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'POST' }),
+  unstarTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'DELETE' }),
+  scrobble: (id) => request(`/api/tracks/${encodeURIComponent(id)}/scrobble`, { method: 'POST' }),
+  smartPlaylists: () => request('/api/smart-playlists'),
+  albums: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/api/albums${qs ? `?${qs}` : ''}`);
+  },
+  album: (id) => request(`/api/albums/${encodeURIComponent(id)}`),
+  artists: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/api/artists${qs ? `?${qs}` : ''}`);
+  },
+  artist: (id) => request(`/api/artists/${encodeURIComponent(id)}`),
+  playlists: () => request('/api/playlists'),
+  playlist: (id) => request(`/api/playlists/${encodeURIComponent(id)}`),
+  createPlaylist: (payload) =>
+    request('/api/playlists', { method: 'POST', body: JSON.stringify(payload) }),
+  deletePlaylist: (id) =>
+    request(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  addTrackToPlaylist: (playlistId, trackId) =>
+    request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId }),
+    }),
+  removeTrackFromPlaylist: (playlistId, trackId) =>
+    request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`, {
+      method: 'DELETE',
+    }),
+  sources: () => request('/api/sources'),
+  createSource: (payload) =>
+    request('/api/sources', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteSource: (id) =>
+    request(`/api/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testSource: (id) =>
+    request(`/api/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  users: () => request('/api/users'),
+  createUser: (payload) =>
+    request('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteUser: (username) =>
+    request(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
+  lyrics: (id, scrape = false) =>
+    request(`/api/lyrics/${encodeURIComponent(id)}${scrape ? '?scrape=true' : ''}`),
+  fetchLyrics: (id) =>
+    request(`/api/lyrics/${encodeURIComponent(id)}/fetch`, { method: 'POST' }),
+  connectDevices: () => request('/api/connect/devices'),
+  subsonicInfo: () => request('/api/subsonic/info'),
+  coverUrl: (id) => `/api/cover/${encodeURIComponent(id || '')}`,
+  streamUrl: (id, quality = 'original') => {
+    const base = `/api/stream/${encodeURIComponent(id)}`;
+    if (!quality || quality === 'original') return base;
+    const [format, maxBitRate] = quality.split('-');
+    const qs = new URLSearchParams();
+    if (format) qs.set('format', format);
+    if (maxBitRate) qs.set('maxBitRate', maxBitRate);
+    return `${base}?${qs.toString()}`;
+  },
+};

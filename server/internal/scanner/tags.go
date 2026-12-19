@@ -1,0 +1,685 @@
+package scanner
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// AudioMeta holds unified metadata extracted from MP3 (ID3v2), FLAC, or MP4/M4A files.
+type AudioMeta struct {
+	Title           string
+	Artist          string
+	Album           string
+	Genre           string
+	Year            int
+	Track           int
+	Disc            int
+	Duration        int     // seconds
+	BitRate         int     // kbps
+	ReplayGainTrack float64 // dB
+	ReplayGainAlbum float64 // dB
+	HasEmbeddedArt  bool
+}
+
+// ReadAudioMetadata inspects a local audio file and parses embedded tags & cover presence.
+func ReadAudioMetadata(path string) (AudioMeta, bool) {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".mp3":
+		return readID3v2Full(path)
+	case ".flac":
+		return readFLACMeta(path)
+	case ".m4a", ".mp4", ".aac":
+		return readMP4Meta(path)
+	default:
+		return AudioMeta{}, false
+	}
+}
+
+// ExtractEmbeddedCover extracts embedded cover art bytes and MIME type from MP3 (APIC),
+// FLAC (PICTURE), or MP4/M4A (covr) files on demand.
+func ExtractEmbeddedCover(path string) ([]byte, string, bool) {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".mp3":
+		return extractID3Cover(path)
+	case ".flac":
+		return extractFLACCover(path)
+	case ".m4a", ".mp4":
+		return extractMP4Cover(path)
+	default:
+		return nil, "", false
+	}
+}
+
+func parseGainDB(raw string) (float64, bool) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimSuffix(s, "db")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseSlashInt(raw string) int {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func parseYear(raw string) int {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 4 {
+		if y, err := strconv.Atoi(s[:4]); err == nil && y >= 1900 && y <= 2100 {
+			return y
+		}
+	}
+	return 0
+}
+
+// --- ID3v2 (MP3) ---
+
+func readID3v2Full(path string) (AudioMeta, bool) {
+	buf, ver, ok := readID3v2TagBytes(path, 2*1024*1024)
+	if !ok {
+		return AudioMeta{}, false
+	}
+	var out AudioMeta
+	pos := 0
+	for pos+10 <= len(buf) {
+		frameID := string(buf[pos : pos+4])
+		if frameID[0] == 0 {
+			break
+		}
+		frameSize := id3FrameSize(buf[pos+4:pos+8], ver)
+		pos += 10
+		if frameSize <= 0 || pos+frameSize > len(buf) {
+			break
+		}
+		payload := buf[pos : pos+frameSize]
+		pos += frameSize
+
+		switch frameID {
+		case "TIT2":
+			out.Title = decodeID3Text(payload)
+		case "TPE1":
+			out.Artist = decodeID3Text(payload)
+		case "TALB":
+			out.Album = decodeID3Text(payload)
+		case "TCON":
+			out.Genre = decodeID3Text(payload)
+		case "TYER", "TDRC":
+			if y := parseYear(decodeID3Text(payload)); y > 0 {
+				out.Year = y
+			}
+		case "TRCK":
+			if tr := parseSlashInt(decodeID3Text(payload)); tr > 0 {
+				out.Track = tr
+			}
+		case "TPOS":
+			if d := parseSlashInt(decodeID3Text(payload)); d > 0 {
+				out.Disc = d
+			}
+		case "TLEN":
+			if ms, err := strconv.Atoi(decodeID3Text(payload)); err == nil && ms > 0 {
+				out.Duration = ms / 1000
+			}
+		case "APIC":
+			if _, _, ok := parseAPICPayload(payload); ok {
+				out.HasEmbeddedArt = true
+			}
+		case "TXXX":
+			k, v := decodeID3TXXX(payload)
+			switch strings.ToUpper(strings.TrimSpace(k)) {
+			case "REPLAYGAIN_TRACK_GAIN":
+				if g, ok := parseGainDB(v); ok {
+					out.ReplayGainTrack = g
+				}
+			case "REPLAYGAIN_ALBUM_GAIN":
+				if g, ok := parseGainDB(v); ok {
+					out.ReplayGainAlbum = g
+				}
+			}
+		}
+	}
+	return out, true
+}
+
+func extractID3Cover(path string) ([]byte, string, bool) {
+	buf, ver, ok := readID3v2TagBytes(path, 8*1024*1024)
+	if !ok {
+		return nil, "", false
+	}
+	pos := 0
+	for pos+10 <= len(buf) {
+		frameID := string(buf[pos : pos+4])
+		if frameID[0] == 0 {
+			break
+		}
+		frameSize := id3FrameSize(buf[pos+4:pos+8], ver)
+		pos += 10
+		if frameSize <= 0 || pos+frameSize > len(buf) {
+			break
+		}
+		payload := buf[pos : pos+frameSize]
+		pos += frameSize
+		if frameID == "APIC" {
+			if img, mime, ok := parseAPICPayload(payload); ok {
+				return img, mime, true
+			}
+		}
+	}
+	return nil, "", false
+}
+
+func readID3v2TagBytes(path string, maxBytes int) ([]byte, byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, false
+	}
+	defer f.Close()
+
+	var hdr [10]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return nil, 0, false
+	}
+	if string(hdr[0:3]) != "ID3" {
+		return nil, 0, false
+	}
+	ver := hdr[3]
+	if ver != 3 && ver != 4 {
+		return nil, 0, false
+	}
+	tagSize := int(hdr[6]&0x7f)<<21 | int(hdr[7]&0x7f)<<14 | int(hdr[8]&0x7f)<<7 | int(hdr[9]&0x7f)
+	if tagSize <= 0 {
+		return nil, 0, false
+	}
+	if tagSize > maxBytes {
+		tagSize = maxBytes
+	}
+	buf := make([]byte, tagSize)
+	n, _ := io.ReadFull(f, buf)
+	return buf[:n], ver, true
+}
+
+func id3FrameSize(b []byte, ver byte) int {
+	if ver == 4 {
+		return int(b[0]&0x7f)<<21 | int(b[1]&0x7f)<<14 | int(b[2]&0x7f)<<7 | int(b[3]&0x7f)
+	}
+	return int(binary.BigEndian.Uint32(b))
+}
+
+func decodeID3TXXX(payload []byte) (string, string) {
+	if len(payload) < 2 {
+		return "", ""
+	}
+	enc := payload[0]
+	rest := payload[1:]
+	if enc == 1 || enc == 2 {
+		// Find double-null terminator on 2-byte boundary
+		for i := 0; i+1 < len(rest); i += 2 {
+			if rest[i] == 0 && rest[i+1] == 0 {
+				k := decodeID3Text(append([]byte{enc}, rest[:i]...))
+				v := decodeID3Text(append([]byte{enc}, rest[i+2:]...))
+				return k, v
+			}
+		}
+		return "", ""
+	}
+	idx := bytes.IndexByte(rest, 0)
+	if idx < 0 {
+		return "", ""
+	}
+	return strings.TrimSpace(string(rest[:idx])), strings.TrimSpace(strings.TrimRight(string(rest[idx+1:]), "\x00"))
+}
+
+func parseAPICPayload(payload []byte) ([]byte, string, bool) {
+	if len(payload) < 6 {
+		return nil, "", false
+	}
+	enc := payload[0]
+	rest := payload[1:]
+	mimeEnd := bytes.IndexByte(rest, 0)
+	if mimeEnd < 0 || mimeEnd+2 >= len(rest) {
+		return nil, "", false
+	}
+	mime := strings.TrimSpace(string(rest[:mimeEnd]))
+	if mime == "" || mime == "-->" {
+		mime = "image/jpeg"
+	}
+	// Skip MIME null + picture type byte
+	afterType := rest[mimeEnd+2:]
+	var imgData []byte
+	if enc == 1 || enc == 2 {
+		for i := 0; i+1 < len(afterType); i += 2 {
+			if afterType[i] == 0 && afterType[i+1] == 0 {
+				imgData = afterType[i+2:]
+				break
+			}
+		}
+	} else {
+		descEnd := bytes.IndexByte(afterType, 0)
+		if descEnd >= 0 && descEnd+1 < len(afterType) {
+			imgData = afterType[descEnd+1:]
+		}
+	}
+	if len(imgData) < 16 {
+		return nil, "", false
+	}
+	return imgData, mime, true
+}
+
+// --- FLAC (STREAMINFO + VORBIS_COMMENT + PICTURE) ---
+
+func readFLACMeta(path string) (AudioMeta, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return AudioMeta{}, false
+	}
+	defer f.Close()
+
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil || string(magic[:]) != "fLaC" {
+		return AudioMeta{}, false
+	}
+	var out AudioMeta
+	var fiSize int64
+	if fi, err := f.Stat(); err == nil {
+		fiSize = fi.Size()
+	}
+
+	for {
+		var hdr [4]byte
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			break
+		}
+		isLast := (hdr[0] & 0x80) != 0
+		blockType := hdr[0] & 0x7f
+		blockLen := int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
+		if blockLen < 0 || blockLen > 16*1024*1024 {
+			break
+		}
+
+		switch blockType {
+		case 0: // STREAMINFO
+			if blockLen >= 34 {
+				buf := make([]byte, blockLen)
+				if _, err := io.ReadFull(f, buf); err == nil {
+					sampleRate := uint32(buf[10])<<12 | uint32(buf[11])<<4 | uint32(buf[12]>>4)
+					totalSamples := uint64(buf[13]&0x0f)<<32 | uint64(binary.BigEndian.Uint32(buf[14:18]))
+					if sampleRate > 0 && totalSamples > 0 {
+						out.Duration = int(totalSamples / uint64(sampleRate))
+						if out.Duration > 0 && fiSize > 0 {
+							out.BitRate = int((fiSize * 8) / int64(out.Duration) / 1000)
+						}
+					}
+				}
+			} else {
+				_, _ = f.Seek(int64(blockLen), io.SeekCurrent)
+			}
+		case 4: // VORBIS_COMMENT
+			buf := make([]byte, blockLen)
+			if _, err := io.ReadFull(f, buf); err == nil {
+				parseVorbisComments(buf, &out)
+			}
+		case 6: // PICTURE
+			out.HasEmbeddedArt = true
+			_, _ = f.Seek(int64(blockLen), io.SeekCurrent)
+		default:
+			_, _ = f.Seek(int64(blockLen), io.SeekCurrent)
+		}
+		if isLast {
+			break
+		}
+	}
+	return out, true
+}
+
+func extractFLACCover(path string) ([]byte, string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", false
+	}
+	defer f.Close()
+
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil || string(magic[:]) != "fLaC" {
+		return nil, "", false
+	}
+	for {
+		var hdr [4]byte
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			break
+		}
+		isLast := (hdr[0] & 0x80) != 0
+		blockType := hdr[0] & 0x7f
+		blockLen := int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
+		if blockLen < 0 || blockLen > 16*1024*1024 {
+			break
+		}
+		if blockType == 6 && blockLen > 32 {
+			buf := make([]byte, blockLen)
+			if _, err := io.ReadFull(f, buf); err == nil {
+				if img, mime, ok := parseFLACPictureBlock(buf); ok {
+					return img, mime, true
+				}
+			}
+		} else {
+			_, _ = f.Seek(int64(blockLen), io.SeekCurrent)
+		}
+		if isLast {
+			break
+		}
+	}
+	return nil, "", false
+}
+
+func parseVorbisComments(buf []byte, out *AudioMeta) {
+	if len(buf) < 8 {
+		return
+	}
+	vendorLen := int(binary.LittleEndian.Uint32(buf[0:4]))
+	pos := 4 + vendorLen
+	if pos+4 > len(buf) {
+		return
+	}
+	count := int(binary.LittleEndian.Uint32(buf[pos : pos+4]))
+	pos += 4
+	for i := 0; i < count && pos+4 <= len(buf); i++ {
+		cLen := int(binary.LittleEndian.Uint32(buf[pos : pos+4]))
+		pos += 4
+		if cLen < 0 || pos+cLen > len(buf) {
+			break
+		}
+		entry := string(buf[pos : pos+cLen])
+		pos += cLen
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.ToUpper(strings.TrimSpace(entry[:eq]))
+		val := strings.TrimSpace(entry[eq+1:])
+		switch key {
+		case "TITLE":
+			out.Title = val
+		case "ARTIST":
+			out.Artist = val
+		case "ALBUM":
+			out.Album = val
+		case "GENRE":
+			out.Genre = val
+		case "DATE", "YEAR":
+			if y := parseYear(val); y > 0 {
+				out.Year = y
+			}
+		case "TRACKNUMBER":
+			if tr := parseSlashInt(val); tr > 0 {
+				out.Track = tr
+			}
+		case "DISCNUMBER":
+			if d := parseSlashInt(val); d > 0 {
+				out.Disc = d
+			}
+		case "REPLAYGAIN_TRACK_GAIN":
+			if g, ok := parseGainDB(val); ok {
+				out.ReplayGainTrack = g
+			}
+		case "REPLAYGAIN_ALBUM_GAIN":
+			if g, ok := parseGainDB(val); ok {
+				out.ReplayGainAlbum = g
+			}
+		}
+	}
+}
+
+func parseFLACPictureBlock(buf []byte) ([]byte, string, bool) {
+	if len(buf) < 32 {
+		return nil, "", false
+	}
+	pos := 4 // skip picture type
+	mimeLen := int(binary.BigEndian.Uint32(buf[pos : pos+4]))
+	pos += 4
+	if mimeLen < 0 || pos+mimeLen+4 > len(buf) {
+		return nil, "", false
+	}
+	mime := string(buf[pos : pos+mimeLen])
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	pos += mimeLen
+	descLen := int(binary.BigEndian.Uint32(buf[pos : pos+4]))
+	pos += 4 + descLen + 16 // skip description + width/height/depth/colors
+	if pos+4 > len(buf) {
+		return nil, "", false
+	}
+	imgLen := int(binary.BigEndian.Uint32(buf[pos : pos+4]))
+	pos += 4
+	if imgLen <= 0 || pos+imgLen > len(buf) {
+		return nil, "", false
+	}
+	return buf[pos : pos+imgLen], mime, true
+}
+
+// --- MP4 / M4A (moov -> mvhd / udta -> meta -> ilst) ---
+
+func readMP4Meta(path string) (AudioMeta, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return AudioMeta{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return AudioMeta{}, false
+	}
+	var out AudioMeta
+	found := parseMP4Container(f, 0, fi.Size(), &out, nil, nil)
+	if out.Duration > 0 && fi.Size() > 0 {
+		out.BitRate = int((fi.Size() * 8) / int64(out.Duration) / 1000)
+	}
+	return out, found
+}
+
+func extractMP4Cover(path string) ([]byte, string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, "", false
+	}
+	var img []byte
+	var mime string
+	parseMP4Container(f, 0, fi.Size(), nil, &img, &mime)
+	if len(img) > 0 {
+		return img, mime, true
+	}
+	return nil, "", false
+}
+
+func parseMP4Container(f *os.File, start, end int64, out *AudioMeta, coverOut *[]byte, mimeOut *string) bool {
+	pos := start
+	found := false
+	var hdr [8]byte
+	for pos+8 <= end {
+		if _, err := f.ReadAt(hdr[:], pos); err != nil {
+			break
+		}
+		size := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		atomType := string(hdr[4:8])
+		hdrLen := int64(8)
+		if size == 1 && pos+16 <= end {
+			var ext [8]byte
+			if _, err := f.ReadAt(ext[:], pos+8); err != nil {
+				break
+			}
+			size = int64(binary.BigEndian.Uint64(ext[:]))
+			hdrLen = 16
+		} else if size == 0 {
+			size = end - pos
+		}
+		if size < hdrLen || pos+size > end {
+			break
+		}
+		bodyStart := pos + hdrLen
+		bodyEnd := pos + size
+
+		switch atomType {
+		case "moov", "udta":
+			if parseMP4Container(f, bodyStart, bodyEnd, out, coverOut, mimeOut) {
+				found = true
+			}
+		case "meta":
+			// meta is a FullBox (4-byte version+flags before children)
+			if bodyStart+4 < bodyEnd {
+				if parseMP4Container(f, bodyStart+4, bodyEnd, out, coverOut, mimeOut) {
+					found = true
+				}
+			}
+		case "mvhd":
+			if out != nil && bodyEnd-bodyStart >= 24 {
+				buf := make([]byte, 32)
+				n, _ := f.ReadAt(buf, bodyStart)
+				if n >= 20 {
+					ver := buf[0]
+					if ver == 0 && n >= 20 {
+						timescale := binary.BigEndian.Uint32(buf[12:16])
+						dur := binary.BigEndian.Uint32(buf[16:20])
+						if timescale > 0 {
+							out.Duration = int(dur / timescale)
+							found = true
+						}
+					} else if ver == 1 && n >= 32 {
+						timescale := binary.BigEndian.Uint32(buf[20:24])
+						dur := binary.BigEndian.Uint64(buf[24:32])
+						if timescale > 0 {
+							out.Duration = int(dur / uint64(timescale))
+							found = true
+						}
+					}
+				}
+			}
+		case "ilst":
+			if parseMP4Ilst(f, bodyStart, bodyEnd, out, coverOut, mimeOut) {
+				found = true
+			}
+		}
+		pos += size
+	}
+	return found
+}
+
+func parseMP4Ilst(f *os.File, start, end int64, out *AudioMeta, coverOut *[]byte, mimeOut *string) bool {
+	pos := start
+	found := false
+	var hdr [8]byte
+	for pos+8 <= end {
+		if _, err := f.ReadAt(hdr[:], pos); err != nil {
+			break
+		}
+		size := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		atomType := string(hdr[4:8])
+		if size < 8 || pos+size > end {
+			break
+		}
+		data, dataType, ok := readMP4DataAtom(f, pos+8, pos+size)
+		if ok {
+			found = true
+			switch atomType {
+			case "\xa9nam":
+				if out != nil {
+					out.Title = strings.TrimSpace(string(data))
+				}
+			case "\xa9ART":
+				if out != nil {
+					out.Artist = strings.TrimSpace(string(data))
+				}
+			case "\xa9alb":
+				if out != nil {
+					out.Album = strings.TrimSpace(string(data))
+				}
+			case "\xa9gen":
+				if out != nil {
+					out.Genre = strings.TrimSpace(string(data))
+				}
+			case "\xa9day":
+				if out != nil {
+					if y := parseYear(string(data)); y > 0 {
+						out.Year = y
+					}
+				}
+			case "trkn":
+				if out != nil && len(data) >= 4 {
+					out.Track = int(binary.BigEndian.Uint16(data[2:4]))
+				}
+			case "disk":
+				if out != nil && len(data) >= 4 {
+					out.Disc = int(binary.BigEndian.Uint16(data[2:4]))
+				}
+			case "covr":
+				if out != nil && len(data) > 16 {
+					out.HasEmbeddedArt = true
+				}
+				if coverOut != nil && len(data) > 16 {
+					*coverOut = data
+					if mimeOut != nil {
+						if dataType == 14 {
+							*mimeOut = "image/png"
+						} else {
+							*mimeOut = "image/jpeg"
+						}
+					}
+				}
+			}
+		}
+		pos += size
+	}
+	return found
+}
+
+func readMP4DataAtom(f *os.File, start, end int64) ([]byte, uint32, bool) {
+	pos := start
+	var hdr [8]byte
+	for pos+8 <= end {
+		if _, err := f.ReadAt(hdr[:], pos); err != nil {
+			break
+		}
+		size := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		atomType := string(hdr[4:8])
+		if size < 8 || pos+size > end {
+			break
+		}
+		if atomType == "data" && size > 16 && size <= 16*1024*1024 {
+			var typeBuf [4]byte
+			if _, err := f.ReadAt(typeBuf[:], pos+8); err != nil {
+				return nil, 0, false
+			}
+			dataType := binary.BigEndian.Uint32(typeBuf[:]) & 0x00ffffff
+			payload := make([]byte, size-16)
+			if _, err := f.ReadAt(payload, pos+16); err != nil {
+				return nil, 0, false
+			}
+			return payload, dataType, true
+		}
+		pos += size
+	}
+	return nil, 0, false
+}

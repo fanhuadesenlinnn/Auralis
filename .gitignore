@@ -1,0 +1,10 @@
+.env
+data/
+music/
+*.log
+*.zip
+.DS_Store
+server/openmusic
+server/bin/
+client_flutter/build/
+client_flutter/.dart_tool/

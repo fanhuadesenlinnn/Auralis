@@ -1,0 +1,237 @@
+package connect
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeConn is an in-memory net.Conn: writes append to a buffer and reads block
+// until data arrives or the connection is closed.
+type fakeConn struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	closed bool
+	reader *bufio.Reader
+}
+
+func newFakeConn() *fakeConn {
+	c := &fakeConn{}
+	c.cond = sync.NewCond(&c.mu)
+	c.reader = bufio.NewReader(c)
+	return c
+}
+
+func (c *fakeConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	c.buf = append(c.buf, p...)
+	c.cond.Broadcast()
+	return len(p), nil
+}
+
+func (c *fakeConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for len(c.buf) == 0 && !c.closed {
+		c.cond.Wait()
+	}
+	if len(c.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.buf)
+	c.buf = c.buf[n:]
+	return n, nil
+}
+
+func (c *fakeConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *fakeConn) LocalAddr() net.Addr              { return fakeAddr{} }
+func (c *fakeConn) RemoteAddr() net.Addr             { return fakeAddr{} }
+func (c *fakeConn) SetDeadline(time.Time) error      { return nil }
+func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
+
+type fakeAddr struct{}
+
+func (fakeAddr) Network() string { return "fake" }
+func (fakeAddr) String() string  { return "fake" }
+
+func newPipeClient(t *testing.T, id string) (*clientConn, *fakeConn) {
+	t.Helper()
+	server := newFakeConn()
+	peer := server // loopback: frames written by the hub are read by the test peer
+	rw := bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server))
+	cc := &clientConn{
+		id:       id,
+		device:   Device{DeviceID: id, Name: id, LastSeen: time.Now()},
+		conn:     server,
+		rw:       rw,
+		closedCh: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		cc.close()
+	})
+	return cc, peer
+}
+
+func readEnvelope(t *testing.T, r net.Conn) Envelope {
+	t.Helper()
+	fc, ok := r.(*fakeConn)
+	if !ok {
+		t.Fatalf("readEnvelope expects *fakeConn, got %T", r)
+	}
+	op, payload, err := readWSFrame(fc.reader)
+	if err != nil {
+		t.Fatalf("readWSFrame: %v", err)
+	}
+	if op != 0x1 {
+		t.Fatalf("opcode = %d, want text frame", op)
+	}
+	var env Envelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	return env
+}
+
+func TestHubServeWSValidation(t *testing.T) {
+	h := NewHub()
+	rec := httptest.NewRecorder()
+	h.ServeWS(rec, httptest.NewRequest(http.MethodGet, "/api/ws/connect", nil))
+	if rec.Code != http.StatusUpgradeRequired {
+		t.Errorf("non-websocket request = %d, want 426", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/ws/connect", nil)
+	req.Header.Set("Upgrade", "websocket")
+	rec = httptest.NewRecorder()
+	h.ServeWS(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("missing key = %d, want 400", rec.Code)
+	}
+}
+
+func TestHubRegisterStateAndCommands(t *testing.T) {
+	h := NewHub()
+	a, peerA := newPipeClient(t, "dev-a")
+	b, peerB := newPipeClient(t, "dev-b")
+	h.register(a) // broadcasts devices_update to a
+	h.register(b) // broadcasts devices_update to a and b
+	_ = readEnvelope(t, peerA)
+	_ = readEnvelope(t, peerA)
+	_ = readEnvelope(t, peerB)
+
+	if devs := h.ListDevices(); len(devs) != 2 {
+		t.Fatalf("ListDevices = %d, want 2", len(devs))
+	}
+
+	// Register updates metadata and broadcasts device list.
+	h.handleEnvelope(a, Envelope{Type: "register", Name: "Living Room", Platform: "web"})
+	if env := readEnvelope(t, peerA); env.Type != "devices_update" {
+		t.Errorf("peerA env = %+v", env)
+	}
+	if env := readEnvelope(t, peerB); env.Type != "devices_update" {
+		t.Errorf("peerB env = %+v", env)
+	}
+	for _, d := range h.ListDevices() {
+		if d.DeviceID == "dev-a" && (d.Name != "Living Room" || d.Platform != "web") {
+			t.Errorf("device metadata not updated: %+v", d)
+		}
+	}
+
+	// state_update broadcasts to other devices only; a missing state is ignored.
+	h.handleEnvelope(a, Envelope{Type: "state_update"})
+	h.handleEnvelope(a, Envelope{Type: "state_update", State: &PlaybackState{TrackID: "tr-1", Playing: true, PositionMs: 1000, Volume: 0.7}})
+	env := readEnvelope(t, peerB)
+	if env.Type != "state_update" || env.State == nil || env.State.TrackID != "tr-1" || env.State.ActiveDeviceID != "dev-a" {
+		t.Errorf("state broadcast = %+v", env)
+	}
+
+	// transfer_playback targets another device.
+	h.handleEnvelope(a, Envelope{Type: "transfer_playback", TargetDeviceID: "dev-b"})
+	if env := readEnvelope(t, peerA); env.Type != "transfer_playback" || env.TargetDeviceID != "dev-b" {
+		t.Errorf("peerA transfer = %+v", env)
+	}
+	if env := readEnvelope(t, peerB); env.Type != "transfer_playback" || env.TargetDeviceID != "dev-b" {
+		t.Errorf("peerB transfer = %+v", env)
+	}
+	_ = readEnvelope(t, peerA) // devices_update
+	_ = readEnvelope(t, peerB) // devices_update
+
+	// Remote command forwarded to the active device only.
+	h.handleEnvelope(a, Envelope{Type: "command_pause"})
+	if env := readEnvelope(t, peerB); env.Type != "command_pause" {
+		t.Errorf("peerB command = %+v", env)
+	}
+	// Direct targeted command.
+	h.handleEnvelope(a, Envelope{Type: "command_seek", TargetDeviceID: "dev-a", PositionMs: 42})
+	if env := readEnvelope(t, peerA); env.Type != "command_seek" || env.PositionMs != 42 {
+		t.Errorf("peerA seek = %+v", env)
+	}
+
+	// Unregister removes device and re-elects active device.
+	h.unregister(b)
+	_ = readEnvelope(t, peerA) // devices_update
+	if devs := h.ListDevices(); len(devs) != 1 || devs[0].DeviceID != "dev-a" {
+		t.Errorf("devices after unregister = %+v", devs)
+	}
+	h.unregister(a)
+	if devs := h.ListDevices(); len(devs) != 0 {
+		t.Errorf("devices after all unregister = %+v", devs)
+	}
+}
+
+func TestWSFrameExtendedLengths(t *testing.T) {
+	for _, size := range []int{5, 126, 300, 70000} {
+		payload := make([]byte, size)
+		for i := range payload {
+			payload[i] = byte(i % 251)
+		}
+		var buf writeBuf
+		if err := writeWSFrame(&buf, 0x2, payload); err != nil {
+			t.Fatalf("writeWSFrame(%d): %v", size, err)
+		}
+		op, got, err := readWSFrame(&buf)
+		if err != nil {
+			t.Fatalf("readWSFrame(%d): %v", size, err)
+		}
+		if op != 0x2 || len(got) != size {
+			t.Fatalf("round-trip(%d): op=%d len=%d", size, op, len(got))
+		}
+	}
+}
+
+type writeBuf struct {
+	data []byte
+}
+
+func (w *writeBuf) Write(p []byte) (int, error) {
+	w.data = append(w.data, p...)
+	return len(p), nil
+}
+
+func (w *writeBuf) Read(p []byte) (int, error) {
+	if len(w.data) == 0 {
+		return 0, net.ErrClosed
+	}
+	n := copy(p, w.data)
+	w.data = w.data[n:]
+	return n, nil
+}

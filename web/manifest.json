@@ -1,0 +1,17 @@
+{
+  "name": "OpenMusic",
+  "short_name": "OpenMusic",
+  "description": "Self-hosted Apple-Music-style personal music player",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0d0f",
+  "theme_color": "#fa243c",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

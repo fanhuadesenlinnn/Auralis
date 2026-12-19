@@ -1,0 +1,34 @@
+services:
+  openmusic:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: openmusic:1.0.0
+    container_name: openmusic
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      MUSIC_DIRS: "/music"
+      DATA_DIR: "/data"
+      WEB_DIR: "/app/web"
+      STORE_DRIVER: "${STORE_DRIVER:-sqlite}"
+      ADMIN_USER: "${ADMIN_USER:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-openmusic}"
+      PUBLIC_URL: "${PUBLIC_URL:-http://localhost:8080}"
+      SCAN_ON_START: "${SCAN_ON_START:-true}"
+      API_AUTH_ENABLED: "${API_AUTH_ENABLED:-false}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-*}"
+      LYRICS_SCRAPER_ENABLED: "${LYRICS_SCRAPER_ENABLED:-true}"
+      LYRICS_SCRAPER_URL: "${LYRICS_SCRAPER_URL:-https://lrclib.net/api/get}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - ./music:/music:ro
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
