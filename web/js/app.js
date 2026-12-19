@@ -1373,6 +1373,10 @@ async function navigate(view, params = {}, opts = {}) {
   syncHistoryButtons();
 
   state.view = view;
+  if (view !== 'tracks' && tracksScrollObserver) {
+    tracksScrollObserver.disconnect();
+    tracksScrollObserver = null;
+  }
   document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === view);
   });
@@ -1693,7 +1697,8 @@ async function renderAlbumDetail(id) {
   const seq = state.navSeq;
   const res = await api.album(id);
   if (state.navSeq !== seq) return;
-  const { album, tracks } = res;
+  const album = res.album || {};
+  const tracks = res.tracks || [];
   const cover = api.coverUrl(album.coverId || album.id);
   applyAmbientFromCover(cover);
   els.viewTitle.textContent = album.name;
@@ -1755,7 +1760,9 @@ async function renderArtistDetail(id) {
   const seq = state.navSeq;
   const res = await api.artist(id);
   if (state.navSeq !== seq) return;
-  const { artist, albums, tracks } = res;
+  const artist = res.artist || {};
+  const albums = res.albums || [];
+  const tracks = res.tracks || [];
   const cover = api.coverUrl(artist.coverId || artist.id);
   applyAmbientFromCover(cover);
   els.viewTitle.textContent = artist.name;
@@ -1797,9 +1804,16 @@ async function renderTracks(append = false) {
   }
   const pageSize = 200;
   const offset = append ? state.tracksCache.length : 0;
-  const res = await api.tracks({ sort: 'title', limit: pageSize, offset });
+  let res;
+  try {
+    res = await api.tracks({ sort: 'title', limit: pageSize, offset });
+  } catch (err) {
+    showToast(`加载歌曲失败: ${err.message}`, 'error');
+    return;
+  }
   if (state.navSeq !== seq) return;
   const batch = res.tracks || [];
+  if (append && batch.length === 0) return;
   state.tracksTotal = typeof res.total === 'number' ? res.total : batch.length;
   state.tracksCache = append ? state.tracksCache.concat(batch) : batch;
   const tracks = state.tracksCache;
@@ -1878,7 +1892,8 @@ async function renderPlaylistDetail(id) {
   const seq = state.navSeq;
   const res = await api.playlist(id);
   if (state.navSeq !== seq) return;
-  const { playlist, tracks } = res;
+  const playlist = res.playlist || {};
+  const tracks = res.tracks || [];
   const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg';
   applyAmbientFromCover(cover);
   els.viewTitle.textContent = playlist.name;
@@ -1909,10 +1924,11 @@ async function renderPlaylistDetail(id) {
     const rect = e.currentTarget.getBoundingClientRect();
     const menu = els.contextMenu;
     if (!menu) return;
-    menu.innerHTML = `<button class="ctx-item ctx-danger" id="ctxDeletePlaylistBtn" type="button">删除歌单</button>`;
+    menu.innerHTML = `<button class="context-menu-item danger" id="ctxDeletePlaylistBtn" type="button">删除歌单</button>`;
     menu.classList.remove('hidden');
-    menu.style.left = `${Math.min(rect.left, window.innerWidth - 180)}px`;
-    menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - 60)}px`;
+    const menuRect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - menuRect.width - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - menuRect.height - 8))}px`;
     $('ctxDeletePlaylistBtn')?.addEventListener('click', () => {
       closeContextMenu();
       openConfirmModal({

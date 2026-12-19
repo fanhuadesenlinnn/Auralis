@@ -238,6 +238,11 @@ func TestPlaylistLifecycle(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), pl.ID) {
 		t.Fatalf("list playlists: %d %s", rec.Code, rec.Body.String())
 	}
+	// Empty playlist must serialize tracks as [] instead of null (web expects an array).
+	rec = doJSON(t, mux, http.MethodGet, "/api/playlists/"+pl.ID, "", "", "")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"tracks":null`) || !strings.Contains(rec.Body.String(), `"tracks":[]`) {
+		t.Fatalf("empty playlist detail: %d %s", rec.Code, rec.Body.String())
+	}
 
 	if rec := doJSON(t, mux, http.MethodPost, "/api/playlists/"+pl.ID+"/tracks", `{}`, "", ""); rec.Code != http.StatusBadRequest {
 		t.Errorf("missing trackId = %d, want 400", rec.Code)

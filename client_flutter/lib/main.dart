@@ -164,7 +164,9 @@ class _MainShellState extends State<MainShell> {
                         config: widget.config,
                         client: _client,
                         offlineCache: widget.offlineCache,
-                        onLogout: () {},
+                        onLogout: () {
+                          Navigator.of(context).popUntil((route) => route.isFirst);
+                        },
                       ),
                     ),
                   ),

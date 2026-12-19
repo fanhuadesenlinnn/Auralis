@@ -831,6 +831,12 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist not found"})
 			return
 		}
+		if pl.TrackIDs == nil {
+			pl.TrackIDs = []string{}
+		}
+		if tracks == nil {
+			tracks = []model.Track{}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"playlist": pl,
 			"tracks":   s.annotateStarred(s.currentUsername(r), tracks),
