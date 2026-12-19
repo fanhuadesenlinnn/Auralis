@@ -1229,3 +1229,211 @@ html[data-theme="light"] .track-row {
   .mobile-nav-item.active { color: var(--accent); }
   .side-drawer { top: 0; right: 0; bottom: 148px; width: 100vw; border-radius: 0; }
 }
+
+/* Topbar History Back/Forward Buttons (Spotify Desktop Navigation) */
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.nav-history-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.history-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease, transform 0.1s ease;
+}
+.history-btn svg { width: 20px; height: 20px; }
+.history-btn:hover:not(:disabled) {
+  background: var(--bg-card-hover);
+  transform: scale(1.05);
+}
+.history-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Clickable Entity Links (Artist / Album Jump) */
+.meta-link {
+  color: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+}
+.meta-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+/* Inline List Filter & Sort Toolbar (Spotify Playlist Filter) */
+.list-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.list-filter-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 12px;
+  min-width: 210px;
+  flex: 0 1 280px;
+}
+.list-filter-box:focus-within {
+  border-color: var(--accent);
+}
+.list-filter-box input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 13px;
+}
+.list-sort-select {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13px;
+  outline: none;
+  cursor: pointer;
+}
+
+/* Floating Context Menu (Right-Click / More Actions) */
+.context-menu {
+  position: fixed;
+  z-index: 950;
+  min-width: 210px;
+  padding: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(24px);
+}
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.context-menu-item:hover {
+  background: var(--bg-card-hover);
+}
+.context-menu-item.danger {
+  color: #ff455b;
+}
+.context-menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 5px 4px;
+}
+
+/* Two-Section Queue Drawer + Drag Reorder */
+.queue-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-tertiary);
+  margin: 12px 4px 6px;
+}
+.queue-section-head:first-child { margin-top: 0; }
+.queue-item.dragging { opacity: 0.4; }
+.queue-item.drag-over {
+  border-top: 2px solid var(--accent);
+}
+.queue-remove-btn {
+  opacity: 0;
+  background: transparent;
+  border: none;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+.queue-item:hover .queue-remove-btn { opacity: 1; }
+.queue-remove-btn:hover {
+  background: var(--bg-card-hover);
+  color: var(--text);
+}
+
+/* Search History Chips */
+.search-history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.history-chip {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  padding: 5px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.history-chip:hover {
+  background: var(--bg-card-hover);
+  color: var(--text);
+}
+
+/* Keyboard Shortcuts Modal */
+.shortcut-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px 16px;
+  align-items: center;
+  font-size: 13px;
+}
+.shortcut-grid kbd {
+  display: inline-block;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+}
+

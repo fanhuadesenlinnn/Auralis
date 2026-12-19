@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -14,6 +15,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   final AudioPlayer _player = AudioPlayer();
   final AppConfig config;
   final OfflineCacheService offlineCache;
+  final Random _rng = Random();
 
   SubsonicClient? _client;
   List<TrackModel> _tracks = [];
@@ -27,6 +29,10 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   final ValueNotifier<Duration> durationNotifier = ValueNotifier(Duration.zero);
   final ValueNotifier<LyricsData> lyricsNotifier =
       ValueNotifier(const LyricsData(synced: false, lines: []));
+  final ValueNotifier<List<TrackModel>> queueNotifier = ValueNotifier(const []);
+  final ValueNotifier<bool> shuffleNotifier = ValueNotifier(false);
+  // 'off' | 'all' | 'one'
+  final ValueNotifier<String> repeatModeNotifier = ValueNotifier('off');
 
   OpenMusicAudioHandler({
     required this.config,
@@ -44,6 +50,10 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   int get currentIndex => _currentIndex;
   LyricsData get lyrics => _lyrics;
 
+  void _emitQueue() {
+    queueNotifier.value = List<TrackModel>.unmodifiable(_tracks);
+  }
+
   /// Keeps queued/current track models in sync after a star/unstar action.
   void updateStarred(String trackId, bool starred) {
     for (var i = 0; i < _tracks.length; i++) {
@@ -51,10 +61,61 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
         _tracks[i] = _tracks[i].copyWith(starred: starred);
       }
     }
+    _emitQueue();
     final cur = currentTrackNotifier.value;
     if (cur != null && cur.id == trackId && cur.starred != starred) {
       currentTrackNotifier.value = cur.copyWith(starred: starred);
     }
+  }
+
+  void toggleShuffle() {
+    shuffleNotifier.value = !shuffleNotifier.value;
+  }
+
+  void cycleRepeat() {
+    final cur = repeatModeNotifier.value;
+    repeatModeNotifier.value = cur == 'off' ? 'all' : cur == 'all' ? 'one' : 'off';
+  }
+
+  /// Apple Music "Play Next": inserts track immediately after the active track.
+  Future<void> playNext(TrackModel track) async {
+    if (_tracks.isEmpty || _currentIndex < 0) {
+      await playTracks([track], 0);
+      return;
+    }
+    _tracks.insert(_currentIndex + 1, track);
+    _emitQueue();
+  }
+
+  /// Spotify "Add to Queue": appends track to the end of the queue.
+  Future<void> addToQueue(TrackModel track) async {
+    if (_tracks.isEmpty || _currentIndex < 0) {
+      await playTracks([track], 0);
+      return;
+    }
+    _tracks.add(track);
+    _emitQueue();
+  }
+
+  void removeFromQueue(int index) {
+    if (index < 0 || index >= _tracks.length || index == _currentIndex) return;
+    _tracks.removeAt(index);
+    if (index < _currentIndex) {
+      _currentIndex -= 1;
+    }
+    _emitQueue();
+  }
+
+  void clearUpcoming() {
+    if (_currentIndex < 0 || _currentIndex >= _tracks.length - 1) return;
+    _tracks = _tracks.sublist(0, _currentIndex + 1);
+    _emitQueue();
+  }
+
+  Future<void> jumpToQueueIndex(int index) async {
+    if (index < 0 || index >= _tracks.length) return;
+    _currentIndex = index;
+    await _loadCurrentAndPlay();
   }
 
   Future<void> _initSession() async {
@@ -96,7 +157,12 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
 
     _player.processingStateStream.listen((state) {
       if (state == ProcessingState.completed) {
-        skipToNext();
+        if (repeatModeNotifier.value == 'one') {
+          _player.seek(Duration.zero);
+          _player.play();
+        } else {
+          skipToNext();
+        }
       }
     });
   }
@@ -120,6 +186,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     if (list.isEmpty || _client == null) return;
     _tracks = List.of(list);
     _currentIndex = startIndex.clamp(0, _tracks.length - 1);
+    _emitQueue();
     await _loadCurrentAndPlay();
   }
 
@@ -128,6 +195,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     final track = _tracks[_currentIndex];
     _scrobbledTrackId = null;
     currentTrackNotifier.value = track;
+    _emitQueue();
 
     mediaItem.add(MediaItem(
       id: track.id,
@@ -182,8 +250,20 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   @override
   Future<void> skipToNext() async {
     if (_tracks.isEmpty) return;
+    if (shuffleNotifier.value && _tracks.length > 1) {
+      var nextIdx = _currentIndex;
+      while (nextIdx == _currentIndex) {
+        nextIdx = _rng.nextInt(_tracks.length);
+      }
+      _currentIndex = nextIdx;
+      await _loadCurrentAndPlay();
+      return;
+    }
     if (_currentIndex + 1 < _tracks.length) {
       _currentIndex += 1;
+      await _loadCurrentAndPlay();
+    } else if (repeatModeNotifier.value == 'all') {
+      _currentIndex = 0;
       await _loadCurrentAndPlay();
     }
   }
@@ -198,6 +278,11 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     if (_currentIndex > 0) {
       _currentIndex -= 1;
       await _loadCurrentAndPlay();
+    } else if (repeatModeNotifier.value == 'all') {
+      _currentIndex = _tracks.length - 1;
+      await _loadCurrentAndPlay();
+    } else {
+      await _player.seek(Duration.zero);
     }
   }
 

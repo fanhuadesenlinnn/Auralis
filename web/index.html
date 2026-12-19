@@ -77,12 +77,21 @@
     <main class="main-content" id="mainScroll">
       <header class="topbar">
         <div class="topbar-left">
+          <div class="nav-history-group" aria-label="页面历史导航">
+            <button id="navBackBtn" class="history-btn" type="button" title="后退 (Alt + ←)" disabled aria-label="后退">
+              <svg viewBox="0 0 24 24"><path fill="currentColor" d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+            </button>
+            <button id="navForwardBtn" class="history-btn" type="button" title="前进 (Alt + →)" disabled aria-label="前进">
+              <svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
+            </button>
+          </div>
           <h1 id="viewTitle" class="view-title">现在就听</h1>
         </div>
         <div class="topbar-actions">
           <div class="mobile-search">
             <input id="mobileSearchInput" type="search" placeholder="搜索..." />
           </div>
+          <button id="shortcutsBtn" class="icon-btn" type="button" title="键盘快捷键 (?)" aria-label="键盘快捷键">?</button>
           <button id="quickScanBtn" class="btn btn-secondary" type="button">扫描曲库</button>
         </div>
       </header>
@@ -182,6 +191,9 @@
     <button class="mobile-nav-item" data-view="playlists">歌单</button>
     <button class="mobile-nav-item" data-view="settings">设置</button>
   </nav>
+
+  <!-- Floating Context Menu (Spotify / Apple Music Right-Click & More Menu) -->
+  <div id="contextMenu" class="context-menu hidden" role="menu" aria-label="曲目快捷操作"></div>
 
   <!-- Modal -->
   <div id="modalBackdrop" class="modal-backdrop hidden">

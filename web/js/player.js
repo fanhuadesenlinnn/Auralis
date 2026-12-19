@@ -149,6 +149,94 @@ export class Player {
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
 
+  /**
+   * Apple Music "Play Next": inserts track immediately after the current track.
+   */
+  playNext(track) {
+    if (!track) return;
+    if (!this.queue.length || this.currentIndex < 0) {
+      this.playQueue([track], 0);
+      return;
+    }
+    this.queue.splice(this.currentIndex + 1, 0, track);
+    this.preloadedTrackId = null;
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  /**
+   * Spotify "Add to Queue": appends track to the end of the queue.
+   */
+  addToQueue(track) {
+    if (!track) return;
+    if (!this.queue.length || this.currentIndex < 0) {
+      this.playQueue([track], 0);
+      return;
+    }
+    this.queue.push(track);
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  removeFromQueue(index) {
+    if (index < 0 || index >= this.queue.length) return;
+    if (index === this.currentIndex) return;
+    this.queue.splice(index, 1);
+    if (index < this.currentIndex) {
+      this.currentIndex -= 1;
+    }
+    this.preloadedTrackId = null;
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  moveInQueue(fromIdx, toIdx) {
+    if (
+      fromIdx < 0 || fromIdx >= this.queue.length ||
+      toIdx < 0 || toIdx >= this.queue.length ||
+      fromIdx === toIdx
+    ) return;
+    const [moved] = this.queue.splice(fromIdx, 1);
+    this.queue.splice(toIdx, 0, moved);
+    if (this.currentIndex === fromIdx) {
+      this.currentIndex = toIdx;
+    } else if (fromIdx < this.currentIndex && toIdx >= this.currentIndex) {
+      this.currentIndex -= 1;
+    } else if (fromIdx > this.currentIndex && toIdx <= this.currentIndex) {
+      this.currentIndex += 1;
+    }
+    this.preloadedTrackId = null;
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  clearUpcoming() {
+    if (this.currentIndex < 0 || this.currentIndex >= this.queue.length - 1) return;
+    this.queue = this.queue.slice(0, this.currentIndex + 1);
+    this.preloadedTrackId = null;
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
+  async restoreSession(tracks, startIndex = 0, positionSec = 0) {
+    if (!tracks || !tracks.length) return;
+    this.crossfading = false;
+    this.preloadedTrackId = null;
+    this.queue = [...tracks];
+    this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
+    const track = this.queue[this.currentIndex];
+    const url = await this.resolveUrl(track);
+    this.setDeckUrl(this.activeDeckIdx, url);
+    this.audio.volume = this.muted ? 0 : this.volume;
+    this.applyReplayGain(this.activeDeckIdx, track);
+    if (positionSec > 0) {
+      const seekOnce = () => {
+        this.seekSeconds(positionSec);
+        this.audio.removeEventListener('loadedmetadata', seekOnce);
+      };
+      this.audio.addEventListener('loadedmetadata', seekOnce);
+    }
+    this.audio.load();
+    this.updateMediaSession(track);
+    this.cb.onTrackChange?.(track, this.currentIndex);
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+  }
+
   async resolveUrl(track) {
     if (this.cb.resolveUrl) {
       return await this.cb.resolveUrl(track, this.quality);

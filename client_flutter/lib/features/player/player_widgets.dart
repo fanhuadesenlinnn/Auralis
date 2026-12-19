@@ -31,90 +31,100 @@ class MiniPlayerBar extends StatelessWidget {
         final primary = Theme.of(context).colorScheme.primary;
         return Padding(
           padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-          child: Material(
-            color: Theme.of(context).cardColor,
-            elevation: 8,
-            borderRadius: BorderRadius.circular(14),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () {
-                showModalBottomSheet(
-                  context: context,
-                  isScrollControlled: true,
-                  useSafeArea: true,
-                  builder: (_) => FullScreenPlayerSheet(handler: handler, client: client),
-                );
-              },
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ValueListenableBuilder<Duration>(
-                    valueListenable: handler.positionNotifier,
-                    builder: (_, pos, __) => ValueListenableBuilder<Duration>(
-                      valueListenable: handler.durationNotifier,
-                      builder: (_, dur, ___) {
-                        final ratio = dur.inMilliseconds > 0
-                            ? (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0)
-                            : 0.0;
-                        return LinearProgressIndicator(
-                          value: ratio,
-                          minHeight: 2.5,
-                          color: primary,
-                          backgroundColor: primary.withValues(alpha: 0.15),
-                        );
-                      },
+          child: GestureDetector(
+            onHorizontalDragEnd: (details) {
+              final velocity = details.primaryVelocity ?? 0;
+              if (velocity < -260) {
+                handler.skipToNext();
+              } else if (velocity > 260) {
+                handler.skipToPrevious();
+              }
+            },
+            child: Material(
+              color: Theme.of(context).cardColor,
+              elevation: 8,
+              borderRadius: BorderRadius.circular(14),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () {
+                  showModalBottomSheet(
+                    context: context,
+                    isScrollControlled: true,
+                    useSafeArea: true,
+                    builder: (_) => FullScreenPlayerSheet(handler: handler, client: client),
+                  );
+                },
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ValueListenableBuilder<Duration>(
+                      valueListenable: handler.positionNotifier,
+                      builder: (_, pos, __) => ValueListenableBuilder<Duration>(
+                        valueListenable: handler.durationNotifier,
+                        builder: (_, dur, ___) {
+                          final ratio = dur.inMilliseconds > 0
+                              ? (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0)
+                              : 0.0;
+                          return LinearProgressIndicator(
+                            value: ratio,
+                            minHeight: 2.5,
+                            color: primary,
+                            backgroundColor: primary.withValues(alpha: 0.15),
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    child: Row(
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: Image.network(
-                            client.coverArtUrl(track.coverArtId, size: 120),
-                            width: 44,
-                            height: 44,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => const Icon(Icons.music_note, size: 36),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      child: Row(
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: Image.network(
+                              client.coverArtUrl(track.coverArtId, size: 120),
+                              width: 44,
+                              height: 44,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => const Icon(Icons.music_note, size: 36),
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                track.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontWeight: FontWeight.w700),
-                              ),
-                              Text(
-                                track.artist,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ],
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  track.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                                Text(
+                                  track.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        ValueListenableBuilder<bool>(
-                          valueListenable: handler.isPlayingNotifier,
-                          builder: (_, playing, __) => IconButton(
-                            icon: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
-                            onPressed: () => playing ? handler.pause() : handler.play(),
+                          ValueListenableBuilder<bool>(
+                            valueListenable: handler.isPlayingNotifier,
+                            builder: (_, playing, __) => IconButton(
+                              icon: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
+                              onPressed: () => playing ? handler.pause() : handler.play(),
+                            ),
                           ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.skip_next_rounded),
-                          onPressed: handler.skipToNext,
-                        ),
-                      ],
+                          IconButton(
+                            icon: const Icon(Icons.skip_next_rounded),
+                            onPressed: handler.skipToNext,
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -140,7 +150,6 @@ class FullScreenPlayerSheet extends StatefulWidget {
 
 class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
   bool _showLyrics = false;
-  final Map<String, bool> _starOverrides = {};
 
   int _findActiveLine(List<LyricLine> lines, int posMs) {
     var active = -1;
@@ -154,21 +163,27 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
     return active;
   }
 
-  Future<void> _toggleStar(TrackModel track, bool currentlyStarred) async {
-    final next = !currentlyStarred;
-    setState(() => _starOverrides[track.id] = next);
+  Future<void> _toggleStar(TrackModel track) async {
+    final next = !track.starred;
+    widget.handler.updateStarred(track.id, next);
     try {
       if (next) {
         await widget.client.star(track.id);
       } else {
         await widget.client.unstar(track.id);
       }
-      widget.handler.updateStarred(track.id, next);
     } catch (_) {
-      if (mounted) {
-        setState(() => _starOverrides[track.id] = currentlyStarred);
-      }
+      widget.handler.updateStarred(track.id, track.starred);
     }
+  }
+
+  void _openQueueSheet(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _QueueBottomSheet(handler: widget.handler, client: widget.client),
+    );
   }
 
   @override
@@ -178,7 +193,7 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
       builder: (context, track, _) {
         if (track == null) return const SizedBox.shrink();
         final primary = Theme.of(context).colorScheme.primary;
-        final starred = _starOverrides[track.id] ?? track.starred;
+        final starred = track.starred;
         return Scaffold(
           appBar: AppBar(
             leading: IconButton(
@@ -187,6 +202,11 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
             ),
             title: Text(track.album, style: const TextStyle(fontSize: 15)),
             actions: [
+              IconButton(
+                icon: const Icon(Icons.queue_music_rounded),
+                tooltip: '待播队列',
+                onPressed: () => _openQueueSheet(context),
+              ),
               IconButton(
                 icon: Icon(_showLyrics ? Icons.album_rounded : Icons.lyrics_rounded),
                 tooltip: _showLyrics ? '显示封面' : '显示同步歌词',
@@ -240,7 +260,7 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                           starred ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                           color: starred ? primary : null,
                         ),
-                        onPressed: () => _toggleStar(track, starred),
+                        onPressed: () => _toggleStar(track),
                       ),
                     ],
                   ),
@@ -281,6 +301,17 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
+                      ValueListenableBuilder<bool>(
+                        valueListenable: widget.handler.shuffleNotifier,
+                        builder: (_, shuffleOn, __) => IconButton(
+                          icon: Icon(
+                            Icons.shuffle_rounded,
+                            color: shuffleOn ? primary : null,
+                          ),
+                          tooltip: shuffleOn ? '关闭随机播放' : '开启随机播放',
+                          onPressed: widget.handler.toggleShuffle,
+                        ),
+                      ),
                       IconButton(
                         iconSize: 36,
                         icon: const Icon(Icons.skip_previous_rounded),
@@ -305,6 +336,21 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                         iconSize: 36,
                         icon: const Icon(Icons.skip_next_rounded),
                         onPressed: widget.handler.skipToNext,
+                      ),
+                      ValueListenableBuilder<String>(
+                        valueListenable: widget.handler.repeatModeNotifier,
+                        builder: (_, mode, __) => IconButton(
+                          icon: Icon(
+                            mode == 'one' ? Icons.repeat_one_rounded : Icons.repeat_rounded,
+                            color: mode != 'off' ? primary : null,
+                          ),
+                          tooltip: mode == 'one'
+                              ? '单曲循环'
+                              : mode == 'all'
+                                  ? '列表循环'
+                                  : '关闭循环',
+                          onPressed: widget.handler.cycleRepeat,
+                        ),
                       ),
                     ],
                   ),
@@ -376,6 +422,162 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                   ),
                 );
               },
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+class _QueueBottomSheet extends StatelessWidget {
+  final OpenMusicAudioHandler handler;
+  final SubsonicClient client;
+
+  const _QueueBottomSheet({
+    required this.handler,
+    required this.client,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.72,
+      minChildSize: 0.45,
+      maxChildSize: 0.92,
+      builder: (context, scrollController) {
+        return ValueListenableBuilder<List<TrackModel>>(
+          valueListenable: handler.queueNotifier,
+          builder: (context, queue, _) {
+            final curIdx = handler.currentIndex;
+            final hasCur = curIdx >= 0 && curIdx < queue.length;
+            final curTrack = hasCur ? queue[curIdx] : null;
+            final upcoming = hasCur ? queue.sublist(curIdx + 1) : const <TrackModel>[];
+
+            return Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '待播队列',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      if (upcoming.isNotEmpty)
+                        TextButton(
+                          onPressed: handler.clearUpcoming,
+                          child: const Text('清空待播'),
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded),
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: queue.isEmpty
+                      ? const Center(child: Text('待播队列为空'))
+                      : ListView(
+                          controller: scrollController,
+                          padding: const EdgeInsets.only(bottom: 24),
+                          children: [
+                            if (curTrack != null) ...[
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                                child: Text(
+                                  '正在播放',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelMedium
+                                      ?.copyWith(color: primary, fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                              ListTile(
+                                leading: ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: Image.network(
+                                    client.coverArtUrl(curTrack.coverArtId, size: 100),
+                                    width: 44,
+                                    height: 44,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, __, ___) =>
+                                        const Icon(Icons.music_note_rounded),
+                                  ),
+                                ),
+                                title: Text(
+                                  curTrack.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontWeight: FontWeight.w700, color: primary),
+                                ),
+                                subtitle: Text(
+                                  '${curTrack.artist} · ${curTrack.album}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                trailing: Icon(Icons.graphic_eq_rounded, color: primary),
+                              ),
+                            ],
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                              child: Text(
+                                '接下来播放 (${upcoming.length})',
+                                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurface
+                                          .withValues(alpha: 0.65),
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                              ),
+                            ),
+                            if (upcoming.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                                child: Text('暂无待播曲目，长按或点击曲目右侧「⋯」可加入队列'),
+                              )
+                            else
+                              for (var i = 0; i < upcoming.length; i++)
+                                ListTile(
+                                  onTap: () => handler.jumpToQueueIndex(curIdx + 1 + i),
+                                  leading: ClipRRect(
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Image.network(
+                                      client.coverArtUrl(upcoming[i].coverArtId, size: 100),
+                                      width: 44,
+                                      height: 44,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, __, ___) =>
+                                          const Icon(Icons.music_note_rounded),
+                                    ),
+                                  ),
+                                  title: Text(
+                                    upcoming[i].title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    '${upcoming[i].artist} · ${upcoming[i].album}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  trailing: IconButton(
+                                    icon: const Icon(Icons.close_rounded, size: 18),
+                                    tooltip: '移出队列',
+                                    onPressed: () => handler.removeFromQueue(curIdx + 1 + i),
+                                  ),
+                                ),
+                          ],
+                        ),
+                ),
+              ],
             );
           },
         );

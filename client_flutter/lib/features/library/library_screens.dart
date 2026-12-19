@@ -646,6 +646,7 @@ class _TrackListTileState extends State<TrackListTile> {
   void initState() {
     super.initState();
     _starred = widget.track.starred;
+    widget.handler?.currentTrackNotifier.addListener(_onCurrentTrackChanged);
   }
 
   @override
@@ -654,6 +655,23 @@ class _TrackListTileState extends State<TrackListTile> {
     if (oldWidget.track.id != widget.track.id ||
         oldWidget.track.starred != widget.track.starred) {
       _starred = widget.track.starred;
+    }
+    if (oldWidget.handler != widget.handler) {
+      oldWidget.handler?.currentTrackNotifier.removeListener(_onCurrentTrackChanged);
+      widget.handler?.currentTrackNotifier.addListener(_onCurrentTrackChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.handler?.currentTrackNotifier.removeListener(_onCurrentTrackChanged);
+    super.dispose();
+  }
+
+  void _onCurrentTrackChanged() {
+    final cur = widget.handler?.currentTrackNotifier.value;
+    if (mounted && cur != null && cur.id == widget.track.id && cur.starred != _starred) {
+      setState(() => _starred = cur.starred);
     }
   }
 
@@ -670,6 +688,153 @@ class _TrackListTileState extends State<TrackListTile> {
     } catch (_) {
       if (mounted) setState(() => _starred = !next);
     }
+  }
+
+  Future<void> _toggleCache() async {
+    if (_downloading) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final cached = widget.offlineCache.isCached(widget.track.id);
+    if (cached) {
+      await widget.offlineCache.removeTrack(widget.track.id);
+      if (mounted) {
+        setState(() {});
+        messenger.showSnackBar(const SnackBar(content: Text('已移除离线缓存')));
+      }
+      return;
+    }
+    setState(() => _downloading = true);
+    try {
+      await widget.offlineCache.downloadTrack(
+        client: widget.client,
+        track: widget.track,
+        quality: widget.config.streamQuality,
+        quotaMB: widget.config.cacheQuotaMB,
+      );
+      if (mounted) {
+        messenger.showSnackBar(SnackBar(content: Text('已离线缓存「${widget.track.title}」')));
+      }
+    } catch (e) {
+      if (mounted) {
+        messenger.showSnackBar(SnackBar(content: Text('缓存失败: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  void _openTrackActionSheet(BuildContext context) {
+    final cached = widget.offlineCache.isCached(widget.track.id);
+    final handler = widget.handler;
+    final messenger = ScaffoldMessenger.of(context);
+    showModalBottomSheet(
+      context: context,
+      useSafeArea: true,
+      builder: (sheetCtx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.network(
+                  widget.client.coverArtUrl(widget.track.coverArtId, size: 100),
+                  width: 44,
+                  height: 44,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => const Icon(Icons.music_note_rounded),
+                ),
+              ),
+              title: Text(
+                widget.track.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                '${widget.track.artist} · ${widget.track.album}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.play_arrow_rounded),
+              title: const Text('立即播放'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                widget.onTap();
+              },
+            ),
+            if (handler != null) ...[
+              ListTile(
+                leading: const Icon(Icons.playlist_play_rounded),
+                title: const Text('下一首播放'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  handler.playNext(widget.track);
+                  messenger.showSnackBar(
+                    SnackBar(content: Text('已将「${widget.track.title}」插队到下一首')),
+                  );
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.queue_music_rounded),
+                title: const Text('加入待播队列'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  handler.addToQueue(widget.track);
+                  messenger.showSnackBar(
+                    SnackBar(content: Text('已将「${widget.track.title}」加入待播队列')),
+                  );
+                },
+              ),
+            ],
+            if (widget.track.albumId.isNotEmpty && handler != null)
+              ListTile(
+                leading: const Icon(Icons.album_rounded),
+                title: const Text('前往专辑'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => AlbumDetailScreen(
+                        albumId: widget.track.albumId,
+                        client: widget.client,
+                        handler: handler,
+                        offlineCache: widget.offlineCache,
+                        config: widget.config,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ListTile(
+              leading: Icon(
+                _starred ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+              ),
+              title: Text(_starred ? '取消收藏' : '收藏歌曲'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _toggleStar();
+              },
+            ),
+            ListTile(
+              leading: Icon(
+                cached ? Icons.delete_outline_rounded : Icons.download_rounded,
+              ),
+              title: Text(cached ? '移除离线缓存' : '缓存离线播放'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _toggleCache();
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -690,6 +855,7 @@ class _TrackListTileState extends State<TrackListTile> {
 
     return ListTile(
       onTap: widget.onTap,
+      onLongPress: () => _openTrackActionSheet(context),
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(8),
         child: Image.network(
@@ -735,31 +901,12 @@ class _TrackListTileState extends State<TrackListTile> {
                     size: 20,
                   ),
             tooltip: cached ? '移除离线缓存' : '缓存离线播放',
-            onPressed: _downloading
-                ? null
-                : () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    if (cached) {
-                      await widget.offlineCache.removeTrack(widget.track.id);
-                      if (mounted) setState(() {});
-                      return;
-                    }
-                    setState(() => _downloading = true);
-                    try {
-                      await widget.offlineCache.downloadTrack(
-                        client: widget.client,
-                        track: widget.track,
-                        quality: widget.config.streamQuality,
-                        quotaMB: widget.config.cacheQuotaMB,
-                      );
-                    } catch (e) {
-                      if (mounted) {
-                        messenger.showSnackBar(SnackBar(content: Text('缓存失败: $e')));
-                      }
-                    } finally {
-                      if (mounted) setState(() => _downloading = false);
-                    }
-                  },
+            onPressed: _downloading ? null : _toggleCache,
+          ),
+          IconButton(
+            icon: const Icon(Icons.more_horiz_rounded, size: 20),
+            tooltip: '更多操作',
+            onPressed: () => _openTrackActionSheet(context),
           ),
         ],
       ),
