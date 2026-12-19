@@ -93,7 +93,7 @@ func (s *Server) protect(next http.HandlerFunc) http.HandlerFunc {
 		}
 		u, ok := auth.AuthenticateBasicAuth(r, s.LookupUser)
 		if !ok {
-			w.Header().Set("WWW-Authenticate", `Basic realm="OpenMusic"`)
+			w.Header().Set("WWW-Authenticate", `Basic realm="Auralis"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
@@ -167,7 +167,7 @@ func (s *Server) RegisterStatic(mux *http.ServeMux) {
 		indexPath := filepath.Join(absWebDir, "index.html")
 		if _, err := os.Stat(indexPath); err != nil {
 			writeJSON(w, http.StatusOK, map[string]string{
-				"service": "openmusic",
+				"service": "auralis",
 				"version": s.Cfg.Version,
 				"message": "Web UI directory not found; REST API and OpenSubsonic /rest/ are active.",
 			})
@@ -310,7 +310,7 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 // ServeCover writes sidecar cover, embedded cover art (APIC/PICTURE/covr), or an SVG placeholder.
 func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 	if id == "" {
-		s.writePlaceholderCover(w, "OpenMusic", "")
+		s.writePlaceholderCover(w, "Auralis", "")
 		return
 	}
 
@@ -344,7 +344,7 @@ func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 	}
 
 	if !found {
-		s.writePlaceholderCover(w, "OpenMusic", "")
+		s.writePlaceholderCover(w, "Auralis", "")
 		return
 	}
 
@@ -433,7 +433,7 @@ func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape 
 
 func (s *Server) writePlaceholderCover(w http.ResponseWriter, title, subtitle string) {
 	if strings.TrimSpace(title) == "" {
-		title = "OpenMusic"
+		title = "Auralis"
 	}
 	initials := firstRuneUpper(title)
 	hue := hashHue(title + subtitle)

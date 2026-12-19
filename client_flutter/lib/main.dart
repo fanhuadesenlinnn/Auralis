@@ -28,7 +28,7 @@ Future<void> main() async {
     ),
     config: const AudioServiceConfig(
       androidNotificationChannelId: 'dev.openmusic.channel.audio',
-      androidNotificationChannelName: 'OpenMusic Playback',
+      androidNotificationChannelName: 'Auralis Playback',
       androidNotificationOngoing: true,
     ),
   );
@@ -63,7 +63,7 @@ class _OpenMusicAppState extends State<OpenMusicApp> {
       animation: widget.config,
       builder: (context, _) {
         return MaterialApp(
-          title: 'OpenMusic',
+          title: 'Auralis',
           debugShowCheckedModeBanner: false,
           theme: AppleMusicTheme.light(accentStyle: widget.config.accentStyle),
           darkTheme: AppleMusicTheme.dark(accentStyle: widget.config.accentStyle),

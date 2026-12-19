@@ -1,5 +1,5 @@
 name: openmusic_client
-description: OpenMusic cross-platform Flutter client (iOS, Android, macOS, Windows, Linux) compatible with OpenSubsonic API.
+description: Auralis cross-platform Flutter client (iOS, Android, macOS, Windows, Linux) compatible with OpenSubsonic API.
 publish_to: "none"
 version: 1.0.0+1
 

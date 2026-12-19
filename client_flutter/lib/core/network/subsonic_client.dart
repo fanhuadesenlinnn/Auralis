@@ -27,7 +27,7 @@ class SubsonicClient {
   SubsonicClient(
     this.credentials, {
     http.Client? httpClient,
-    this.clientName = 'OpenMusicFlutter',
+    this.clientName = 'Auralis',
     this.apiVersion = '1.16.1',
   }) : _http = httpClient ?? http.Client();
 

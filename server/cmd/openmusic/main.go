@@ -82,7 +82,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("openmusic %s listening on %s (driver=%s, web=%s, data=%s, apiAuth=%v)",
+		log.Printf("auralis %s listening on %s (driver=%s, web=%s, data=%s, apiAuth=%v)",
 			cfg.Version, addr, cfg.StoreDriver, cfg.WebDir, cfg.DataDir, cfg.APIAuthEnabled)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
@@ -92,7 +92,7 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
-	log.Println("shutting down openmusic...")
+	log.Println("shutting down auralis...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)

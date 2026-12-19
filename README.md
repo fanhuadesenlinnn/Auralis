@@ -1,4 +1,4 @@
-# OpenMusic (`openmusic` v1.0.0)
+# Auralis (`v1.0.0`)
 
 一个受 **Apple Music** 风格启发的自托管、跨平台个人音乐服务器与全端播放器。支持 **本地音乐目录 + 标准 WebDAV（适配 Alist / OpenList）+ 纯 Go SQLite FTS5 + FFmpeg 实时转码 + OpenSubsonic 完整扩展 + 多端 WebSocket Connect + Flutter 跨平台客户端**，单容器即可部署运行。
 

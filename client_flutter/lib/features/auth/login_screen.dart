@@ -91,7 +91,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     size: 56, color: Theme.of(context).colorScheme.primary),
                 const SizedBox(height: 12),
                 Text(
-                  '连接 OpenMusic 服务器',
+                  '连接 Auralis 服务器',
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
                 ),

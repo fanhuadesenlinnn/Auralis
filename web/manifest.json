@@ -1,6 +1,6 @@
 {
-  "name": "OpenMusic",
-  "short_name": "OpenMusic",
+  "name": "Auralis",
+  "short_name": "Auralis",
   "description": "Self-hosted Apple-Music-style personal music player",
   "start_url": "/",
   "display": "standalone",

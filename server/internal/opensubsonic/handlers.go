@@ -21,7 +21,7 @@ import (
 const (
 	subsonicVersion = "1.16.1"
 	subsonicNS      = "http://subsonic.org/restapi"
-	serverType      = "openmusic"
+	serverType      = "auralis"
 )
 
 // Handler serves OpenSubsonic API endpoints under /rest/.

@@ -1,5 +1,5 @@
 /**
- * OpenMusic Connect WebSocket client (/api/ws/connect).
+ * Auralis Connect WebSocket client (/api/ws/connect).
  * Supports multi-device discovery, playback state sync, and remote control commands.
  */
 export class ConnectClient {
@@ -29,7 +29,7 @@ export class ConnectClient {
     if (/Android/.test(ua)) return 'Chrome (Android)';
     if (/Macintosh/.test(ua)) return 'Web Player (macOS)';
     if (/Windows/.test(ua)) return 'Web Player (Windows)';
-    return 'OpenMusic Web';
+    return 'Auralis Web';
   }
 
   connect() {

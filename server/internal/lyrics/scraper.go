@@ -68,7 +68,7 @@ func (l *LrcLibScraper) Fetch(ctx context.Context, tr model.Track) (string, stri
 	if err != nil {
 		return "", "", err
 	}
-	req.Header.Set("User-Agent", "OpenMusic/1.0 (https://github.com/openmusic)")
+	req.Header.Set("User-Agent", "Auralis/1.0")
 
 	resp, err := l.HTTPClient.Do(req)
 	if err != nil {

@@ -591,7 +591,7 @@ function renderConnectPopover() {
   els.connectToggleBtn.classList.toggle('active', hasOthers || !els.connectPopover.classList.contains('hidden'));
 
   if (!state.connectDevices.length) {
-    els.connectPopoverList.innerHTML = `<div class="source-meta" style="padding:8px 4px">${state.connectOnline ? '当前仅此设备在线，在其他设备打开 OpenMusic 即可无缝切换播放。' : '正在发现附近设备…'}</div>`;
+    els.connectPopoverList.innerHTML = `<div class="source-meta" style="padding:8px 4px">${state.connectOnline ? '当前仅此设备在线，在其他设备打开 Auralis 即可无缝切换播放。' : '正在发现附近设备…'}</div>`;
     return;
   }
 
@@ -2281,7 +2281,7 @@ async function renderSettings() {
 
       <div class="panel-card">
         <h3>OpenSubsonic 连接信息</h3>
-        <p class="panel-desc">可直接接入 OpenMusic Flutter 跨平台客户端，或 Feishin、Symfonium、Substreamer、Amperfy。</p>
+        <p class="panel-desc">可直接接入 Auralis 跨平台客户端，或 Feishin、Symfonium、Substreamer、Amperfy。</p>
         <div class="code-kv">
           <span>Server URL</span><code>${escapeHtml(subInfo.serverUrl)}</code>
           <span>Username</span><code>${escapeHtml(subInfo.username)}</code>
