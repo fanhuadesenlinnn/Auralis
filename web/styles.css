@@ -2428,3 +2428,71 @@ html[data-theme="light"] .track-row {
 .lx-source-tab span { opacity: .55; font-size: 10.5px; }
 .lx-result-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
 .lx-result-count { font-size: 11px; color: var(--text-tertiary); }
+
+/* ═════════════════════════════════════════════════════════════
+   Auralis visual showcase — from Tunefuse / Spotify material:
+   hero spotlight, artwork-driven ambient aurora, view entrance
+   motion, artwork hover, playing-state breathing.
+   ═════════════════════════════════════════════════════════════ */
+:root { --ease-out: cubic-bezier(.22,1,.36,1); --ease-spring: cubic-bezier(.34,1.56,.64,1); }
+.ambient-aurora { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+.ambient-aurora::before, .ambient-aurora::after { content: ""; position: absolute; width: 52vw; aspect-ratio: 1; border-radius: 50%; filter: blur(90px); opacity: .5; background: radial-gradient(circle at 45% 45%, rgba(var(--ambient-rgb), .34), rgba(var(--ambient-rgb), .12) 40%, transparent 70%); will-change: transform; }
+.ambient-aurora::before { top: -24vw; left: -12vw; animation: auroraA 26s ease-in-out infinite alternate; }
+.ambient-aurora::after { right: -16vw; bottom: -26vw; animation: auroraB 32s ease-in-out infinite alternate; opacity: .28; background: radial-gradient(circle at 50% 50%, rgba(var(--ambient-rgb), .2), transparent 65%); }
+@keyframes auroraA { from { transform: translate3d(-2%, -1%, 0) scale(1) rotate(0deg); } to { transform: translate3d(5%, 4%, 0) scale(1.18) rotate(12deg); } }
+@keyframes auroraB { from { transform: translate3d(2%, 2%, 0) scale(1.05); } to { transform: translate3d(-4%, -5%, 0) scale(.9); } }
+.app-shell { position: relative; z-index: 1; }
+
+/* Home spotlight hero */
+.home-hero { position: relative; isolation: isolate; display: flex; align-items: flex-end; justify-content: space-between; gap: 26px; min-height: 270px; padding: 30px 34px; margin: 4px 0 22px; border-radius: 20px; overflow: hidden; border: 1px solid rgba(255,255,255,.14); box-shadow: 0 22px 60px rgba(0,0,0,.32); background: #11131a; animation: heroIn .55s var(--ease-out) both; }
+.home-hero-bg { position: absolute; inset: -40px; z-index: -2; background-size: cover; background-position: center; filter: blur(32px) saturate(1.45); opacity: .68; transform: scale(1.16); transition: filter .6s ease; }
+.home-hero-veil { position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, rgba(6,7,11,.88) 0%, rgba(6,7,11,.54) 48%, rgba(6,7,11,.18) 72%, rgba(6,7,11,.12) 100%), radial-gradient(ellipse at var(--mx, 72%) var(--my, 26%), rgba(255,255,255,.18), transparent 42%); transition: background .2s ease; }
+.home-hero-copy { position: relative; max-width: 60%; }
+.home-hero-kicker { display: flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 800; letter-spacing: .12em; color: var(--accent); }
+.home-hero-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent-glow); }
+.home-hero h1 { margin: 8px 0 6px; font-size: clamp(34px, 4.2vw, 62px); line-height: .96; font-weight: 850; letter-spacing: -.055em; color: #fff; text-shadow: 0 6px 28px rgba(0,0,0,.35); }
+.home-hero p { margin: 0 0 16px; font-size: 13px; color: rgba(255,255,255,.72); }
+.home-hero-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.home-hero-actions .btn-secondary { color: #fff; background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.2); }
+.home-hero-art { position: relative; flex-shrink: 0; width: 196px; height: 196px; transform: rotate(-3deg); transition: transform .45s var(--ease-spring); }
+.home-hero-art img { width: 100%; height: 100%; object-fit: cover; border-radius: 12px; box-shadow: 0 28px 60px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.18); }
+.home-hero:hover .home-hero-art { transform: rotate(0deg) scale(1.04) translateY(-4px); }
+@keyframes heroIn { from { opacity: 0; transform: translateY(12px) scale(.99); } to { opacity: 1; transform: none; } }
+
+/* Unified page/panel entrance motion */
+@keyframes viewRise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+#viewContainer > * { animation: viewRise .38s var(--ease-out) both; }
+#viewContainer > *:nth-child(2) { animation-delay: .04s; }
+#viewContainer > *:nth-child(3) { animation-delay: .08s; }
+#viewContainer > *:nth-child(4) { animation-delay: .12s; }
+
+/* Artwork hover: gentle zoom + glass sheen */
+.album-cover-wrap img { transition: transform .55s var(--ease-out), filter .35s ease; }
+.album-card:hover .album-cover-wrap img { transform: scale(1.065); filter: saturate(1.12) brightness(1.04); }
+.album-cover-wrap::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(145deg, rgba(255,255,255,.2), transparent 32%, transparent 68%, rgba(0,0,0,.28)); opacity: .45; }
+.album-card:hover { transform: translateY(-4px); box-shadow: 0 20px 38px rgba(0,0,0,.32); }
+.album-card { transition: background .18s ease, transform .3s var(--ease-out), border-color .18s ease, box-shadow .3s ease; }
+.quick-card { transition: background .18s ease, transform .25s var(--ease-out), box-shadow .25s ease; }
+.quick-card:hover { transform: translateY(-2px); box-shadow: 0 12px 28px rgba(0,0,0,.28); }
+
+/* Playing-state breathing: follows artwork-driven ambient colour */
+html.is-playing .now-cover { animation: nowCoverFloat 7s ease-in-out infinite alternate; }
+html.is-playing .player-cover { animation: playerPulse 2.4s ease-in-out infinite; }
+html.is-playing .stage-cover { animation: stageCoverFloat 9s ease-in-out infinite alternate; }
+@keyframes nowCoverFloat { from { transform: translateY(0) scale(1); } to { transform: translateY(-5px) scale(1.012); } }
+@keyframes playerPulse { 0%,100% { box-shadow: 0 6px 16px rgba(0,0,0,.25); } 50% { box-shadow: 0 6px 24px color-mix(in srgb, var(--accent) 40%, transparent); } }
+@keyframes stageCoverFloat { from { transform: translateY(0); } to { transform: translateY(-9px); } }
+
+/* Focus visibility for keyboard users */
+:where(button, a, input, select, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+@media (max-width: 720px) {
+  .home-hero { min-height: 210px; padding: 20px; }
+  .home-hero-copy { max-width: 100%; }
+  .home-hero-art { display: none; }
+  .home-hero h1 { font-size: 32px; }
+  .ambient-aurora { display: none; }
+}

@@ -304,6 +304,7 @@ const player = new Player($('audioEl'), {
     }
   },
   onStateChange: (playing) => {
+    document.documentElement.classList.toggle('is-playing', Boolean(playing));
     const iconSvg = playing
       ? '<path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>'
       : '<path fill="currentColor" d="M8 5v14l11-7z"/>';
@@ -1527,6 +1528,8 @@ async function renderHome() {
     applyAmbientColor(defaultAccentRGB());
   }
 
+  const heroAlbum = albums[0] || null;
+  const heroCover = heroAlbum ? api.coverUrl(heroAlbum.coverId || heroAlbum.id) : '';
   const f = state.homeFilter;
   const showQuick = f === 'all' || f === 'smart';
   const showAlbums = f === 'all' || f === 'albums';
@@ -1534,6 +1537,24 @@ async function renderHome() {
   const showStarred = f === 'starred';
 
   els.viewContainer.innerHTML = `
+    ${
+      heroAlbum
+        ? `<section class="home-hero" id="homeHero">
+            <div class="home-hero-bg" style="background-image:url('${heroCover}')"></div>
+            <div class="home-hero-veil"></div>
+            <div class="home-hero-copy">
+              <div class="home-hero-kicker"><span class="home-hero-dot"></span>精选专辑 · FOR YOU</div>
+              <h1>${escapeHtml(heroAlbum.name)}</h1>
+              <p>${escapeHtml(heroAlbum.artist)}${heroAlbum.year ? ` · ${heroAlbum.year}` : ''}${heroAlbum.trackCount ? ` · ${heroAlbum.trackCount} 首曲目` : ''}</p>
+              <div class="home-hero-actions">
+                <button class="btn btn-primary" id="homeHeroPlay" type="button">立即播放</button>
+                <button class="btn btn-secondary" id="homeHeroOpen" type="button">查看专辑</button>
+              </div>
+            </div>
+            <div class="home-hero-art"><img src="${heroCover}" alt="" loading="lazy" /></div>
+          </section>`
+        : ''
+    }
     <div class="filter-pills">
       <button class="filter-pill ${f === 'all' ? 'active' : ''}" data-home-filter="all">全部</button>
       <button class="filter-pill ${f === 'smart' ? 'active' : ''}" data-home-filter="smart">智能推荐</button>
@@ -1616,6 +1637,23 @@ async function renderHome() {
         `
     }
   `;
+
+  if (heroAlbum) {
+    $('homeHeroPlay')?.addEventListener('click', async () => {
+      try {
+        const res = await api.album(heroAlbum.id);
+        if (res.tracks?.length) player.playQueue(res.tracks, 0);
+        else showToast('该专辑暂无可播放曲目');
+      } catch (err) { showToast(`播放失败: ${err.message}`, 'error'); }
+    });
+    $('homeHeroOpen')?.addEventListener('click', () => navigate('album', { id: heroAlbum.id }));
+    const heroEl = $('homeHero');
+    if (heroEl) heroEl.addEventListener('pointermove', (e) => {
+      const r = heroEl.getBoundingClientRect();
+      heroEl.style.setProperty('--mx', `${((e.clientX - r.left) / Math.max(1, r.width) * 100).toFixed(1)}%`);
+      heroEl.style.setProperty('--my', `${((e.clientY - r.top) / Math.max(1, r.height) * 100).toFixed(1)}%`);
+    });
+  }
 
   els.viewContainer.querySelectorAll('[data-home-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
