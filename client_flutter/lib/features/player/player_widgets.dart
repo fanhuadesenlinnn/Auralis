@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import '../../core/models/media_models.dart';
@@ -272,9 +274,14 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
       builder: (context, track, _) {
         if (track == null) return const SizedBox.shrink();
         final primary = Theme.of(context).colorScheme.primary;
+        final isDark = Theme.of(context).brightness == Brightness.dark;
         final starred = track.starred;
         return Scaffold(
+          extendBodyBehindAppBar: true,
+          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
           appBar: AppBar(
+            backgroundColor: Colors.transparent,
+            elevation: 0,
             leading: IconButton(
               icon: const Icon(Icons.keyboard_arrow_down_rounded),
               onPressed: () => Navigator.of(context).pop(),
@@ -325,12 +332,41 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
               ),
             ],
           ),
-          body: Container(
-            decoration: BoxDecoration(
-              gradient: AppleMusicTheme.ambientHeaderGradient(context),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+          body: Stack(
+            fit: StackFit.expand,
+            children: [
+              ImageFiltered(
+                imageFilter: ImageFilter.blur(sigmaX: 52, sigmaY: 52),
+                child: Image.network(
+                  widget.client.coverArtUrl(track.coverArtId, size: 300),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => Container(
+                    decoration: BoxDecoration(
+                      gradient: AppleMusicTheme.ambientHeaderGradient(context),
+                    ),
+                  ),
+                ),
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: isDark
+                        ? [
+                            Colors.black.withValues(alpha: 0.48),
+                            Colors.black.withValues(alpha: 0.78),
+                          ]
+                        : [
+                            Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.72),
+                            Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.90),
+                          ],
+                  ),
+                ),
+              ),
+              SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
               child: Column(
                 children: [
                   Expanded(
@@ -469,6 +505,8 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                 ],
               ),
             ),
+          ),
+            ],
           ),
         );
       },
