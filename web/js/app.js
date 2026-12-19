@@ -71,14 +71,22 @@ const els = {
   appShell: $('appShell'),
   sidebar: $('sidebar'),
   sidebarCollapseBtn: $('sidebarCollapseBtn'),
+  sidebarFilterToggleBtn: $('sidebarFilterToggleBtn'),
+  sidebarLibFilterWrap: $('sidebarLibFilterWrap'),
   sidebarLibFilter: $('sidebarLibFilter'),
   topbar: $('topbar'),
   stickyPlayBtn: $('stickyPlayBtn'),
-  cmdPaletteBtn: $('cmdPaletteBtn'),
+  scanStatusPill: $('scanStatusPill'),
+  userMenuBtn: $('userMenuBtn'),
+  userMenuPopover: $('userMenuPopover'),
+  menuSettingsBtn: $('menuSettingsBtn'),
+  menuScanBtn: $('menuScanBtn'),
+  menuAccentBtn: $('menuAccentBtn'),
+  menuThemeBtn: $('menuThemeBtn'),
+  menuShortcutsBtn: $('menuShortcutsBtn'),
   mainScroll: $('mainScroll'),
   navBackBtn: $('navBackBtn'),
   navForwardBtn: $('navForwardBtn'),
-  shortcutsBtn: $('shortcutsBtn'),
   contextMenu: $('contextMenu'),
   batchActionBar: $('batchActionBar'),
   batchCountLabel: $('batchCountLabel'),
@@ -111,17 +119,13 @@ const els = {
   stageQueueTabBtn: $('stageQueueTabBtn'),
   stageLyrics: $('stageLyrics'),
   stageQueue: $('stageQueue'),
-  stageToggleBtn: $('stageToggleBtn'),
   viewTitle: $('viewTitle'),
   viewContainer: $('viewContainer'),
   sidebarPlaylists: $('sidebarPlaylists'),
   globalSearch: $('globalSearch'),
   mobileSearchInput: $('mobileSearchInput'),
-  quickScanBtn: $('quickScanBtn'),
   newPlaylistBtn: $('newPlaylistBtn'),
-  accentToggle: $('accentToggle'),
   accentLabel: $('accentLabel'),
-  themeToggle: $('themeToggle'),
   themeLabel: $('themeLabel'),
   toast: $('toast'),
   sideDrawer: $('sideDrawer'),
@@ -144,7 +148,6 @@ const els = {
   seekBar: $('seekBar'),
   volumeBar: $('volumeBar'),
   muteBtn: $('muteBtn'),
-  nowPlayingToggleBtn: $('nowPlayingToggleBtn'),
   lyricsToggleBtn: $('lyricsToggleBtn'),
   queueToggleBtn: $('queueToggleBtn'),
   connectToggleBtn: $('connectToggleBtn'),
@@ -419,7 +422,12 @@ function initTheme() {
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   localStorage.setItem('openmusic-theme', theme);
-  els.themeLabel.textContent = theme === 'dark' ? '浅色模式' : '深色模式';
+  if (els.themeLabel) els.themeLabel.textContent = theme === 'dark' ? '切换浅色模式' : '切换深色模式';
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
 }
 
 function initAccent() {
@@ -431,7 +439,7 @@ function applyAccent(accent) {
   const normalized = accent === 'spotify' ? 'spotify' : 'apple';
   document.documentElement.setAttribute('data-accent', normalized);
   localStorage.setItem('openmusic-accent', normalized);
-  els.accentLabel.textContent = normalized === 'spotify' ? 'Apple 绯红' : 'Spotify 翡翠绿';
+  if (els.accentLabel) els.accentLabel.textContent = normalized === 'spotify' ? '切换至 Apple 绯红' : '切换至 Spotify 翡翠绿';
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
     metaTheme.setAttribute('content', normalized === 'spotify' ? '#1db954' : '#fa243c');
@@ -439,6 +447,18 @@ function applyAccent(accent) {
   const cur = player.currentTrack();
   if (cur) applyAmbientFromCover(api.coverUrl(cur.id));
   else applyAmbientColor(defaultAccentRGB());
+}
+
+function toggleAccent() {
+  const cur = document.documentElement.getAttribute('data-accent');
+  const next = cur === 'spotify' ? 'apple' : 'spotify';
+  applyAccent(next);
+  showToast(next === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
+}
+
+function closeUserMenu() {
+  els.userMenuPopover?.classList.add('hidden');
+  els.userMenuBtn?.setAttribute('aria-expanded', 'false');
 }
 
 function openDrawer(tab) {
@@ -450,17 +470,15 @@ function openDrawer(tab) {
   els.drawerNow.classList.toggle('hidden', tab !== 'now');
   els.drawerLyrics.classList.toggle('hidden', tab !== 'lyrics');
   els.drawerQueue.classList.toggle('hidden', tab !== 'queue');
-  els.nowPlayingToggleBtn.classList.toggle('active', tab === 'now');
-  els.lyricsToggleBtn.classList.toggle('active', tab === 'lyrics');
-  els.queueToggleBtn.classList.toggle('active', tab === 'queue');
+  els.lyricsToggleBtn?.classList.toggle('active', tab === 'lyrics');
+  els.queueToggleBtn?.classList.toggle('active', tab === 'queue');
   if (tab === 'now') renderNowPlaying();
 }
 
 function closeDrawer() {
   els.sideDrawer.classList.add('hidden');
-  els.nowPlayingToggleBtn.classList.remove('active');
-  els.lyricsToggleBtn.classList.remove('active');
-  els.queueToggleBtn.classList.remove('active');
+  els.lyricsToggleBtn?.classList.remove('active');
+  els.queueToggleBtn?.classList.remove('active');
 }
 
 function syncPlayerStarBtn() {
@@ -522,6 +540,10 @@ function renderNowPlaying() {
     ? `<button class="meta-link" data-jump-album="${escapeHtml(cur.albumId)}" type="button">${escapeHtml(cur.album)}</button>`
     : escapeHtml(cur.album);
 
+  const lossless = isLosslessSuffix(cur.suffix);
+  const specText = lossless
+    ? `无损 · ${String(cur.suffix || 'FLAC').toUpperCase()}`
+    : `${String(cur.suffix || 'AUDIO').toUpperCase()}${cur.bitRate ? ` · ${cur.bitRate} kbps` : ''}`;
   els.drawerNow.innerHTML = `
     <img class="now-cover" src="${api.coverUrl(cur.id)}" alt="" />
     <div class="now-header-row">
@@ -531,14 +553,9 @@ function renderNowPlaying() {
       </div>
       <div style="display:flex;gap:4px;flex-shrink:0">
         <button class="icon-btn ${isStarred ? 'active' : ''}" id="nowStarBtn" title="${isStarred ? '取消收藏' : '收藏'}">${isStarred ? '♥' : '♡'}</button>
-        <button class="icon-btn ${isCached ? 'active' : ''}" id="nowCacheBtn" title="${isCached ? '移除离线缓存' : '离线缓存'}">${isCached ? '✓' : '↓'}</button>
       </div>
     </div>
-    <div class="now-badges">
-      <span class="badge">${escapeHtml(cur.suffix || 'audio')}</span>
-      <span class="badge">${player.quality === 'original' ? '原声直出' : escapeHtml(player.quality)}</span>
-      ${player.replayGainMode !== 'off' ? `<span class="badge badge-accent">ReplayGain: ${escapeHtml(player.replayGainMode)}</span>` : ''}
-    </div>
+    <div class="now-spec-line">${escapeHtml(specText)}</div>
     ${
       nextTrack
         ? `<div class="next-up-card">
@@ -564,20 +581,6 @@ function renderNowPlaying() {
   $('nowStarBtn')?.addEventListener('click', () => {
     toggleStarTrack(cur.id).catch((err) => showToast(`操作失败: ${err.message}`, 'error'));
   });
-  $('nowCacheBtn')?.addEventListener('click', async () => {
-    try {
-      if (offline.isCached(cur.id)) {
-        await offline.removeTrack(cur.id);
-        showToast('已移除离线缓存');
-      } else {
-        await offline.cacheTrack(cur, player.quality);
-        showToast(`已离线缓存「${cur.title}」`, 'success');
-      }
-      renderNowPlaying();
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
   $('nowNextUpItem')?.addEventListener('click', () => player.next());
 }
 
@@ -588,7 +591,7 @@ function renderConnectPopover() {
   els.connectToggleBtn.classList.toggle('active', hasOthers || !els.connectPopover.classList.contains('hidden'));
 
   if (!state.connectDevices.length) {
-    els.connectPopoverList.innerHTML = `<div class="source-meta" style="padding:8px 4px">${state.connectOnline ? '当前仅此设备在线，打开其他浏览器或 Flutter 客户端即可实时发现。' : '正在连接 WebSocket…'}</div>`;
+    els.connectPopoverList.innerHTML = `<div class="source-meta" style="padding:8px 4px">${state.connectOnline ? '当前仅此设备在线，在其他设备打开 OpenMusic 即可无缝切换播放。' : '正在发现附近设备…'}</div>`;
     return;
   }
 
@@ -598,9 +601,9 @@ function renderConnectPopover() {
       <button class="connect-dev-btn ${dev.active ? 'active' : ''}" data-pop-transfer="${escapeHtml(dev.deviceId)}" type="button">
         <div style="min-width:0">
           <div class="source-name" style="font-size:13px">${escapeHtml(dev.name)}</div>
-          <div class="source-meta">${dev.deviceId === connect.deviceId ? '当前设备' : escapeHtml(dev.platform || 'client')}${dev.active ? ' · 正在播放' : ''}</div>
+          <div class="source-meta">${dev.deviceId === connect.deviceId ? '当前设备' : escapeHtml(dev.platform || '设备')}${dev.active ? ' · 正在播放' : ''}</div>
         </div>
-        <span class="badge ${dev.active ? 'badge-accent' : ''}">${dev.active ? '主控' : '切换'}</span>
+        <span class="badge ${dev.active ? 'badge-accent' : ''}">${dev.active ? '当前播放' : '切换'}</span>
       </button>`
     )
     .join('');
@@ -630,16 +633,13 @@ async function loadLyrics(trackId, scrape = false) {
 }
 
 function renderLyrics() {
-  const { synced, raw, lines, source } = state.lyrics;
+  const { synced, raw, lines } = state.lyrics;
   const cur = player.currentTrack();
-  const sourceBadge = source ? `<div style="margin-bottom:10px;font-size:12px;color:var(--text-tertiary)">歌词来源：${escapeHtml(source)}</div>` : '';
 
   if (synced && lines.length) {
-    els.drawerLyrics.innerHTML =
-      sourceBadge +
-      lines
-        .map((ln, idx) => `<div class="lyrics-line" data-idx="${idx}" data-ms="${ln.timeMs}">${escapeHtml(ln.text || '♪')}</div>`)
-        .join('');
+    els.drawerLyrics.innerHTML = lines
+      .map((ln, idx) => `<div class="lyrics-line" data-idx="${idx}" data-ms="${ln.timeMs}">${escapeHtml(ln.text || '♪')}</div>`)
+      .join('');
     els.drawerLyrics.querySelectorAll('.lyrics-line').forEach((el) => {
       el.addEventListener('click', () => {
         player.seekSeconds(Number(el.dataset.ms) / 1000);
@@ -648,28 +648,28 @@ function renderLyrics() {
     return;
   }
   if (raw && raw.trim()) {
-    els.drawerLyrics.innerHTML = `${sourceBadge}<pre style="white-space:pre-wrap;font-family:inherit;line-height:1.8;color:var(--text-secondary)">${escapeHtml(raw)}</pre>`;
+    els.drawerLyrics.innerHTML = `<pre style="white-space:pre-wrap;font-family:inherit;line-height:1.8;color:var(--text-secondary)">${escapeHtml(raw)}</pre>`;
     return;
   }
   els.drawerLyrics.innerHTML = `
     <div class="empty-state" style="padding:28px 16px">
-      <p style="margin:0 0 12px">暂无本地 .lrc 歌词</p>
-      ${cur ? `<button class="btn btn-secondary btn-sm" id="scrapeLyricsBtn">在线刮削歌词 (LrcLib)</button>` : ''}
+      <p style="margin:0 0 12px">暂无歌词</p>
+      ${cur ? `<button class="btn btn-secondary btn-sm" id="scrapeLyricsBtn">搜索在线歌词</button>` : ''}
     </div>
   `;
   $('scrapeLyricsBtn')?.addEventListener('click', async () => {
     const btn = $('scrapeLyricsBtn');
     btn.disabled = true;
-    btn.textContent = '刮削中…';
+    btn.textContent = '正在匹配歌词…';
     try {
       await loadLyrics(cur.id, true);
       if (state.lyrics.lines?.length || state.lyrics.raw) {
-        showToast('已在线获取并缓存歌词', 'success');
+        showToast('已匹配在线歌词', 'success');
       } else {
-        showToast('未找到匹配的在线歌词');
+        showToast('未找到匹配的歌词');
       }
     } catch (err) {
-      showToast(`歌词刮削失败: ${err.message}`, 'error');
+      showToast(`歌词搜索失败: ${err.message}`, 'error');
     }
   });
 }
@@ -893,7 +893,6 @@ function openStage() {
   captureFocus();
   state.stageOpen = true;
   els.stageOverlay?.classList.remove('hidden');
-  els.stageToggleBtn?.classList.add('active');
   renderStage();
   els.stageCloseBtn?.focus({ preventScroll: true });
 }
@@ -901,7 +900,6 @@ function openStage() {
 function closeStage() {
   state.stageOpen = false;
   els.stageOverlay?.classList.add('hidden');
-  els.stageToggleBtn?.classList.remove('active');
   restoreFocus();
 }
 
@@ -1020,22 +1018,22 @@ function renderStageLyrics() {
   }
   els.stageLyrics.innerHTML = `<div style="color:rgba(255,255,255,0.65);font-size:18px;margin:auto 0;display:flex;flex-direction:column;align-items:flex-start;gap:14px">
     <span>暂无同步歌词</span>
-    ${cur ? `<button class="btn btn-secondary btn-sm" id="stageScrapeLyricsBtn" type="button">在线刮削歌词 (LrcLib)</button>` : ''}
+    ${cur ? `<button class="btn btn-secondary btn-sm" id="stageScrapeLyricsBtn" type="button">搜索在线歌词</button>` : ''}
   </div>`;
   $('stageScrapeLyricsBtn')?.addEventListener('click', async () => {
     const btn = $('stageScrapeLyricsBtn');
     if (!btn || !cur) return;
     btn.disabled = true;
-    btn.textContent = '刮削中…';
+    btn.textContent = '正在匹配歌词…';
     try {
       await loadLyrics(cur.id, true);
       if (state.lyrics.lines?.length || state.lyrics.raw) {
-        showToast('已在线获取并缓存歌词', 'success');
+        showToast('已匹配在线歌词', 'success');
       } else {
-        showToast('未找到匹配的在线歌词');
+        showToast('未找到匹配的歌词');
       }
     } catch (err) {
-      showToast(`歌词刮削失败: ${err.message}`, 'error');
+      showToast(`歌词搜索失败: ${err.message}`, 'error');
     }
   });
 }
@@ -1097,21 +1095,24 @@ async function renderCmdPalette(rawQuery) {
   if (!els.cmdPaletteList) return;
   const myCmdSeq = ++state.cmdSeq;
   const q = String(rawQuery || '').trim();
-  const quickActions = [
+  const primaryActions = [
     { kind: 'action', title: '沉浸式全屏歌词舞台', sub: '快捷键 F', run: () => openStage() },
-    { kind: 'action', title: '扫描本地与 WebDAV 曲库', sub: '立即索引新增音乐', run: () => triggerScan() },
     { kind: 'action', title: '新建播放列表', sub: '创建自定义歌单', run: () => openNewPlaylistModal() },
-    { kind: 'action', title: '切换 Apple 绯红 / Spotify 翡翠绿', sub: '即时切换视觉强调色', run: () => els.accentToggle.click() },
-    { kind: 'action', title: '切换深色 / 浅色模式', sub: '界面明暗主题', run: () => els.themeToggle.click() },
-    { kind: 'action', title: '打开音源与设置', sub: '转码、ReplayGain、WebDAV 与多端连接', run: () => navigate('settings') },
+  ];
+  const quickActions = [
+    ...primaryActions,
+    { kind: 'action', title: '扫描更新曲库', sub: '索引新增音乐文件', run: () => triggerScan() },
+    { kind: 'action', title: '切换主题强调色', sub: 'Apple 绯红 / Spotify 翡翠绿', run: () => toggleAccent() },
+    { kind: 'action', title: '切换深色 / 浅色模式', sub: '界面外观主题', run: () => toggleTheme() },
+    { kind: 'action', title: '音源与设置', sub: '音频偏好、曲库与设备管理', run: () => navigate('settings') },
   ];
 
   const items = [];
   if (!q) {
-    for (const pl of state.playlists.slice(0, 4)) {
+    for (const pl of state.playlists.slice(0, 5)) {
       items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg', data: pl });
     }
-    quickActions.forEach((a) => items.push(a));
+    primaryActions.forEach((a) => items.push(a));
   } else {
     const [albumsRes, tracksRes] = await Promise.all([
       api.albums({ q }).catch(() => ({ albums: [] })),
@@ -1784,10 +1785,16 @@ async function renderArtistDetail(id) {
   mountFilterableTrackList('artistTrackHost', tracks);
 }
 
+let tracksScrollObserver = null;
+
 async function renderTracks(append = false) {
   const seq = state.navSeq;
   els.viewTitle.textContent = '歌曲';
   if (!append) applyAmbientColor(defaultAccentRGB());
+  if (tracksScrollObserver) {
+    tracksScrollObserver.disconnect();
+    tracksScrollObserver = null;
+  }
   const pageSize = 200;
   const offset = append ? state.tracksCache.length : 0;
   const res = await api.tracks({ sort: 'title', limit: pageSize, offset });
@@ -1800,15 +1807,36 @@ async function renderTracks(append = false) {
   els.viewContainer.innerHTML = tracks.length
     ? `
       <div style="margin-bottom:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <button class="btn btn-primary" id="playAllTracksBtn">播放已加载 (${tracks.length}/${state.tracksTotal})</button>
+        <button class="btn btn-primary" id="playAllTracksBtn">播放全部</button>
+        <button class="btn btn-secondary" id="shuffleAllTracksBtn">随机播放</button>
       </div>
       <div id="allTracksHost"></div>
-      ${hasMore ? `<div style="margin-top:16px;text-align:center"><button class="btn btn-secondary" id="loadMoreTracksBtn">加载更多（剩余 ${state.tracksTotal - tracks.length} 首）</button></div>` : ''}
+      ${hasMore ? `<div id="tracksScrollSentinel" style="height:28px"></div>` : ''}
     `
     : `<div class="empty-state"><h3>暂无歌曲</h3></div>`;
   $('playAllTracksBtn')?.addEventListener('click', () => player.playQueue(tracks, 0));
-  $('loadMoreTracksBtn')?.addEventListener('click', () => renderTracks(true));
-  if (tracks.length) mountFilterableTrackList('allTracksHost', tracks);
+  $('shuffleAllTracksBtn')?.addEventListener('click', () => {
+    const shuffled = [...tracks].sort(() => Math.random() - 0.5);
+    player.playQueue(shuffled, 0);
+  });
+  if (tracks.length) {
+    setStickyPlayContext(() => player.playQueue(tracks, 0));
+    mountFilterableTrackList('allTracksHost', tracks);
+  }
+  const sentinel = $('tracksScrollSentinel');
+  if (sentinel && 'IntersectionObserver' in window) {
+    tracksScrollObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          tracksScrollObserver?.disconnect();
+          tracksScrollObserver = null;
+          renderTracks(true);
+        }
+      },
+      { root: els.mainScroll, rootMargin: '240px' }
+    );
+    tracksScrollObserver.observe(sentinel);
+  }
 }
 
 async function renderPlaylistsView() {
@@ -1861,27 +1889,44 @@ async function renderPlaylistDetail(id) {
         <h2>${escapeHtml(playlist.name)}</h2>
         <p>${escapeHtml(playlist.description || '自定义播放列表')} · ${tracks.length} 首曲目</p>
         <div class="detail-actions">
-          <button class="btn btn-primary" id="playPlaylistBtn">播放列表</button>
-          <button class="btn btn-danger" id="deletePlaylistBtn">删除歌单</button>
+          <button class="btn btn-primary" id="playPlaylistBtn">播放</button>
+          <button class="btn btn-secondary" id="shufflePlaylistBtn">随机播放</button>
+          <button class="icon-btn" id="playlistMoreBtn" type="button" title="更多操作" aria-label="更多操作">⋯</button>
         </div>
       </div>
     </div>
     <div id="playlistTrackHost"></div>
   `;
   $('playPlaylistBtn')?.addEventListener('click', () => player.playQueue(tracks, 0));
+  $('shufflePlaylistBtn')?.addEventListener('click', () => {
+    if (!tracks.length) return;
+    const shuffled = [...tracks].sort(() => Math.random() - 0.5);
+    player.playQueue(shuffled, 0);
+  });
   if (tracks.length) setStickyPlayContext(() => player.playQueue(tracks, 0));
-  $('deletePlaylistBtn')?.addEventListener('click', () => {
-    openConfirmModal({
-      title: '删除播放列表',
-      message: `确定要删除播放列表「${playlist.name}」吗？该操作不会删除本地音频文件。`,
-      confirmText: '确认删除',
-      danger: true,
-      onConfirm: async () => {
-        await api.deletePlaylist(playlist.id);
-        showToast('已删除播放列表', 'success');
-        await refreshSidebarPlaylists();
-        navigate('playlists');
-      },
+  $('playlistMoreBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menu = els.contextMenu;
+    if (!menu) return;
+    menu.innerHTML = `<button class="ctx-item ctx-danger" id="ctxDeletePlaylistBtn" type="button">删除歌单</button>`;
+    menu.classList.remove('hidden');
+    menu.style.left = `${Math.min(rect.left, window.innerWidth - 180)}px`;
+    menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - 60)}px`;
+    $('ctxDeletePlaylistBtn')?.addEventListener('click', () => {
+      closeContextMenu();
+      openConfirmModal({
+        title: '删除播放列表',
+        message: `确定要删除播放列表「${playlist.name}」吗？该操作不会删除本地音频文件。`,
+        confirmText: '确认删除',
+        danger: true,
+        onConfirm: async () => {
+          await api.deletePlaylist(playlist.id);
+          showToast('已删除播放列表', 'success');
+          await refreshSidebarPlaylists();
+          navigate('playlists');
+        },
+      });
     });
   });
   mountFilterableTrackList('playlistTrackHost', tracks, {
@@ -1999,7 +2044,7 @@ function renderConnectPanel() {
   const listEl = $('connectDevicesList');
   if (!listEl) return;
   if (!state.connectDevices.length) {
-    listEl.innerHTML = `<div class="source-meta">${state.connectOnline ? '仅当前设备在线' : 'WebSocket 重连中…'}</div>`;
+    listEl.innerHTML = `<div class="source-meta">${state.connectOnline ? '仅当前设备在线' : '正在重连设备服务…'}</div>`;
     return;
   }
   listEl.innerHTML = state.connectDevices
@@ -2095,7 +2140,7 @@ async function renderSettings() {
 
       <div class="panel-card">
         <h3>多端连接与投送 (Connect)</h3>
-        <p class="panel-desc">通过 WebSocket 实时发现同一服务端下的 Web / 移动端设备，随时切换播放接管（也可在底部播放栏右侧一键弹出）。</p>
+        <p class="panel-desc">实时发现同一账号下的其他设备，随时无缝切换播放（也可在底部播放栏右侧一键弹出）。</p>
         <div id="connectDevicesList"></div>
       </div>
 
@@ -2407,21 +2452,15 @@ function buildTrackTableHTML(tracks, opts = {}) {
         <th style="width:42px;text-align:center">#</th>
         <th>歌曲</th>
         <th>专辑</th>
-        <th>音质</th>
-        <th style="width:68px;text-align:right">时长</th>
-        <th style="width:162px;text-align:right">操作</th>
+        <th style="width:128px;text-align:right">时长</th>
       </tr>
     </thead>
     <tbody>
       ${tracks
         .map((tr, idx) => {
           const isStarred = state.starredIds.has(tr.id) || Boolean(tr.starred);
-          const isCached = offline.isCached(tr.id);
           const isSelected = state.selectedTrackIds.has(tr.id);
           const lossless = isLosslessSuffix(tr.suffix);
-          const qualityLabel = lossless
-            ? `${String(tr.suffix || 'FLAC').toUpperCase()} · Lossless`
-            : `${String(tr.suffix || 'audio').toUpperCase()}${tr.bitRate ? ` ${tr.bitRate}k` : ''}`;
           const artistHtml = tr.artistId
             ? `<button class="meta-link" data-jump-artist="${escapeHtml(tr.artistId)}" type="button">${escapeHtml(tr.artist)}</button>`
             : escapeHtml(tr.artist);
@@ -2438,24 +2477,22 @@ function buildTrackTableHTML(tracks, opts = {}) {
           <td>
             <div class="track-cell-main">
               <img src="${api.coverUrl(tr.id)}" alt="" class="track-thumb" loading="lazy" />
-              <div>
-                <div class="track-title">${escapeHtml(tr.title)}</div>
+              <div style="min-width:0">
+                <div class="track-title-row">
+                  <div class="track-title">${escapeHtml(tr.title)}</div>
+                  ${lossless ? `<span class="track-lossless-tag" title="${escapeHtml(String(tr.suffix || 'FLAC').toUpperCase())} 无损">无损</span>` : ''}
+                </div>
                 <div class="track-artist-sub">${artistHtml}</div>
               </div>
             </div>
           </td>
           <td style="color:var(--text-secondary)">${albumHtml}</td>
-          <td><span class="badge ${lossless ? 'badge-lossless' : ''}">${escapeHtml(qualityLabel)}</span></td>
-          <td class="track-duration-cell">${tr.duration ? formatTime(tr.duration) : '—'}</td>
-          <td style="text-align:right;white-space:nowrap">
-            <button class="icon-btn ${isStarred ? 'active' : ''}" data-star-id="${escapeHtml(tr.id)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}">${isStarred ? '♥' : '♡'}</button>
-            <button class="icon-btn ${isCached ? 'active' : ''}" data-cache-idx="${idx}" title="${isCached ? '已离线缓存（点击移除）' : '缓存到本地离线播放'}">${isCached ? '✓' : '↓'}</button>
-            ${
-              opts.playlistId
-                ? `<button class="icon-btn" data-remove-pl="${escapeHtml(tr.id)}" title="移出歌单">−</button>`
-                : `<button class="icon-btn" data-add-pl="${escapeHtml(tr.id)}" title="添加到歌单">+</button>`
-            }
-            <button class="icon-btn" data-more-idx="${idx}" title="更多操作" type="button">⋯</button>
+          <td class="track-end-cell">
+            <div class="track-end-wrap">
+              <button class="icon-btn track-row-action ${isStarred ? 'active' : ''}" data-star-id="${escapeHtml(tr.id)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}" type="button">${isStarred ? '♥' : '♡'}</button>
+              <span class="track-duration-cell">${tr.duration ? formatTime(tr.duration) : '—'}</span>
+              <button class="icon-btn track-row-action" data-more-idx="${idx}" title="更多操作" type="button">⋯</button>
+            </div>
           </td>
         </tr>`;
         })
@@ -2786,19 +2823,17 @@ async function openAddToPlaylistModal(trackId) {
 }
 
 async function triggerScan() {
-  els.quickScanBtn.disabled = true;
-  els.quickScanBtn.textContent = '扫描中…';
+  els.scanStatusPill?.classList.remove('hidden');
   try {
     const res = await api.scanLibrary();
-    showToast(`扫描完成：${res.tracks} 首歌曲，${res.albums} 张专辑（${res.durationMs}ms）`, 'success');
+    showToast(`曲库已更新：${res.tracks} 首歌曲，${res.albums} 张专辑`, 'success');
     if (['home', 'albums', 'artists', 'tracks', 'settings'].includes(state.view)) {
       navigate(state.view);
     }
   } catch (err) {
     showToast(`扫描失败: ${err.message}`, 'error');
   } finally {
-    els.quickScanBtn.disabled = false;
-    els.quickScanBtn.textContent = '扫描曲库';
+    els.scanStatusPill?.classList.add('hidden');
   }
 }
 
@@ -2837,14 +2872,54 @@ function bindEvents() {
 
   els.navBackBtn?.addEventListener('click', goBack);
   els.navForwardBtn?.addEventListener('click', goForward);
-  els.shortcutsBtn?.addEventListener('click', openShortcutsModal);
-  els.cmdPaletteBtn?.addEventListener('click', openCmdPalette);
   els.stickyPlayBtn?.addEventListener('click', () => {
     if (typeof state.stickyPlayAction === 'function') state.stickyPlayAction();
   });
 
+  // Topbar User Menu Popover
+  els.userMenuBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const hidden = els.userMenuPopover?.classList.toggle('hidden');
+    els.userMenuBtn?.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+  });
+  els.menuSettingsBtn?.addEventListener('click', () => {
+    closeUserMenu();
+    navigate('settings');
+  });
+  els.menuScanBtn?.addEventListener('click', () => {
+    closeUserMenu();
+    triggerScan();
+  });
+  els.menuAccentBtn?.addEventListener('click', () => {
+    closeUserMenu();
+    toggleAccent();
+  });
+  els.menuThemeBtn?.addEventListener('click', () => {
+    closeUserMenu();
+    toggleTheme();
+  });
+  els.menuShortcutsBtn?.addEventListener('click', () => {
+    closeUserMenu();
+    openShortcutsModal();
+  });
+  document.addEventListener('click', (e) => {
+    if (!els.userMenuPopover?.classList.contains('hidden') && !e.target.closest('.user-menu-wrap')) {
+      closeUserMenu();
+    }
+  });
+
   els.sidebarCollapseBtn?.addEventListener('click', () => {
     applySidebarCollapse(!state.sidebarCollapsed);
+  });
+  els.sidebarFilterToggleBtn?.addEventListener('click', () => {
+    const isHidden = els.sidebarLibFilterWrap?.classList.toggle('hidden');
+    if (!isHidden) {
+      els.sidebarLibFilter?.focus();
+    } else if (els.sidebarLibFilter) {
+      els.sidebarLibFilter.value = '';
+      state.sidebarFilter = '';
+      renderSidebarPlaylistsDOM();
+    }
   });
   els.sidebarLibFilter?.addEventListener('input', (e) => {
     state.sidebarFilter = e.target.value.trim().toLowerCase();
@@ -2861,10 +2936,6 @@ function bindEvents() {
   }, { passive: true });
 
   // Full-screen Apple Music Fluid Stage controls
-  els.stageToggleBtn?.addEventListener('click', () => {
-    if (state.stageOpen) closeStage();
-    else openStage();
-  });
   els.stageCloseBtn?.addEventListener('click', closeStage);
   els.stageShuffleBtn?.addEventListener('click', () => {
     const on = player.toggleShuffle();
@@ -3016,18 +3087,7 @@ function bindEvents() {
   els.globalSearch.addEventListener('input', onInput);
   els.mobileSearchInput.addEventListener('input', onInput);
 
-  els.quickScanBtn.addEventListener('click', triggerScan);
-  els.newPlaylistBtn.addEventListener('click', openNewPlaylistModal);
-  els.themeToggle.addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme');
-    applyTheme(cur === 'dark' ? 'light' : 'dark');
-  });
-  els.accentToggle.addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-accent');
-    const next = cur === 'spotify' ? 'apple' : 'spotify';
-    applyAccent(next);
-    showToast(next === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
-  });
+  els.newPlaylistBtn?.addEventListener('click', openNewPlaylistModal);
 
   els.playerCover.addEventListener('click', () => openStage());
   els.playerStarBtn.addEventListener('click', () => {
@@ -3079,10 +3139,7 @@ function bindEvents() {
     syncStageControls();
   });
 
-  els.nowPlayingToggleBtn.addEventListener('click', () => {
-    if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'now') closeDrawer();
-    else openDrawer('now');
-  });
+
   els.lyricsToggleBtn.addEventListener('click', () => {
     if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'lyrics') closeDrawer();
     else openDrawer('lyrics');

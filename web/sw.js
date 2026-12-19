@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'openmusic-shell-v6';
+const SHELL_CACHE = 'openmusic-shell-v7';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [

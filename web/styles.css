@@ -2164,4 +2164,136 @@ html[data-theme="light"] .track-row {
   100% { background-position: -200% 0; }
 }
 
+/* Topbar User Menu & Subtle Scan Pill */
+.user-menu-wrap {
+  position: relative;
+}
+.user-avatar-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+.user-avatar-btn:hover {
+  transform: scale(1.04);
+  border-color: var(--accent);
+}
+.user-menu-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);
+  z-index: 260;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.user-menu-item {
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.user-menu-item:hover {
+  background: var(--bg-card-hover);
+}
+.user-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+.scan-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.scan-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: scanPulse 1.2s ease-in-out infinite;
+}
+@keyframes scanPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+/* Decluttered Spotify/Apple Music Track Row Actions & Inline Lossless Tag */
+.track-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.track-lossless-tag {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text-tertiary);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-card-hover);
+}
+.track-end-cell {
+  text-align: right;
+  white-space: nowrap;
+}
+.track-end-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.track-row-action {
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+.track-row:hover .track-row-action,
+.track-row:focus-within .track-row-action,
+.track-row.selected .track-row-action,
+.track-row-action.active {
+  opacity: 1;
+}
+@media (hover: none) {
+  .track-row-action {
+    opacity: 1;
+  }
+}
+.now-spec-line {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  margin: 4px 0 14px;
+  letter-spacing: 0.02em;
+}
+
+
 

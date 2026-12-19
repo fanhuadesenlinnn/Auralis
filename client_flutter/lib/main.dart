@@ -132,20 +132,48 @@ class _MainShellState extends State<MainShell> {
         offlineCache: widget.offlineCache,
         config: widget.config,
       ),
-      SettingsScreen(
-        config: widget.config,
-        client: _client,
-        offlineCache: widget.offlineCache,
-        onLogout: () {},
-      ),
     ];
 
-    const titles = ['OpenMusic', '播放列表', '搜索', '设置'];
+    const titles = ['现在就听', '播放列表', '搜索'];
     final surface = Theme.of(context).colorScheme.surface;
 
     return Scaffold(
       extendBody: true,
-      appBar: AppBar(title: Text(titles[_tabIndex])),
+      appBar: AppBar(
+        title: Text(titles[_tabIndex]),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: IconButton(
+              tooltip: '设置与音源',
+              icon: CircleAvatar(
+                radius: 15,
+                backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.16),
+                child: Icon(
+                  Icons.person_rounded,
+                  size: 18,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+              ),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => Scaffold(
+                      appBar: AppBar(title: const Text('音源与设置')),
+                      body: SettingsScreen(
+                        config: widget.config,
+                        client: _client,
+                        offlineCache: widget.offlineCache,
+                        onLogout: () {},
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
       body: Stack(
         children: [
           Positioned.fill(
@@ -192,7 +220,6 @@ class _MainShellState extends State<MainShell> {
                           NavigationDestination(icon: Icon(Icons.home_rounded), label: '首页'),
                           NavigationDestination(icon: Icon(Icons.queue_music_rounded), label: '歌单'),
                           NavigationDestination(icon: Icon(Icons.search_rounded), label: '搜索'),
-                          NavigationDestination(icon: Icon(Icons.settings_rounded), label: '设置'),
                         ],
                       ),
                     ],
