@@ -46,6 +46,8 @@ const state = {
   stagePane: 'lyrics',
   navSeq: 0,
   cmdSeq: 0,
+  lyricsSeq: 0,
+  ambientSeq: 0,
   lastFocusedEl: null,
   cmdOpen: false,
   cmdItems: [],
@@ -242,7 +244,9 @@ function getTimeGreeting() {
 }
 
 async function applyAmbientFromCover(coverUrl) {
+  const seq = ++state.ambientSeq;
   const rgb = await extractCoverColor(coverUrl);
+  if (state.ambientSeq !== seq) return;
   applyAmbientColor(rgb);
 }
 
@@ -611,11 +615,14 @@ function renderConnectPopover() {
 }
 
 async function loadLyrics(trackId, scrape = false) {
+  const seq = ++state.lyricsSeq;
   state.activeLyricIdx = -1;
   try {
     const res = scrape ? await api.fetchLyrics(trackId) : await api.lyrics(trackId);
+    if (state.lyricsSeq !== seq) return;
     state.lyrics = res || { synced: false, raw: '', lines: [], source: '' };
   } catch {
+    if (state.lyricsSeq !== seq) return;
     state.lyrics = { synced: false, raw: '', lines: [], source: '' };
   }
   renderLyrics();
@@ -1279,6 +1286,34 @@ function renderSkeleton(kind = 'grid') {
   </div>`;
 }
 
+function encodeRouteHash(view, params = {}) {
+  const v = encodeURIComponent(view || 'home');
+  if (params?.id) return `#${v}/${encodeURIComponent(params.id)}`;
+  if (params?.q) return `#${v}?q=${encodeURIComponent(params.q)}`;
+  return `#${v}`;
+}
+
+function parseRouteHash() {
+  const raw = (window.location.hash || '').replace(/^#/, '').trim();
+  if (!raw) return { view: 'home', params: {} };
+  const [pathPart, queryPart] = raw.split('?');
+  const segments = pathPart.split('/').filter(Boolean);
+  const view = decodeURIComponent(segments[0] || 'home');
+  const validViews = new Set([
+    'home', 'albums', 'album', 'artists', 'artist', 'tracks',
+    'playlists', 'playlist', 'smart', 'search', 'settings',
+  ]);
+  if (!validViews.has(view)) return { view: 'home', params: {} };
+  const params = {};
+  if (segments[1]) params.id = decodeURIComponent(segments[1]);
+  if (queryPart) {
+    const sp = new URLSearchParams(queryPart);
+    const q = sp.get('q');
+    if (q) params.q = q;
+  }
+  return { view, params };
+}
+
 async function navigate(view, params = {}, opts = {}) {
   closeContextMenu();
   clearSelection();
@@ -1297,6 +1332,12 @@ async function navigate(view, params = {}, opts = {}) {
         state.history.shift();
       }
       state.historyIdx = state.history.length - 1;
+    }
+  }
+  if (!opts.fromHash) {
+    const nextHash = encodeRouteHash(view, params);
+    if (window.location.hash !== nextHash) {
+      window.history.pushState({ view, params }, '', nextHash);
     }
   }
   syncHistoryButtons();
@@ -2856,6 +2897,7 @@ function bindEvents() {
     cmdTimer = setTimeout(() => renderCmdPalette(e.target.value), 120);
   });
   els.cmdPaletteInput?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (state.cmdItems.length) {
@@ -3055,6 +3097,7 @@ function bindEvents() {
   });
 
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (state.cmdOpen) closeCmdPalette();
@@ -3153,6 +3196,12 @@ async function boot() {
   applySidebarCollapse(localStorage.getItem('openmusic-sidebar-collapsed') === '1');
   updateRangeFill(els.volumeBar, player.volume);
   bindEvents();
+  window.addEventListener('popstate', () => {
+    const route = parseRouteHash();
+    navigate(route.view, route.params, { fromHash: true });
+  });
+  window.addEventListener('beforeunload', () => savePlaybackSession(true));
+  window.addEventListener('pagehide', () => savePlaybackSession(true));
   connect.connect();
   renderConnectPopover();
   if ('serviceWorker' in navigator) {
@@ -3160,7 +3209,8 @@ async function boot() {
   }
   await Promise.all([refreshSidebarPlaylists(), refreshStarredIds()]);
   await restorePlaybackSession();
-  await navigate('home');
+  const initial = parseRouteHash();
+  await navigate(initial.view, initial.params, { fromHash: true });
 }
 
 boot();

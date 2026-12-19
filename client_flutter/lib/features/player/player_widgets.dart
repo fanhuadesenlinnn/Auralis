@@ -42,6 +42,17 @@ class MiniPlayerBar extends StatelessWidget {
                 handler.skipToPrevious();
               }
             },
+            onVerticalDragEnd: (details) {
+              final velocity = details.primaryVelocity ?? 0;
+              if (velocity < -220) {
+                showModalBottomSheet(
+                  context: context,
+                  isScrollControlled: true,
+                  useSafeArea: true,
+                  builder: (_) => FullScreenPlayerSheet(handler: handler, client: client),
+                );
+              }
+            },
             child: Material(
               color: Theme.of(context).cardColor,
               elevation: 8,
@@ -663,101 +674,148 @@ class _QueueBottomSheet extends StatelessWidget {
                   ),
                 ),
                 const Divider(height: 1),
+                if (curTrack != null) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                      child: Text(
+                        '正在播放',
+                        style: Theme.of(context)
+                            .textTheme
+                            .labelMedium
+                            ?.copyWith(color: primary, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
+                  ListTile(
+                    dense: true,
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Image.network(
+                        client.coverArtUrl(curTrack.coverArtId, size: 100),
+                        width: 44,
+                        height: 44,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) =>
+                            const Icon(Icons.music_note_rounded),
+                      ),
+                    ),
+                    title: Text(
+                      curTrack.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontWeight: FontWeight.w700, color: primary),
+                    ),
+                    subtitle: Text(
+                      '${curTrack.artist} · ${curTrack.album}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Icon(Icons.graphic_eq_rounded, color: primary),
+                  ),
+                  const Divider(height: 1),
+                ],
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                  child: Row(
+                    children: [
+                      Text(
+                        '接下来播放 (${upcoming.length})',
+                        style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurface
+                                  .withValues(alpha: 0.7),
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      const Spacer(),
+                      if (upcoming.length > 1)
+                        Text(
+                          '拖动排序 · 左滑移出',
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurface
+                                    .withValues(alpha: 0.45),
+                              ),
+                        ),
+                    ],
+                  ),
+                ),
                 Expanded(
                   child: queue.isEmpty
                       ? const Center(child: Text('待播队列为空'))
-                      : ListView(
-                          controller: scrollController,
-                          padding: const EdgeInsets.only(bottom: 24),
-                          children: [
-                            if (curTrack != null) ...[
-                              Padding(
-                                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                                child: Text(
-                                  '正在播放',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .labelMedium
-                                      ?.copyWith(color: primary, fontWeight: FontWeight.w700),
-                                ),
-                              ),
-                              ListTile(
-                                leading: ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: Image.network(
-                                    client.coverArtUrl(curTrack.coverArtId, size: 100),
-                                    width: 44,
-                                    height: 44,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, __, ___) =>
-                                        const Icon(Icons.music_note_rounded),
+                      : upcoming.isEmpty
+                          ? const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+                              child: Text('暂无待播曲目，长按或点击曲目右侧「⋯」可加入队列'),
+                            )
+                          : ReorderableListView.builder(
+                              scrollController: scrollController,
+                              buildDefaultDragHandles: false,
+                              padding: const EdgeInsets.only(bottom: 24),
+                              itemCount: upcoming.length,
+                              onReorder: handler.reorderUpcoming,
+                              itemBuilder: (context, i) {
+                                final item = upcoming[i];
+                                final absIdx = curIdx + 1 + i;
+                                return Dismissible(
+                                  key: ValueKey('${item.id}_$absIdx'),
+                                  direction: DismissDirection.endToStart,
+                                  background: Container(
+                                    color: Colors.redAccent.withValues(alpha: 0.85),
+                                    alignment: Alignment.centerRight,
+                                    padding: const EdgeInsets.only(right: 20),
+                                    child: const Icon(Icons.delete_outline_rounded,
+                                        color: Colors.white),
                                   ),
-                                ),
-                                title: Text(
-                                  curTrack.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontWeight: FontWeight.w700, color: primary),
-                                ),
-                                subtitle: Text(
-                                  '${curTrack.artist} · ${curTrack.album}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                trailing: Icon(Icons.graphic_eq_rounded, color: primary),
-                              ),
-                            ],
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-                              child: Text(
-                                '接下来播放 (${upcoming.length})',
-                                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurface
-                                          .withValues(alpha: 0.65),
-                                      fontWeight: FontWeight.w700,
+                                  onDismissed: (_) => handler.removeFromQueue(absIdx),
+                                  child: ListTile(
+                                    onTap: () => handler.jumpToQueueIndex(absIdx),
+                                    leading: ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Image.network(
+                                        client.coverArtUrl(item.coverArtId, size: 100),
+                                        width: 44,
+                                        height: 44,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, __, ___) =>
+                                            const Icon(Icons.music_note_rounded),
+                                      ),
                                     ),
-                              ),
+                                    title: Text(
+                                      item.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    subtitle: Text(
+                                      '${item.artist} · ${item.album}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    trailing: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        IconButton(
+                                          icon: const Icon(Icons.close_rounded, size: 18),
+                                          tooltip: '移出队列',
+                                          onPressed: () => handler.removeFromQueue(absIdx),
+                                        ),
+                                        ReorderableDragStartListener(
+                                          index: i,
+                                          child: const Padding(
+                                            padding: EdgeInsets.symmetric(horizontal: 4),
+                                            child: Icon(Icons.drag_handle_rounded, size: 20),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
-                            if (upcoming.isEmpty)
-                              const Padding(
-                                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                                child: Text('暂无待播曲目，长按或点击曲目右侧「⋯」可加入队列'),
-                              )
-                            else
-                              for (var i = 0; i < upcoming.length; i++)
-                                ListTile(
-                                  onTap: () => handler.jumpToQueueIndex(curIdx + 1 + i),
-                                  leading: ClipRRect(
-                                    borderRadius: BorderRadius.circular(8),
-                                    child: Image.network(
-                                      client.coverArtUrl(upcoming[i].coverArtId, size: 100),
-                                      width: 44,
-                                      height: 44,
-                                      fit: BoxFit.cover,
-                                      errorBuilder: (_, __, ___) =>
-                                          const Icon(Icons.music_note_rounded),
-                                    ),
-                                  ),
-                                  title: Text(
-                                    upcoming[i].title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  subtitle: Text(
-                                    '${upcoming[i].artist} · ${upcoming[i].album}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  trailing: IconButton(
-                                    icon: const Icon(Icons.close_rounded, size: 18),
-                                    tooltip: '移出队列',
-                                    onPressed: () => handler.removeFromQueue(curIdx + 1 + i),
-                                  ),
-                                ),
-                          ],
-                        ),
                 ),
               ],
             );

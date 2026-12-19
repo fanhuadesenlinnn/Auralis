@@ -154,6 +154,20 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     _emitQueue();
   }
 
+  /// Reorders an item within the upcoming slice (indices after [_currentIndex]).
+  void reorderUpcoming(int oldOffset, int newOffset) {
+    if (_currentIndex < 0) return;
+    final start = _currentIndex + 1;
+    final upcomingLen = _tracks.length - start;
+    if (oldOffset < 0 || oldOffset >= upcomingLen) return;
+    var target = newOffset;
+    if (target > oldOffset) target -= 1;
+    if (target < 0 || target >= upcomingLen || target == oldOffset) return;
+    final item = _tracks.removeAt(start + oldOffset);
+    _tracks.insert(start + target, item);
+    _emitQueue();
+  }
+
   void clearUpcoming() {
     if (_currentIndex < 0 || _currentIndex >= _tracks.length - 1) return;
     _tracks = _tracks.sublist(0, _currentIndex + 1);
