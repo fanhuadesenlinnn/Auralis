@@ -60,6 +60,9 @@ const state = {
   lyrics: { synced: false, raw: '', lines: [], source: '' },
   activeLyricIdx: -1,
   drawerTab: 'now',
+  drawerPinnedByUser: localStorage.getItem('openmusic-now-playing-view') !== '0',
+  nowArtistCache: new Map(),
+  nowArtistSeq: 0,
   isSeeking: false,
   tracksCache: [],
   tracksTotal: 0,
@@ -84,6 +87,8 @@ const els = {
   menuAccentBtn: $('menuAccentBtn'),
   menuThemeBtn: $('menuThemeBtn'),
   menuShortcutsBtn: $('menuShortcutsBtn'),
+  menuOnboardingBtn: $('menuOnboardingBtn'),
+  nowPlayingViewBtn: $('nowPlayingViewBtn'),
   mainScroll: $('mainScroll'),
   navBackBtn: $('navBackBtn'),
   navForwardBtn: $('navForwardBtn'),
@@ -463,7 +468,11 @@ function closeUserMenu() {
 
 function openDrawer(tab) {
   state.drawerTab = tab;
+  state.drawerPinnedByUser = true;
+  localStorage.setItem('openmusic-now-playing-view', '1');
   els.sideDrawer.classList.remove('hidden');
+  els.nowPlayingViewBtn?.classList.toggle('active', tab === 'now');
+  els.nowPlayingViewBtn?.setAttribute('aria-pressed', String(tab === 'now'));
   document.querySelectorAll('.drawer-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.drawer === tab);
   });
@@ -477,6 +486,10 @@ function openDrawer(tab) {
 
 function closeDrawer() {
   els.sideDrawer.classList.add('hidden');
+  state.drawerPinnedByUser = false;
+  localStorage.setItem('openmusic-now-playing-view', '0');
+  els.nowPlayingViewBtn?.classList.remove('active');
+  els.nowPlayingViewBtn?.setAttribute('aria-pressed', 'false');
   els.lyricsToggleBtn?.classList.remove('active');
   els.queueToggleBtn?.classList.remove('active');
 }
@@ -523,14 +536,64 @@ async function toggleStarTrack(trackId) {
   return !starred;
 }
 
+function nowArtistAboutHtml(data, cur) {
+  const ar = data.artist || {};
+  const albums = data.albums || [];
+  const arName = ar.name || cur.artist || '未知艺人';
+  const cover = api.coverUrl(ar.coverId || cur.id);
+  const albumTags = albums.slice(0, 3).map((a) => `<button class="now-about-tag" data-about-album="${escapeHtml(a.id)}" type="button">${escapeHtml(a.name)}</button>`).join('');
+  return `
+    <div class="now-about-head"><span>关于艺人</span><button class="now-about-link" data-about-artist="${escapeHtml(ar.id || cur.artistId || '')}" type="button">查看艺人</button></div>
+    <div class="now-about-row">
+      <img class="now-about-avatar" src="${cover}" alt="" />
+      <div><strong>${escapeHtml(arName)}</strong><span>${Number(ar.albumCount ?? albums.length) || 0} 张专辑 · ${Number(ar.trackCount ?? 0) || 0} 首曲目</span></div>
+    </div>
+    ${albumTags ? `<div class="now-about-tags">${albumTags}</div>` : ''}
+    <p class="now-about-copy">${escapeHtml(cur.genre ? `${cur.genre} 艺人` : '来自你的资料库')} · 在 Auralis 中继续探索更多作品。</p>`;
+}
+
+function bindNowArtistAbout(root) {
+  root.querySelectorAll('[data-about-artist]').forEach((el) => el.addEventListener('click', () => navigate('artist', { id: el.dataset.aboutArtist })));
+  root.querySelectorAll('[data-about-album]').forEach((el) => el.addEventListener('click', () => navigate('album', { id: el.dataset.aboutAlbum })));
+}
+
+function loadNowArtistAbout(cur) {
+  if (!cur.artistId) return;
+  const cached = state.nowArtistCache.get(cur.artistId);
+  if (cached) return;
+  const seq = state.nowArtistSeq + 1;
+  state.nowArtistSeq = seq;
+  api.artist(cur.artistId).then((data) => {
+    if (state.nowArtistSeq !== seq) return;
+    state.nowArtistCache.set(cur.artistId, data);
+    const now = player.currentTrack();
+    const box = $('nowArtistAbout');
+    if (!now || now.artistId !== cur.artistId || !box) return;
+    box.innerHTML = nowArtistAboutHtml(data, cur);
+    bindNowArtistAbout(box);
+  }).catch(() => {
+    const box = $('nowArtistAbout');
+    if (box) box.innerHTML = `<div class="now-about-head"><span>关于艺人</span></div><p class="now-about-copy">${escapeHtml(cur.artist || '')}</p>`;
+  });
+}
+
 function renderNowPlaying() {
   const cur = player.currentTrack();
   if (!cur) {
-    els.drawerNow.innerHTML = `<div class="empty-state" style="padding:28px 16px"><p style="margin:0">选择一首歌曲后，这里会展示正在播放与下一首预告</p></div>`;
+    els.drawerNow.innerHTML = `
+      <div class="now-empty">
+        <div class="now-empty-art" aria-hidden="true">♫</div>
+        <h3>开始聆听</h3>
+        <p>选择一首歌曲，这里会显示正在播放、关于艺人和下一首预告。</p>
+        <button class="btn btn-primary btn-sm" id="nowEmptyPlayBtn" type="button">播放全部歌曲</button>
+      </div>`;
+    $('nowEmptyPlayBtn')?.addEventListener('click', () => {
+      const list = state.tracksCache && state.tracksCache.length ? state.tracksCache : [];
+      if (list.length) player.playQueue(list, 0); else navigate('tracks');
+    });
     return;
   }
   const isStarred = state.starredIds.has(cur.id);
-  const isCached = offline.isCached(cur.id);
   const nextIdx = player.peekNextIndex();
   const nextTrack = nextIdx >= 0 ? player.queue[nextIdx] : null;
   const artistHtml = cur.artistId
@@ -539,11 +602,11 @@ function renderNowPlaying() {
   const albumHtml = cur.albumId
     ? `<button class="meta-link" data-jump-album="${escapeHtml(cur.albumId)}" type="button">${escapeHtml(cur.album)}</button>`
     : escapeHtml(cur.album);
-
   const lossless = isLosslessSuffix(cur.suffix);
   const specText = lossless
     ? `无损 · ${String(cur.suffix || 'FLAC').toUpperCase()}`
     : `${String(cur.suffix || 'AUDIO').toUpperCase()}${cur.bitRate ? ` · ${cur.bitRate} kbps` : ''}`;
+  const cachedAbout = cur.artistId ? state.nowArtistCache.get(cur.artistId) : null;
   els.drawerNow.innerHTML = `
     <img class="now-cover" src="${api.coverUrl(cur.id)}" alt="" />
     <div class="now-header-row">
@@ -556,32 +619,27 @@ function renderNowPlaying() {
       </div>
     </div>
     <div class="now-spec-line">${escapeHtml(specText)}</div>
-    ${
-      nextTrack
-        ? `<div class="next-up-card">
-            <div class="next-up-label">下一首播放</div>
-            <div class="queue-item" id="nowNextUpItem" style="padding:4px 0">
-              <img class="queue-thumb" src="${api.coverUrl(nextTrack.id)}" alt="" />
-              <div class="queue-meta">
-                <div class="queue-title">${escapeHtml(nextTrack.title)}</div>
-                <div class="queue-sub">${escapeHtml(nextTrack.artist)}</div>
-              </div>
+    ${cachedAbout
+      ? `<section class="now-about-card" id="nowArtistAbout">${nowArtistAboutHtml(cachedAbout, cur)}</section>`
+      : `<section class="now-about-card" id="nowArtistAbout"><div class="now-about-head"><span>关于艺人</span></div><div class="now-about-loading"><i></i><i></i><i></i></div></section>`}
+    ${nextTrack
+      ? `<div class="next-up-card">
+          <div class="next-up-label">下一首播放</div>
+          <div class="queue-item" id="nowNextUpItem" style="padding:4px 0">
+            <img class="queue-thumb" src="${api.coverUrl(nextTrack.id)}" alt="" />
+            <div class="queue-meta">
+              <div class="queue-title">${escapeHtml(nextTrack.title)}</div>
+              <div class="queue-sub">${escapeHtml(nextTrack.artist)}</div>
             </div>
-          </div>`
-        : ''
-    }
+          </div>
+        </div>` : ''}
   `;
-
-  els.drawerNow.querySelector('[data-jump-artist]')?.addEventListener('click', (e) => {
-    navigate('artist', { id: e.currentTarget.dataset.jumpArtist });
-  });
-  els.drawerNow.querySelector('[data-jump-album]')?.addEventListener('click', (e) => {
-    navigate('album', { id: e.currentTarget.dataset.jumpAlbum });
-  });
-  $('nowStarBtn')?.addEventListener('click', () => {
-    toggleStarTrack(cur.id).catch((err) => showToast(`操作失败: ${err.message}`, 'error'));
-  });
+  els.drawerNow.querySelector('[data-jump-artist]')?.addEventListener('click', (e) => navigate('artist', { id: e.currentTarget.dataset.jumpArtist }));
+  els.drawerNow.querySelector('[data-jump-album]')?.addEventListener('click', (e) => navigate('album', { id: e.currentTarget.dataset.jumpAlbum }));
+  $('nowStarBtn')?.addEventListener('click', () => toggleStarTrack(cur.id).catch((err) => showToast(`操作失败: ${err.message}`, 'error')));
   $('nowNextUpItem')?.addEventListener('click', () => player.next());
+  bindNowArtistAbout(els.drawerNow);
+  loadNowArtistAbout(cur);
 }
 
 function renderConnectPopover() {
@@ -2869,6 +2927,7 @@ function openShortcutsModal() {
       <span>循环模式切换</span><kbd>R</kbd>
       <span>打开 / 关闭歌词抽屉</span><kbd>L</kbd>
       <span>打开 / 关闭待播队列</span><kbd>Q</kbd>
+      <span>打开设置 / 切换侧栏</span><kbd>⌘ , / ⌘ B</kbd>
       <span>页面后退 / 前进</span><kbd>Alt + ← / →</kbd>
       <span>多选歌曲（列表内）</span><kbd>Shift / ⌘ + 点击</kbd>
       <span>关闭舞台 / 面板 / 弹窗</span><kbd>Esc</kbd>
@@ -2879,6 +2938,63 @@ function openShortcutsModal() {
     </div>
   `);
   $('modalCancelBtn')?.addEventListener('click', closeModal);
+}
+
+
+function openWelcomeGuide(step = 0) {
+  const steps = [
+    {
+      eyebrow: 'WELCOME TO AURALIS',
+      title: '你的音乐，完整呈现。',
+      body: '欢迎使用 Auralis。用几次点击完成设置，然后开始探索你的自托管音乐库。',
+      art: '♫',
+      hints: ['本地 + WebDAV 音源', '无损串流与转码', '跨端 Connect 播放'],
+    },
+    {
+      eyebrow: 'A CALM DESKTOP SHELL',
+      title: '一个界面，三个工作区。',
+      body: '左侧是导航和你的资料库；中间是首页、搜索与详情；右侧是随时可用的正在播放、歌词和队列。',
+      art: '◫',
+      hints: ['左侧：探索与资料库', '中间：首页 / 搜索 / 详情', '右侧：正在播放视图'],
+    },
+    {
+      eyebrow: 'MAKE IT YOURS',
+      title: '选择你的视觉风味。',
+      body: 'Auralis 支持深色与浅色主题，以及两种强调色。封面颜色会动态融入主界面环境光。',
+      art: '◐',
+      hints: ['深色', '浅色', 'Apple 绯红 / Spotify 翡翠绿'],
+    },
+    {
+      eyebrow: 'YOU ARE READY',
+      title: '开始探索你的曲库。',
+      body: '扫描音乐目录后会生成专辑、艺人、智能歌单和搜索索引。按 ⌘K 可随时打开命令面板。',
+      art: '✓',
+      hints: ['⌘K 命令面板', 'F 全屏歌词舞台', '? 快捷键一览'],
+    },
+  ];
+  const item = steps[step];
+  const dots = steps.map((_, i) => `<i class="${i === step ? 'active' : ''}"></i>`).join('');
+  openModal(`
+    <div class="welcome-guide">
+      <div class="welcome-art">${item.art}</div>
+      <div class="welcome-eyebrow">${item.eyebrow}</div>
+      <h2 class="welcome-title">${item.title}</h2>
+      <p class="welcome-body">${item.body}</p>
+      <div class="welcome-hints">${item.hints.map((h) => `<span>${h}</span>`).join('')}</div>
+      ${step === 2 ? `<div class="welcome-theme-row"><button class="btn btn-secondary btn-sm" id="welcomeThemeBtn">切换深色 / 浅色</button><button class="btn btn-secondary btn-sm" id="welcomeAccentBtn">切换强调色</button></div>` : ''}
+      <div class="welcome-foot"><span class="welcome-dots">${dots}</span><div style="display:flex;gap:8px">${step > 0 ? '<button class="btn btn-secondary" id="welcomeBackBtn">上一步</button>' : ''}<button class="btn btn-primary" id="welcomeNextBtn">${step === steps.length - 1 ? '开始聆听' : '下一步'}</button></div></div>
+    </div>
+  `);
+  $('welcomeNextBtn')?.addEventListener('click', () => {
+    if (step >= steps.length - 1) {
+      localStorage.setItem('openmusic-welcome-guide-seen', '1');
+      closeModal();
+      showToast('欢迎使用 Auralis', 'success');
+    } else openWelcomeGuide(step + 1);
+  });
+  $('welcomeBackBtn')?.addEventListener('click', () => openWelcomeGuide(step - 1));
+  $('welcomeThemeBtn')?.addEventListener('click', () => toggleTheme());
+  $('welcomeAccentBtn')?.addEventListener('click', () => toggleAccent());
 }
 
 function bindEvents() {
@@ -2917,6 +3033,17 @@ function bindEvents() {
   els.menuShortcutsBtn?.addEventListener('click', () => {
     closeUserMenu();
     openShortcutsModal();
+  });
+  els.menuOnboardingBtn?.addEventListener('click', () => {
+    closeUserMenu();
+    openWelcomeGuide();
+  });
+  els.nowPlayingViewBtn?.addEventListener('click', () => {
+    if (els.sideDrawer.classList.contains('hidden') || state.drawerTab !== 'now') {
+      openDrawer('now');
+    } else {
+      closeDrawer();
+    }
   });
   document.addEventListener('click', (e) => {
     if (!els.userMenuPopover?.classList.contains('hidden') && !e.target.closest('.user-menu-wrap')) {
@@ -3207,6 +3334,16 @@ function bindEvents() {
       else openCmdPalette();
       return;
     }
+    if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+      e.preventDefault();
+      navigate('settings');
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      applySidebarCollapse(!state.sidebarCollapsed);
+      return;
+    }
     if (e.key === 'Escape') {
       closeContextMenu();
       if (state.cmdOpen) closeCmdPalette();
@@ -3315,6 +3452,12 @@ async function boot() {
   await restorePlaybackSession();
   const initial = parseRouteHash();
   await navigate(initial.view, initial.params, { fromHash: true });
+  if (window.innerWidth >= 1180 && localStorage.getItem('openmusic-now-playing-view') !== '0') {
+    openDrawer('now');
+  }
+  if (!localStorage.getItem('openmusic-welcome-guide-seen') && window.innerWidth >= 720) {
+    setTimeout(() => openWelcomeGuide(0), 420);
+  }
 }
 
 boot();

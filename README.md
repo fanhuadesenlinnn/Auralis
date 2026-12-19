@@ -10,6 +10,7 @@
 - **双引擎存储（SQLite FTS5 / JSON）**：默认采用纯 Go `modernc.org/sqlite`（WAL 模式 + `CGO_ENABLED=0` 零 C 依赖 + FTS5 全文检索），首次启动自动迁移旧 JSON 数据，也可通过 `STORE_DRIVER=json` 切换。
 - **内嵌标签、内嵌封面与歌词刮削**：纯 Go 解析 MP3（ID3v2.3/2.4 `APIC`/`TXXX` ReplayGain）、FLAC（`STREAMINFO`/`VORBIS_COMMENT`/`PICTURE`）与 MP4/M4A（`mvhd`/`ilst`/`covr`）；本地无 `.lrc` 时支持通过可插拔刮削器（默认 LrcLib）自动获取并缓存歌词。
 - **HTTP Range 直通与 FFmpeg 实时转码**：原音质直出支持 `206 Partial Content` 分片拖拽；弱网下支持 `/api/stream/{id}?format=opus|mp3&maxBitRate=128|192|320` 与 `/rest/stream.view` 实时转码。
+- **桌面级 Now Playing 视图**：桌面端默认常驻右侧「正在播放 / 歌词 / 队列」三标签栏，含艺人卡片、下一首预览与空态引导；首次打开提供 4 步欢迎导览（`docs/EXPERIENCE_UPGRADE.md`）。
 - **高阶播放体验与 Connect 多端协同**：Web 端内置双 `<audio>` 无缝切歌（Gapless）、`0–8s` 淡入淡出（Crossfade）、Web Audio API ReplayGain 响度均衡、离线缓存配额管理（Cache Storage + Service Worker）以及基于 `/api/ws/connect` 的多设备发现与播放接管。
 - **智能歌单与多用户 RBAC**：自动记录播放历史（兼容 `scrobble.view`），生成「今日推荐」「最近常听」「最近播放」「我的收藏」四大智能歌单；支持 `admin` / `listener` 角色权限隔离。
 - **OpenSubsonic 全功能兼容与 Flutter 客户端**：提供完整 `/rest/` 扩展端点，既可接入 Feishin、Symfonium、Substreamer、Amperfy，也内置跨平台 Flutter 客户端源码（`client_flutter/`）。

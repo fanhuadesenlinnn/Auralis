@@ -2297,3 +2297,62 @@ html[data-theme="light"] .track-row {
 
 
 
+
+/* ─────────────────────────────────────────────────────────────
+   Auralis Experience Upgrade — persistent Now Playing view,
+   artist about card, topbar view toggle, welcome guide
+   ───────────────────────────────────────────────────────────── */
+.topbar-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.topbar-view-btn:hover { background: var(--bg-card-hover); color: var(--text); }
+.topbar-view-btn.active { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+@media (max-width: 720px) { .topbar-view-btn span { display: none; } .topbar-view-btn { width: 32px; padding: 0; justify-content: center; } }
+
+.now-empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 30px 12px; gap: 8px; }
+.now-empty-art { width: 80px; height: 80px; border-radius: 24px; display: flex; align-items: center; justify-content: center; font-size: 32px; background: var(--accent-soft); color: var(--accent); margin-bottom: 4px; }
+.now-empty h3 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+.now-empty p { margin: 0 0 4px; font-size: 12px; line-height: 1.5; color: var(--text-secondary); max-width: 220px; }
+
+.now-about-card { margin: 0 0 14px; padding: 12px 12px 11px; border-radius: 12px; background: var(--bg-card); border: 1px solid var(--border); }
+.now-about-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-tertiary); margin-bottom: 10px; }
+.now-about-link { border: 0; background: none; padding: 0; color: var(--text-secondary); font-size: 11px; font-weight: 600; cursor: pointer; }
+.now-about-link:hover { color: var(--accent); }
+.now-about-row { display: flex; align-items: center; gap: 10px; }
+.now-about-avatar { width: 42px; height: 42px; border-radius: 50%; object-fit: cover; background: var(--bg-elevated); flex-shrink: 0; }
+.now-about-row > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.now-about-row strong { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.now-about-row span { font-size: 11.5px; color: var(--text-secondary); }
+.now-about-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+.now-about-tag { max-width: 100%; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-secondary); border-radius: 999px; padding: 3px 8px; font-size: 11px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.now-about-tag:hover { color: var(--text); background: var(--bg-card-hover); }
+.now-about-copy { margin: 9px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--text-tertiary); }
+.now-about-loading { display: flex; gap: 5px; align-items: center; min-height: 32px; }
+.now-about-loading i { display: block; width: 5px; height: 5px; border-radius: 50%; background: var(--text-tertiary); animation: aboutPulse 1s ease-in-out infinite alternate; }
+.now-about-loading i:nth-child(2) { animation-delay: 0.18s; } .now-about-loading i:nth-child(3) { animation-delay: 0.36s; }
+@keyframes aboutPulse { from { opacity: 0.25; transform: translateY(0); } to { opacity: 0.9; transform: translateY(-4px); } }
+
+.welcome-guide { text-align: center; width: min(440px, 88vw); padding: 6px 6px 2px; }
+.welcome-art { width: 82px; height: 82px; border-radius: 24px; margin: 0 auto 14px; display: flex; align-items: center; justify-content: center; font-size: 34px; font-weight: 800; color: #fff; background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 40%, #8b5cf6)); box-shadow: 0 18px 40px var(--accent-glow); }
+.welcome-eyebrow { font-size: 10.5px; font-weight: 800; letter-spacing: 0.14em; color: var(--accent); margin-bottom: 7px; }
+.welcome-title { margin: 0; font-size: 26px; letter-spacing: -0.04em; line-height: 1.08; }
+.welcome-body { margin: 10px auto 14px; font-size: 13px; line-height: 1.6; color: var(--text-secondary); max-width: 360px; }
+.welcome-hints { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+.welcome-hints span { padding: 5px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-card); font-size: 11px; color: var(--text-secondary); }
+.welcome-theme-row { display: flex; justify-content: center; gap: 7px; margin-top: 12px; }
+.welcome-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 22px; }
+.welcome-dots { display: inline-flex; align-items: center; gap: 5px; }
+.welcome-dots i { display: block; width: 5px; height: 5px; border-radius: 99px; background: var(--border); transition: all 0.22s ease; }
+.welcome-dots i.active { width: 20px; background: var(--accent); }
