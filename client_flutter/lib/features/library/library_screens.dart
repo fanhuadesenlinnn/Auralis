@@ -481,7 +481,8 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                                             artistName: _album!.artist,
                                             client: widget.client,
                                             handler: widget.handler,
-                                            cacheService: widget.cacheService,
+                                            offlineCache: widget.offlineCache,
+                                            config: widget.config,
                                           ),
                                         ),
                                       );
@@ -612,7 +613,8 @@ class ArtistDetailScreen extends StatefulWidget {
   final String artistName;
   final SubsonicClient client;
   final OpenMusicAudioHandler handler;
-  final OfflineCacheService cacheService;
+  final OfflineCacheService offlineCache;
+  final AppConfig config;
 
   const ArtistDetailScreen({
     super.key,
@@ -620,7 +622,8 @@ class ArtistDetailScreen extends StatefulWidget {
     required this.artistName,
     required this.client,
     required this.handler,
-    required this.cacheService,
+    required this.offlineCache,
+    required this.config,
   });
 
   @override
@@ -662,9 +665,14 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   Future<void> _playArtist({bool shuffle = false}) async {
     if (_albums.isEmpty) return;
     try {
-      final (_, tracks) = await widget.client.getAlbum(_albums.first.id);
-      if (!mounted || tracks.isEmpty) return;
-      final list = List<TrackModel>.from(tracks);
+      final results = await Future.wait(
+        _albums.map((al) => widget.client.getAlbum(al.id)),
+      );
+      final list = <TrackModel>[];
+      for (final (_, tracks) in results) {
+        list.addAll(tracks);
+      }
+      if (!mounted || list.isEmpty) return;
       if (shuffle) list.shuffle();
       await widget.handler.playTracks(list, 0);
     } catch (e) {
@@ -811,7 +819,8 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                                           albumId: al.id,
                                           client: widget.client,
                                           handler: widget.handler,
-                                          cacheService: widget.cacheService,
+                                          offlineCache: widget.offlineCache,
+                                          config: widget.config,
                                         ),
                                       ),
                                     );

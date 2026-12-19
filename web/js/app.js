@@ -1243,9 +1243,8 @@ function goBack() {
   if (state.history[state.historyIdx] && els.mainScroll) {
     state.history[state.historyIdx].scrollTop = els.mainScroll.scrollTop;
   }
-  state.historyIdx -= 1;
-  const entry = state.history[state.historyIdx];
-  navigate(entry.view, entry.params, { fromHistory: true, scrollTop: entry.scrollTop });
+  // Delegate to browser history so hash/popstate stay in sync with app history.
+  window.history.back();
 }
 
 function goForward() {
@@ -1253,9 +1252,29 @@ function goForward() {
   if (state.history[state.historyIdx] && els.mainScroll) {
     state.history[state.historyIdx].scrollTop = els.mainScroll.scrollTop;
   }
-  state.historyIdx += 1;
-  const entry = state.history[state.historyIdx];
-  navigate(entry.view, entry.params, { fromHistory: true, scrollTop: entry.scrollTop });
+  window.history.forward();
+}
+
+function syncHistoryFromPopState(route) {
+  const match = (entry) =>
+    entry &&
+    entry.view === route.view &&
+    JSON.stringify(entry.params || {}) === JSON.stringify(route.params || {});
+  let targetIdx = -1;
+  if (match(state.history[state.historyIdx - 1])) targetIdx = state.historyIdx - 1;
+  else if (match(state.history[state.historyIdx + 1])) targetIdx = state.historyIdx + 1;
+  else targetIdx = state.history.findIndex(match);
+
+  if (targetIdx >= 0) {
+    state.historyIdx = targetIdx;
+    return state.history[targetIdx].scrollTop || 0;
+  }
+  // Unknown entry (e.g., hash edited manually): append as a new history entry.
+  state.history = state.history.slice(0, state.historyIdx + 1);
+  state.history.push({ view: route.view, params: { ...route.params }, scrollTop: 0 });
+  if (state.history.length > 40) state.history.shift();
+  state.historyIdx = state.history.length - 1;
+  return 0;
 }
 
 function renderSkeleton(kind = 'grid') {
@@ -1293,19 +1312,29 @@ function encodeRouteHash(view, params = {}) {
   return `#${v}`;
 }
 
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function parseRouteHash() {
   const raw = (window.location.hash || '').replace(/^#/, '').trim();
   if (!raw) return { view: 'home', params: {} };
   const [pathPart, queryPart] = raw.split('?');
   const segments = pathPart.split('/').filter(Boolean);
-  const view = decodeURIComponent(segments[0] || 'home');
+  let view = safeDecodeURIComponent(segments[0] || 'home');
+  // Canonicalize legacy alias used by the smart-playlist renderer.
+  if (view === 'smart') view = 'smart-playlist';
   const validViews = new Set([
     'home', 'albums', 'album', 'artists', 'artist', 'tracks',
-    'playlists', 'playlist', 'smart', 'search', 'settings',
+    'playlists', 'playlist', 'smart-playlist', 'search', 'settings',
   ]);
   if (!validViews.has(view)) return { view: 'home', params: {} };
   const params = {};
-  if (segments[1]) params.id = decodeURIComponent(segments[1]);
+  if (segments[1]) params.id = safeDecodeURIComponent(segments[1]);
   if (queryPart) {
     const sp = new URLSearchParams(queryPart);
     const q = sp.get('q');
@@ -1517,6 +1546,7 @@ async function renderHome() {
   els.viewContainer.querySelectorAll('[data-home-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.homeFilter = btn.dataset.homeFilter;
+      clearSelection();
       renderHome();
     });
   });
@@ -3198,7 +3228,8 @@ async function boot() {
   bindEvents();
   window.addEventListener('popstate', () => {
     const route = parseRouteHash();
-    navigate(route.view, route.params, { fromHash: true });
+    const scrollTop = syncHistoryFromPopState(route);
+    navigate(route.view, route.params, { fromHash: true, fromHistory: true, scrollTop });
   });
   window.addEventListener('beforeunload', () => savePlaybackSession(true));
   window.addEventListener('pagehide', () => savePlaybackSession(true));
