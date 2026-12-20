@@ -11,5 +11,7 @@ client_flutter/.dart_tool/
 deploy/lazycat/dist/
 deploy/lazycat/profile*.json
 .tools/
+__pycache__/
+*.pyc
 *.lpk
 *.lpk.sha256
