@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
@@ -279,6 +281,7 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		SourceID              string `json:"sourceId"`
 		SubDir                string `json:"subDir"`
 		OrganizeByArtistAlbum bool   `json:"organizeByArtistAlbum"`
+		SaveLyrics            *bool  `json:"saveLyrics"`
 		Title                 string `json:"title"`
 		Artist                string `json:"artist"`
 		Album                 string `json:"album"`
@@ -489,19 +492,67 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		tr.AlbumID = scanner.StableID("al", strings.ToLower(tr.Artist)+"|"+strings.ToLower(tr.Album))
 	}
 	tr.CanonicalKey = store.CanonicalTrackKey(tr.Artist, tr.Title)
+
+	// 6. Optionally fetch and write sidecar .lrc lyrics file alongside the saved audio file
+	saveLyrics := true
+	if body.SaveLyrics != nil {
+		saveLyrics = *body.SaveLyrics
+	}
+	lyricsSaved := false
+	lyricsRelPath := ""
+	if saveLyrics {
+		lrcRaw := ""
+		if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok && strings.TrimSpace(cached) != "" {
+			lrcRaw = cached
+		} else if s.Scraper != nil {
+			lrcCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+			if fetched, _, err := s.Scraper.Fetch(lrcCtx, tr); err == nil && strings.TrimSpace(fetched) != "" {
+				lrcRaw = fetched
+			}
+			cancel()
+		}
+		if strings.TrimSpace(lrcRaw) != "" {
+			absLrc, lrcPathErr := filepath.Abs(filepath.Join(absTargetDir, baseName+".lrc"))
+			if lrcPathErr == nil && strings.HasPrefix(absLrc, absRoot+string(os.PathSeparator)) {
+				if tmpLrc, err := os.CreateTemp(absTargetDir, ".auralis-lrc-*.tmp"); err == nil {
+					tmpLrcPath := tmpLrc.Name()
+					_, wErr := tmpLrc.WriteString(lrcRaw)
+					cErr := tmpLrc.Close()
+					if wErr == nil && cErr == nil {
+						_ = os.Chmod(tmpLrcPath, 0o644)
+						if err := os.Rename(tmpLrcPath, absLrc); err == nil {
+							lyricsSaved = true
+							tr.HasLyrics = true
+							tr.LyricsPath = absLrc
+							if rel, err := filepath.Rel(absRoot, absLrc); err == nil {
+								lyricsRelPath = filepath.ToSlash(rel)
+							}
+						} else {
+							_ = os.Remove(tmpLrcPath)
+						}
+					} else {
+						_ = os.Remove(tmpLrcPath)
+					}
+				}
+			}
+		}
+	}
+
 	if err := s.Store.UpsertTrack(tr); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入曲库索引失败: " + err.Error()})
 		return
 	}
 	relPath, _ := filepath.Rel(absRoot, absFinal)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"track":        tr,
-		"savedPath":    absFinal,
-		"relativePath": filepath.ToSlash(relPath),
-		"sourceId":     targetSrc.ID,
-		"sourceName":   targetSrc.Name,
-		"quality":      resolvedQuality,
-		"bytes":        written,
+		"track":              tr,
+		"savedPath":          absFinal,
+		"relativePath":       filepath.ToSlash(relPath),
+		"sourceId":           targetSrc.ID,
+		"sourceName":         targetSrc.Name,
+		"quality":            resolvedQuality,
+		"bytes":              written,
+		"lyricsSaved":        lyricsSaved,
+		"lyricsRelativePath": lyricsRelPath,
 	})
 }
 

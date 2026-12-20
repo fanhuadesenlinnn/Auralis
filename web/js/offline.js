@@ -63,6 +63,9 @@ export class OfflineCacheManager {
 
   saveMeta() {
     localStorage.setItem(META_KEY, JSON.stringify(this.meta));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('auralis-offline-change'));
+    }
   }
 
   listCached() {
@@ -90,6 +93,38 @@ export class OfflineCacheManager {
     return Object.values(this.meta).reduce((acc, item) => acc + (item.size || 0), 0);
   }
 
+  toTrack(entry) {
+    if (!entry) return null;
+    return {
+      id: entry.id,
+      title: entry.title || '未知曲目',
+      artist: entry.artist || '未知艺人',
+      artistId: entry.artistId || '',
+      album: entry.album || '单曲',
+      albumId: entry.albumId || '',
+      duration: Number(entry.duration) || 0,
+      suffix: entry.suffix || '',
+      size: Number(entry.size) || 0,
+      hasLyrics: Boolean(entry.hasLyrics || entry.lyricsCached),
+      sourceType: 'local',
+      offlineCached: true,
+    };
+  }
+
+  async getCachedLyrics(trackId) {
+    if (!this.isSupported() || !trackId) return null;
+    const entry = this.meta[trackId];
+    const lyricsUrl = entry?.lyricsUrl || `/api/lyrics/${encodeURIComponent(trackId)}`;
+    try {
+      const cache = await caches.open(OFFLINE_CACHE_NAME);
+      const matched = (await cache.match(lyricsUrl)) || (await cache.match(lyricsUrl, { ignoreSearch: true }));
+      if (!matched) return null;
+      return await matched.json();
+    } catch {
+      return null;
+    }
+  }
+
   async cacheTrack(track, quality = 'original') {
     if (!this.isSupported()) throw new Error('当前浏览器不支持 Cache Storage 离线缓存');
     if (this.downloading.has(track.id)) return;
@@ -101,11 +136,16 @@ export class OfflineCacheManager {
       throw new Error(`超出离线缓存配额 (${this.getQuotaMB()} MB)，请先清理部分缓存或调大配额`);
     }
 
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+
     this.downloading.add(track.id);
     try {
       const cache = await caches.open(OFFLINE_CACHE_NAME);
       const streamUrl = api.streamUrl(track.id, q);
       const coverUrl = api.coverUrl(track.id);
+      const lyricsUrl = `/api/lyrics/${encodeURIComponent(track.id)}`;
 
       const prevEntry = this.meta[track.id];
       if (prevEntry && prevEntry.streamUrl && prevEntry.streamUrl !== streamUrl) {
@@ -124,14 +164,32 @@ export class OfflineCacheManager {
         // Cover caching is best-effort
       }
 
+      let lyricsCached = false;
+      try {
+        const lrcRes = await fetch(lyricsUrl);
+        if (lrcRes.ok) {
+          await cache.put(lyricsUrl, lrcRes);
+          lyricsCached = true;
+        }
+      } catch {
+        // Lyrics caching is best-effort
+      }
+
       this.meta[track.id] = {
         id: track.id,
         title: track.title,
         artist: track.artist,
+        artistId: track.artistId || '',
         album: track.album,
+        albumId: track.albumId || '',
+        duration: Number(track.duration) || 0,
+        suffix: track.suffix || '',
+        hasLyrics: Boolean(track.hasLyrics || lyricsCached),
+        lyricsCached,
         quality: q,
         streamUrl,
         coverUrl,
+        lyricsUrl,
         size: blob.size || estBytes || track.size || 0,
         cachedAt: Date.now(),
       };
@@ -147,7 +205,7 @@ export class OfflineCacheManager {
     if (entry && this.willUseCache(track.id, quality)) {
       try {
         const cache = await caches.open(OFFLINE_CACHE_NAME);
-        const matched = await cache.match(entry.streamUrl);
+        const matched = (await cache.match(entry.streamUrl)) || (await cache.match(entry.streamUrl, { ignoreSearch: true }));
         if (matched) {
           const blob = await matched.blob();
           return URL.createObjectURL(blob);
@@ -163,8 +221,9 @@ export class OfflineCacheManager {
     const entry = this.meta[trackId];
     if (entry && this.isSupported()) {
       const cache = await caches.open(OFFLINE_CACHE_NAME);
-      await cache.delete(entry.streamUrl);
-      await cache.delete(entry.coverUrl);
+      if (entry.streamUrl) await cache.delete(entry.streamUrl).catch(() => {});
+      if (entry.coverUrl) await cache.delete(entry.coverUrl).catch(() => {});
+      if (entry.lyricsUrl) await cache.delete(entry.lyricsUrl).catch(() => {});
     }
     delete this.meta[trackId];
     this.saveMeta();

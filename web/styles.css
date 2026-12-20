@@ -2826,26 +2826,99 @@ html[data-theme="light"] .lyrics-return-btn.is-drawer:hover {
 
 /* ─────────────────────────────────────────────────────────────
    Auralis Experience Upgrade — persistent Now Playing view,
-   artist about card, topbar view toggle, welcome guide
+   artist about card, offline banner & nav badge, welcome guide
    ───────────────────────────────────────────────────────────── */
-.topbar-view-btn {
+.nav-badge {
+  margin-left: auto;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+.nav-item.active .nav-badge {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent);
+}
+.app-shell.sidebar-collapsed .nav-badge { display: none; }
+
+.offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 var(--content-pad, 24px) 12px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, #f59e0b 38%, var(--border));
+  background: color-mix(in srgb, #f59e0b 11%, var(--bg-card));
+  color: var(--text);
+  font-size: 13px;
+}
+.offline-banner-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.offline-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #f59e0b 24%, transparent);
+}
+.offline-banner-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 999px;
+}
+
+.offline-hero-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 20px 22px;
+  margin-bottom: 18px;
+  border-radius: 16px;
   border: 1px solid var(--border);
   background: var(--bg-card);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
-.topbar-view-btn:hover { background: var(--bg-card-hover); color: var(--text); }
-.topbar-view-btn.active { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
-@media (max-width: 720px) { .topbar-view-btn span { display: none; } .topbar-view-btn { width: 32px; padding: 0; justify-content: center; } }
+.offline-hero-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.offline-hero-meta h2 {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+.offline-hero-meta p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.offline-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 
 .now-empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 30px 12px; gap: 8px; }
 .now-empty-art { width: 80px; height: 80px; border-radius: 24px; display: flex; align-items: center; justify-content: center; font-size: 32px; background: var(--accent-soft); color: var(--accent); margin-bottom: 4px; }

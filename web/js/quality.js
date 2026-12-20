@@ -153,7 +153,7 @@ export function setSessionAutoAcceptDowngrade(flag) {
 const DOWNLOAD_DEST_KEY = 'openmusic_download_destination';
 
 export function getDownloadDestination() {
-  const fallback = { mode: 'library', sourceId: '', subDir: '', organizeByArtistAlbum: false };
+  const fallback = { mode: 'library', sourceId: '', subDir: '', organizeByArtistAlbum: false, saveLyrics: true };
   try {
     const raw = JSON.parse(localStorage.getItem(DOWNLOAD_DEST_KEY) || 'null');
     if (!raw || typeof raw !== 'object') return fallback;
@@ -162,6 +162,7 @@ export function getDownloadDestination() {
       sourceId: typeof raw.sourceId === 'string' ? raw.sourceId : '',
       subDir: typeof raw.subDir === 'string' ? raw.subDir : '',
       organizeByArtistAlbum: Boolean(raw.organizeByArtistAlbum),
+      saveLyrics: raw.saveLyrics !== false,
     };
   } catch {
     return fallback;
@@ -176,6 +177,7 @@ export function setDownloadDestination(patch = {}) {
     subDir: patch.subDir !== undefined ? String(patch.subDir || '').trim() : cur.subDir,
     organizeByArtistAlbum:
       patch.organizeByArtistAlbum !== undefined ? Boolean(patch.organizeByArtistAlbum) : cur.organizeByArtistAlbum,
+    saveLyrics: patch.saveLyrics !== undefined ? Boolean(patch.saveLyrics) : cur.saveLyrics,
   };
   localStorage.setItem(DOWNLOAD_DEST_KEY, JSON.stringify(next));
   return next;

@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v20';
+const SHELL_CACHE = 'auralis-shell-v22';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [
@@ -40,11 +40,28 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET') return;
 
-  // Offline-cached audio & cover fallback
+  // Offline-cached audio & cover fallback (also falls back to ignoreSearch so quality params won't break offline playback)
   if (url.pathname.startsWith('/api/stream/') || url.pathname.startsWith('/api/cover/')) {
     event.respondWith(
       caches.open(OFFLINE_CACHE).then((cache) =>
-        cache.match(event.request).then((cached) => cached || fetch(event.request))
+        cache
+          .match(event.request)
+          .then((cached) => cached || cache.match(event.request, { ignoreSearch: true }))
+          .then((cached) => cached || fetch(event.request))
+      )
+    );
+    return;
+  }
+
+  // Offline-cached lyrics fallback: network-first, fall back to offline cache when server is unreachable
+  if (url.pathname.startsWith('/api/lyrics/')) {
+    event.respondWith(
+      fetch(event.request).catch(() =>
+        caches.open(OFFLINE_CACHE).then((cache) =>
+          cache
+            .match(event.request)
+            .then((cached) => cached || cache.match(event.request, { ignoreSearch: true }))
+        )
       )
     );
     return;

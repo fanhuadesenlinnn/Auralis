@@ -163,6 +163,11 @@ const els = {
   menuShortcutsBtn: $('menuShortcutsBtn'),
   menuOnboardingBtn: $('menuOnboardingBtn'),
   nowPlayingViewBtn: $('nowPlayingViewBtn'),
+  offlineNavBadge: $('offlineNavBadge'),
+  offlineBanner: $('offlineBanner'),
+  offlineBannerText: $('offlineBannerText'),
+  offlineBannerLibBtn: $('offlineBannerLibBtn'),
+  offlineBannerRetryBtn: $('offlineBannerRetryBtn'),
   mainScroll: $('mainScroll'),
   navBackBtn: $('navBackBtn'),
   navForwardBtn: $('navForwardBtn'),
@@ -1102,6 +1107,7 @@ async function downloadLxTrack({ track, streamUrl = '', actualQ = '', token = ''
           sourceId: chosen.id,
           subDir: dest.subDir || '',
           organizeByArtistAlbum: dest.organizeByArtistAlbum !== false,
+          saveLyrics: dest.saveLyrics !== false,
           title: track.title || '',
           artist: track.artist || '',
           album: track.album || '',
@@ -1109,7 +1115,8 @@ async function downloadLxTrack({ track, streamUrl = '', actualQ = '', token = ''
           cover: track.cover || '',
         });
         state.searchCache = null;
-        showToast(`已保存到「${res.sourceName || chosen.name}」：${res.relativePath}（${lxQualityLabel(res.quality || actualQ)}）`, 'success');
+        const lrcNote = res.lyricsSaved ? ' + .lrc 歌词' : '';
+        showToast(`已保存到「${res.sourceName || chosen.name}」：${res.relativePath}${lrcNote}（${lxQualityLabel(res.quality || actualQ)}）`, 'success');
         return true;
       }
       showToast('未检测到可写本地目录，已改用浏览器下载（可在设置中配置可写目录）', 'info');
@@ -1446,8 +1453,9 @@ async function loadLyrics(trackId, scrape = false, trackObj = null, { force = fa
     if (state.lyricsSeq !== seq) return;
     state.lyrics = res || { synced: false, raw: '', lines: [], source: '' };
   } catch {
+    const cachedLrc = !isLx ? await offline.getCachedLyrics(trackId).catch(() => null) : null;
     if (state.lyricsSeq !== seq) return;
-    state.lyrics = { synced: false, raw: '', lines: [], source: '' };
+    state.lyrics = cachedLrc || { synced: false, raw: '', lines: [], source: '' };
   }
   state.lyricsModel = state.lyrics.synced && state.lyrics.lines?.length
     ? buildLyricsModel(state.lyrics.lines, tr?.duration || player.audio.duration || 0)
@@ -2565,7 +2573,7 @@ function parseRouteHash() {
   // Canonicalize legacy alias used by the smart-playlist renderer.
   if (view === 'smart') view = 'smart-playlist';
   const validViews = new Set([
-    'home', 'albums', 'album', 'artists', 'artist', 'tracks',
+    'home', 'albums', 'album', 'artists', 'artist', 'tracks', 'offline',
     'playlists', 'playlist', 'smart-playlist', 'search', 'settings',
   ]);
   if (!validViews.has(view)) return { view: 'home', params: {} };
@@ -2648,22 +2656,162 @@ async function navigate(view, params = {}, opts = {}) {
     renderSkeleton(skKind);
   }
 
-  if (view === 'home') await renderHome();
-  else if (view === 'albums') await renderAlbums();
-  else if (view === 'album') await renderAlbumDetail(params.id);
-  else if (view === 'artists') await renderArtists();
-  else if (view === 'artist') await renderArtistDetail(params.id);
-  else if (view === 'tracks') await renderTracks();
-  else if (view === 'playlists') await renderPlaylistsView();
-  else if (view === 'playlist') await renderPlaylistDetail(params.id);
-  else if (view === 'smart-playlist') await renderSmartPlaylistDetail(params.id);
-  else if (view === 'settings') await renderSettings();
-  else if (view === 'search') await renderSearch(params.q !== undefined ? params.q : state.search, opts);
+  try {
+    if (view === 'home') await renderHome();
+    else if (view === 'albums') await renderAlbums();
+    else if (view === 'album') await renderAlbumDetail(params.id);
+    else if (view === 'artists') await renderArtists();
+    else if (view === 'artist') await renderArtistDetail(params.id);
+    else if (view === 'tracks') await renderTracks();
+    else if (view === 'offline') await renderOfflineLibrary();
+    else if (view === 'playlists') await renderPlaylistsView();
+    else if (view === 'playlist') await renderPlaylistDetail(params.id);
+    else if (view === 'smart-playlist') await renderSmartPlaylistDetail(params.id);
+    else if (view === 'settings') await renderSettings();
+    else if (view === 'search') await renderSearch(params.q !== undefined ? params.q : state.search, opts);
+    if (view !== 'offline' && state.isOffline && navigator.onLine !== false) {
+      setOfflineMode(false, { silent: true });
+    }
+  } catch (err) {
+    if (state.navSeq !== myNavSeq) return;
+    const msg = String(err?.message || '');
+    const isNetErr = navigator.onLine === false || err?.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed|HTTP 50[234]/i.test(msg);
+    if (isNetErr) {
+      setOfflineMode(true);
+      await renderOfflineLibrary({ autoFallback: true });
+    } else {
+      setViewHtml(`
+        <div class="empty-state">
+          <h3>加载页面失败</h3>
+          <p>${escapeHtml(msg || '请检查服务端状态后重试')}</p>
+          <button class="btn btn-primary btn-sm" id="retryViewBtn" type="button">重试</button>
+        </div>`);
+      $('retryViewBtn')?.addEventListener('click', () => navigate(view, params, { replaceState: true }));
+    }
+  }
 
   if (state.navSeq !== myNavSeq) return;
   if (els.mainScroll) {
     els.mainScroll.scrollTop = opts.fromHistory ? (opts.scrollTop || 0) : 0;
     els.topbar?.classList.toggle('scrolled', els.mainScroll.scrollTop > 24);
+  }
+}
+
+function syncOfflineUI() {
+  const cached = offline.listCached();
+  const count = cached.length;
+  if (els.offlineNavBadge) {
+    els.offlineNavBadge.textContent = String(count);
+    els.offlineNavBadge.classList.toggle('hidden', count === 0);
+  }
+  if (els.offlineBanner) {
+    els.offlineBanner.classList.toggle('hidden', !state.isOffline);
+    if (els.offlineBannerText) {
+      els.offlineBannerText.textContent = count > 0
+        ? `无法连接服务端 · 当前处于离线模式，可播放 ${count} 首已缓存歌曲`
+        : '无法连接服务端 · 当前处于离线模式（暂无本地缓存歌曲）';
+    }
+    if (els.offlineBannerLibBtn) {
+      els.offlineBannerLibBtn.classList.toggle('hidden', state.view === 'offline');
+    }
+  }
+}
+
+function setOfflineMode(flag, { silent = false } = {}) {
+  const next = Boolean(flag);
+  const changed = state.isOffline !== next;
+  state.isOffline = next;
+  syncOfflineUI();
+  if (!changed || silent) return;
+  if (next) {
+    const count = offline.listCached().length;
+    showToast(count > 0 ? `已切换至离线模式，可播放 ${count} 首本地缓存歌曲` : '无法连接服务端，当前处于离线模式', 'info');
+  } else {
+    showToast('已恢复与服务端的连接', 'success');
+    connect.connect();
+    Promise.all([refreshSidebarPlaylists(), refreshStarredIds()]).catch(() => {});
+  }
+}
+
+async function renderOfflineLibrary(opts = {}) {
+  els.viewTitle.textContent = '离线曲库';
+  applyAmbientColor(defaultAccentRGB());
+  const cached = offline.listCached();
+  const tracks = cached.map((item) => offline.toTrack(item)).filter(Boolean);
+  const quotaBytes = Math.max(1, offline.getQuotaMB() * 1024 * 1024);
+  const usedBytes = offline.totalBytes();
+  const cachePct = Math.min(100, Math.round((usedBytes / quotaBytes) * 100));
+  const cacheMeterClass = cachePct >= 90 ? 'danger' : cachePct >= 75 ? 'warn' : '';
+
+  setViewHtml(`
+    <div class="offline-hero-card">
+      <div class="offline-hero-meta">
+        <h2>离线曲库</h2>
+        <p>本机已缓存 ${tracks.length} 首歌曲（${formatMB(usedBytes)} / ${offline.getQuotaMB()} MB，${cachePct}%），断网或无法连接服务端时可直接播放音频与离线歌词。</p>
+        <div class="quota-meter-wrap" style="max-width:360px;margin:4px 0 0" aria-label="离线缓存占用">
+          <div class="quota-meter-bar ${cacheMeterClass}" style="width:${cachePct}%"></div>
+        </div>
+      </div>
+      <div class="offline-hero-actions">
+        <button class="btn btn-primary btn-sm" id="offlinePlayAllBtn" type="button" ${tracks.length ? '' : 'disabled'}>▶ 播放全部</button>
+        <button class="btn btn-secondary btn-sm" id="offlineShuffleBtn" type="button" ${tracks.length ? '' : 'disabled'}>🔀 随机播放</button>
+        ${tracks.length ? '<button class="btn btn-danger btn-sm" id="offlineClearAllBtn" type="button">清空缓存</button>' : ''}
+      </div>
+    </div>
+    ${tracks.length ? '<div id="offlineTrackListHost"></div>' : `
+      <div class="empty-state">
+        <h3>暂无离线缓存歌曲</h3>
+        <p>联网时在任意歌曲的右键菜单或操作栏点击「离线缓存」，歌曲、封面与歌词就会保存到本机浏览器，断网也能随时听。</p>
+        ${state.isOffline ? '<button class="btn btn-secondary btn-sm" id="offlineRetryOnlineBtn" type="button">尝试重新连接服务端</button>' : '<button class="btn btn-primary btn-sm" id="offlineBrowseTracksBtn" type="button">去歌曲库挑选</button>'}
+      </div>`}
+  `, { preserveScroll: Boolean(opts.preserveScroll) });
+
+  syncOfflineUI();
+
+  $('offlinePlayAllBtn')?.addEventListener('click', () => {
+    if (tracks.length) player.playQueue(tracks, 0);
+  });
+  $('offlineShuffleBtn')?.addEventListener('click', () => {
+    if (!tracks.length) return;
+    if (!player.shuffle) {
+      player.toggleShuffle();
+      els.shuffleBtn?.classList.toggle('active', player.shuffle);
+    }
+    player.playQueue(tracks, Math.floor(Math.random() * tracks.length));
+  });
+  $('offlineClearAllBtn')?.addEventListener('click', () => {
+    openConfirmModal({
+      title: '清空离线曲库',
+      message: '确定要清空本机浏览器中已缓存的所有离线歌曲、封面与歌词吗？',
+      confirmText: '确认清空',
+      danger: true,
+      onConfirm: async () => {
+        await offline.clearAll();
+        showToast('已清空离线曲库', 'success');
+        syncQualityBadge();
+        renderNowPlaying();
+        renderOfflineLibrary({ preserveScroll: true });
+      },
+    });
+  });
+  $('offlineBrowseTracksBtn')?.addEventListener('click', () => navigate('tracks'));
+  $('offlineRetryOnlineBtn')?.addEventListener('click', () => tryReconnectServer());
+
+  if (tracks.length) {
+    mountFilterableTrackList('offlineTrackListHost', tracks, {
+      emptyText: '没有匹配的离线歌曲',
+    });
+  }
+}
+
+async function tryReconnectServer() {
+  try {
+    await api.health();
+    setOfflineMode(false);
+    await navigate('home', {}, { replaceState: true });
+  } catch {
+    setOfflineMode(true, { silent: true });
+    showToast('服务端仍无法连接，请稍后再试', 'info');
   }
 }
 
@@ -4353,13 +4501,17 @@ async function renderSettings(opts = {}) {
                 <button type="button" class="dl-subdir-chip ${!dlDest.subDir ? 'active' : ''}" data-pick-subdir="">根目录</button>
                 ${selectedTarget.subDirs.map((d) => `<button type="button" class="dl-subdir-chip ${dlDest.subDir === d ? 'active' : ''}" data-pick-subdir="${escapeHtml(d)}">${escapeHtml(d)}</button>`).join('')}
               </div>` : ''}
-            <div style="margin-top:12px">
+            <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
               <label class="downgrade-remember">
                 <input type="checkbox" id="settingDlOrganize" ${dlDest.organizeByArtistAlbum !== false ? 'checked' : ''} />
                 按「艺人 / 专辑」自动归档子目录
               </label>
+              <label class="downgrade-remember">
+                <input type="checkbox" id="settingDlSaveLyrics" ${dlDest.saveLyrics !== false ? 'checked' : ''} />
+                同时保存同名 .lrc 歌词到歌曲同目录
+              </label>
             </div>
-            <div class="dl-dest-preview" id="dlDestPreview">保存路径预览：<code>${escapeHtml(`${previewTargetPath}${previewSub}${previewOrg}/艺人 - 歌曲名.flac`)}</code></div>
+            <div class="dl-dest-preview" id="dlDestPreview">保存路径预览：<code>${escapeHtml(`${previewTargetPath}${previewSub}${previewOrg}/艺人 - 歌曲名.flac`)}</code>${dlDest.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : ''}</div>
           ` : `
             <div class="dl-dest-preview">当前未检测到可写的本地文件夹（例如 Docker 挂载了 <code>:ro</code> 只读目录）。可在「媒体目录」点击「+ 本地文件夹」新增可写目录，或移除 <code>:ro</code> 后刷新；当前下载将自动回退为浏览器下载。</div>
           `}
@@ -4541,8 +4693,9 @@ async function renderSettings(opts = {}) {
     const root = t ? t.path.replace(/\/+$/, '') : '/music';
     const sub = cur.subDir ? `/${cur.subDir.replace(/^\/+|\/+$/g, '')}` : '';
     const org = cur.organizeByArtistAlbum !== false ? '/艺人/专辑' : '';
+    const lrcHtml = cur.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : '';
     const previewEl = $('dlDestPreview');
-    if (previewEl) previewEl.innerHTML = `保存路径预览：<code>${escapeHtml(`${root}${sub}${org}/艺人 - 歌曲名.flac`)}</code>`;
+    if (previewEl) previewEl.innerHTML = `保存路径预览：<code>${escapeHtml(`${root}${sub}${org}/艺人 - 歌曲名.flac`)}</code>${lrcHtml}`;
   };
   els.viewContainer.querySelectorAll('[data-dl-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -4578,6 +4731,11 @@ async function renderSettings(opts = {}) {
     setDownloadDestination({ organizeByArtistAlbum: e.target.checked });
     updateDlPreview();
     showToast(e.target.checked ? '已开启按艺人/专辑自动归档' : '已关闭按艺人/专辑自动归档', 'success');
+  });
+  $('settingDlSaveLyrics')?.addEventListener('change', (e) => {
+    setDownloadDestination({ saveLyrics: e.target.checked });
+    updateDlPreview();
+    showToast(e.target.checked ? '已开启下载时同步保存 .lrc 歌词' : '已关闭下载时同步保存 .lrc 歌词', 'success');
   });
 
   const openSourceModal = (type, existing = null) => {
@@ -5948,6 +6106,9 @@ function bindEvents() {
     } else if (e.key.toLowerCase() === 'q') {
       if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'queue') closeDrawer();
       else openDrawer('queue');
+    } else if (e.key.toLowerCase() === 'n') {
+      if (!els.sideDrawer.classList.contains('hidden') && state.drawerTab === 'now') closeDrawer();
+      else openDrawer('now');
     }
   });
 }
@@ -5960,6 +6121,23 @@ async function boot() {
   syncRepeatButtons();
   syncSleepTimerUI();
   bindEvents();
+
+  // Default-open the right Now Playing panel immediately on desktop (no network delay)
+  if (window.innerWidth >= 960 && localStorage.getItem('openmusic-now-playing-view') !== '0') {
+    openDrawer('now');
+  }
+
+  state.isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  syncOfflineUI();
+  window.addEventListener('auralis-offline-change', () => {
+    syncOfflineUI();
+    if (state.view === 'offline') renderOfflineLibrary({ preserveScroll: true });
+  });
+  window.addEventListener('offline', () => setOfflineMode(true));
+  window.addEventListener('online', () => tryReconnectServer());
+  els.offlineBannerLibBtn?.addEventListener('click', () => navigate('offline'));
+  els.offlineBannerRetryBtn?.addEventListener('click', () => tryReconnectServer());
+
   window.addEventListener('popstate', () => {
     const route = parseRouteHash();
     const scrollTop = syncHistoryFromPopState(route);
@@ -5967,18 +6145,22 @@ async function boot() {
   });
   window.addEventListener('beforeunload', () => savePlaybackSession(true));
   window.addEventListener('pagehide', () => savePlaybackSession(true));
-  connect.connect();
+  if (!state.isOffline) connect.connect();
   renderConnectPopover();
   syncQualityBadge();
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
-  await Promise.all([refreshSidebarPlaylists(), refreshStarredIds()]);
-  await restorePlaybackSession();
+  await Promise.all([
+    refreshSidebarPlaylists().catch(() => {}),
+    refreshStarredIds().catch(() => {}),
+  ]);
+  await restorePlaybackSession().catch(() => {});
   const initial = parseRouteHash();
-  await navigate(initial.view, initial.params, { fromHash: true });
-  if (window.innerWidth >= 1180 && localStorage.getItem('openmusic-now-playing-view') !== '0') {
-    openDrawer('now');
+  if (state.isOffline && initial.view === 'home' && offline.listCached().length > 0) {
+    await navigate('offline', {}, { fromHash: true });
+  } else {
+    await navigate(initial.view, initial.params, { fromHash: true });
   }
   let guideSeen = false;
   try {
@@ -5986,7 +6168,7 @@ async function boot() {
   } catch {
     guideSeen = true;
   }
-  if (!guideSeen && window.innerWidth >= 720) {
+  if (!guideSeen && !state.isOffline && window.innerWidth >= 720) {
     markWelcomeGuideSeen();
     setTimeout(() => openWelcomeGuide(0), 420);
   }
