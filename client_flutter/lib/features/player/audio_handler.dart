@@ -274,14 +274,48 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     ));
 
     final localPath = offlineCache.localPathFor(track.id);
-    if (localPath != null) {
+    if (localPath != null && offlineCache.willUseCache(track.id, config.streamQuality)) {
       await _player.setFilePath(localPath);
     } else {
       final url = _client!.streamUrl(track.id, quality: config.streamQuality);
-      await _player.setUrl(url);
+      try {
+        await _player.setUrl(url);
+      } catch (_) {
+        if (localPath != null) {
+          await _player.setFilePath(localPath);
+        } else {
+          rethrow;
+        }
+      }
     }
     unawaited(_loadLyrics(track.id));
     await _player.play();
+  }
+
+  /// Hot-reloads the currently playing track at the updated stream quality while preserving position.
+  Future<void> reloadCurrentQuality() async {
+    if (_client == null || _currentIndex < 0 || _currentIndex >= _tracks.length) return;
+    final track = _tracks[_currentIndex];
+    final resumePos = _player.position;
+    final wasPlaying = _player.playing;
+    final localPath = offlineCache.localPathFor(track.id);
+    if (localPath != null && offlineCache.willUseCache(track.id, config.streamQuality)) {
+      await _player.setFilePath(localPath, initialPosition: resumePos);
+    } else {
+      final url = _client!.streamUrl(track.id, quality: config.streamQuality);
+      try {
+        await _player.setUrl(url, initialPosition: resumePos);
+      } catch (_) {
+        if (localPath != null) {
+          await _player.setFilePath(localPath, initialPosition: resumePos);
+        } else {
+          rethrow;
+        }
+      }
+    }
+    if (wasPlaying) {
+      await _player.play();
+    }
   }
 
   Future<void> _loadLyrics(String songId) async {

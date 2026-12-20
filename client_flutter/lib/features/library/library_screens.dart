@@ -1823,7 +1823,7 @@ class _TrackListTileState extends State<TrackListTile> {
       await widget.offlineCache.downloadTrack(
         client: widget.client,
         track: widget.track,
-        quality: widget.config.streamQuality,
+        quality: widget.config.downloadQuality,
         quotaMB: widget.config.cacheQuotaMB,
       );
       if (mounted) {

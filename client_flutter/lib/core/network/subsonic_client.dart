@@ -81,6 +81,20 @@ class SubsonicClient {
     return buildUri('stream', extra).toString();
   }
 
+  String downloadUrl(String trackId, {String quality = 'raw'}) {
+    final extra = <String, String>{'id': trackId};
+    if (quality != 'raw' && quality != 'original') {
+      final parts = quality.split('-');
+      if (parts.isNotEmpty && parts[0].isNotEmpty) {
+        extra['format'] = parts[0];
+      }
+      if (parts.length > 1 && parts[1].isNotEmpty) {
+        extra['maxBitRate'] = parts[1];
+      }
+    }
+    return buildUri('download', extra).toString();
+  }
+
   Future<Map<String, dynamic>> _call(String endpoint, [Map<String, String>? extra]) async {
     final uri = buildUri(endpoint, extra);
     final res = await _http.get(uri).timeout(const Duration(seconds: 20));

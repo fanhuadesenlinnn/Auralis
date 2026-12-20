@@ -54,6 +54,15 @@ cd server && go test ./... && go build ./...
 - `web/sw.js`：`auralis-shell-v8` → `v9`，确保升级后的静态资源进入新缓存
 - `docs/screenshots/`：三张 1440×900 走查截图（欢迎导览 / 默认 Now Playing / 播放后艺人卡片）
 
+## 欢迎导览与全栈音质体验升级（2026-12-19）
+
+- **欢迎导览防重复弹出与居中/跳过**：在展示前同步持久化 `openmusic-welcome-guide-seen`（含无痕模式容错），居中弹层；顶部新增步骤进度与 `✕` 关闭按钮，所有非末页保留「跳过引导」，并支持键盘 `ArrowLeft` / `ArrowRight` / `Escape` 操作。
+- **音质、下载与离线缓存中心**：
+  - 播放栏右侧新增常驻音质胶囊按钮与快捷浮层（一键切换在线播放音质并保持当前进度无缝热重载，以及独立设置下载/离线缓存音质）。
+  - 正在播放面板的音质标签真实反映当前「无损直出 / 转码输出 / 离线缓存 / LX 在线音源」状态，点击可直接唤起音质浮层，并新增一键下载按钮。
+  - 设置页升级为分区卡片选择器，独立管理「本地/WebDAV 在线播放音质」「本地/WebDAV 下载与离线缓存音质」「LX 在线默认播放/下载音质」，并在离线缓存管理中列出已缓存曲目、音质标签与单项移除。
+  - `web/sw.js` 升级至 `auralis-shell-v15`。
+
 ## Flutter 同步说明
 
-`client_flutter/` 已具备同样的 LibraryHome、AlbumDetail、ArtistDetail、Search、Playlists、PlaylistDetail、FullScreenPlayerSheet 与 Settings 页面，本轮 Web 改动只补足共享的「常驻 Now Playing 视图 + 艺人卡片 + 欢迎导览」层，不要求 Flutter 复制右侧栏（移动窄屏不适合常驻三栏）；其既有跨端页面与同一套 `apple_music_theme.dart` 设计 token 保持。
+`client_flutter/` 已同步升级音质与离线缓存体系：拆分 `streamQuality` 与 `downloadQuality`，新增 `reloadCurrentQuality()` 在切换在线播放音质时保持进度热重载，修复转码离线缓存的文件扩展名与配额估算，新增 `SubsonicClient.downloadUrl()` 对应服务端 `/rest/download.view`，并在 `SettingsScreen` 中补齐独立的在线/离线音质选择与缓存配额上限选择器。

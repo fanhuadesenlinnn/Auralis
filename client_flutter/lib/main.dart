@@ -164,6 +164,7 @@ class _MainShellState extends State<MainShell> {
                         config: widget.config,
                         client: _client,
                         offlineCache: widget.offlineCache,
+                        onQualityChanged: () => widget.audioHandler.reloadCurrentQuality(),
                         onLogout: () {
                           Navigator.of(context).popUntil((route) => route.isFirst);
                         },

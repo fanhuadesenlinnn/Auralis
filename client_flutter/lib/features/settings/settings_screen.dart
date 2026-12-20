@@ -9,6 +9,7 @@ class SettingsScreen extends StatelessWidget {
   final SubsonicClient client;
   final OfflineCacheService offlineCache;
   final VoidCallback onLogout;
+  final Future<void> Function()? onQualityChanged;
 
   const SettingsScreen({
     super.key,
@@ -16,7 +17,17 @@ class SettingsScreen extends StatelessWidget {
     required this.client,
     required this.offlineCache,
     required this.onLogout,
+    this.onQualityChanged,
   });
+
+  static const _qualityItems = [
+    DropdownMenuItem(value: 'raw', child: Text('无损直出 (~30MB/首)')),
+    DropdownMenuItem(value: 'mp3-320', child: Text('MP3 320k (~9MB/首)')),
+    DropdownMenuItem(value: 'mp3-192', child: Text('MP3 192k (~5.5MB/首)')),
+    DropdownMenuItem(value: 'opus-128', child: Text('Opus 128k (~3.5MB/首)')),
+  ];
+
+  static const _quotaOptions = [100, 250, 500, 1024, 2048, 5120];
 
   @override
   Widget build(BuildContext context) {
@@ -24,6 +35,9 @@ class SettingsScreen extends StatelessWidget {
       animation: Listenable.merge([config, offlineCache]),
       builder: (context, _) {
         final usedMB = (offlineCache.totalBytes / (1024 * 1024)).toStringAsFixed(1);
+        final quotaValue = _quotaOptions.contains(config.cacheQuotaMB)
+            ? config.cacheQuotaMB
+            : 500;
         return ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -66,19 +80,39 @@ class SettingsScreen extends StatelessWidget {
                     onChanged: config.setDarkMode,
                   ),
                   ListTile(
-                    title: const Text('串流音质 / FFmpeg 转码'),
-                    subtitle: const Text('移动网络建议选择 Opus 128 kbps 节省流量'),
+                    title: const Text('在线播放音质 / 实时转码'),
+                    subtitle: const Text('切换后将在当前播放进度立即生效；弱网推荐 Opus 128k'),
                     trailing: DropdownButton<String>(
                       value: config.streamQuality,
                       underline: const SizedBox.shrink(),
-                      items: const [
-                        DropdownMenuItem(value: 'raw', child: Text('无损直出')),
-                        DropdownMenuItem(value: 'mp3-320', child: Text('MP3 320k')),
-                        DropdownMenuItem(value: 'mp3-192', child: Text('MP3 192k')),
-                        DropdownMenuItem(value: 'opus-128', child: Text('Opus 128k')),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) config.setStreamQuality(v);
+                      items: _qualityItems,
+                      onChanged: (v) async {
+                        if (v == null) return;
+                        await config.setStreamQuality(v);
+                        await onQualityChanged?.call();
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('在线播放音质已更新并立即生效')),
+                          );
+                        }
+                      },
+                    ),
+                  ),
+                  ListTile(
+                    title: const Text('离线缓存与下载音质'),
+                    subtitle: const Text('独立于在线播放音质，平衡本地存储占用与听感'),
+                    trailing: DropdownButton<String>(
+                      value: config.downloadQuality,
+                      underline: const SizedBox.shrink(),
+                      items: _qualityItems,
+                      onChanged: (v) async {
+                        if (v == null) return;
+                        await config.setDownloadQuality(v);
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('离线缓存与下载音质已更新')),
+                          );
+                        }
                       },
                     ),
                   ),
@@ -89,6 +123,26 @@ class SettingsScreen extends StatelessWidget {
             Card(
               child: Column(
                 children: [
+                  ListTile(
+                    leading: const Icon(Icons.storage_rounded),
+                    title: const Text('离线缓存配额上限'),
+                    subtitle: const Text('超出配额前将提示清理部分缓存'),
+                    trailing: DropdownButton<int>(
+                      value: quotaValue,
+                      underline: const SizedBox.shrink(),
+                      items: _quotaOptions
+                          .map(
+                            (mb) => DropdownMenuItem(
+                              value: mb,
+                              child: Text(mb >= 1024 ? '${mb ~/ 1024} GB' : '$mb MB'),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) config.setCacheQuotaMB(v);
+                      },
+                    ),
+                  ),
                   ListTile(
                     leading: const Icon(Icons.offline_pin_rounded),
                     title: const Text('离线缓存管理'),

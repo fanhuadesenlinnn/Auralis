@@ -280,3 +280,18 @@ func TestOpenSubsonicExtraEndpoints(t *testing.T) {
 		t.Errorf("unknown endpoint: %s", rec.Body.String())
 	}
 }
+
+func TestOpenSubsonicDownloadSetsAttachmentHeader(t *testing.T) {
+	e := newSubsonicTestEnv(t)
+	rec := e.get(t, "download", url.Values{"id": {"tr-1"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("download status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	cd := rec.Header().Get("Content-Disposition")
+	if !strings.Contains(cd, "attachment") || !strings.Contains(cd, "filename*=") {
+		t.Fatalf("download Content-Disposition = %q, want attachment filename", cd)
+	}
+	if rec.Body.Len() == 0 {
+		t.Fatal("download body is empty")
+	}
+}

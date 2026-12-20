@@ -85,6 +85,19 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		}
 		// StreamTrack automatically honors format & maxBitRate query/form params
 		h.API.StreamTrack(w, r, id)
+	case "download":
+		id := r.FormValue("id")
+		if id == "" {
+			h.writeError(w, format, 10, "Required parameter is missing: id")
+			return
+		}
+		q := r.URL.Query()
+		q.Set("download", "1")
+		r.URL.RawQuery = q.Encode()
+		// dispatch() already called ParseForm, so r.Form is a cached snapshot and
+		// will not see the RawQuery change; set it explicitly for StreamTrack.
+		r.Form.Set("download", "1")
+		h.API.StreamTrack(w, r, id)
 	case "getCoverArt":
 		id := r.FormValue("id")
 		h.API.ServeCover(w, r, id)

@@ -22,6 +22,7 @@ export class Player {
 
     // Phase 3 settings persisted in localStorage
     this.quality = localStorage.getItem('openmusic_quality') || 'original';
+    this.downloadQuality = localStorage.getItem('openmusic_download_quality') || 'original';
     this.gapless = localStorage.getItem('openmusic_gapless') !== 'false';
     this.crossfadeSec = Number(localStorage.getItem('openmusic_crossfade') || 0);
     this.replayGainMode = localStorage.getItem('openmusic_replaygain') || 'track'; // 'off' | 'track' | 'album'
@@ -75,9 +76,55 @@ export class Player {
     return el;
   }
 
-  setQuality(q) {
-    this.quality = q || 'original';
+  setQuality(q, { reloadCurrent = true } = {}) {
+    const next = q || 'original';
+    const changed = next !== this.quality;
+    this.quality = next;
     localStorage.setItem('openmusic_quality', this.quality);
+    // Invalidate standby deck preloaded at the old quality
+    const standbyIdx = 1 - this.activeDeckIdx;
+    this.decks[standbyIdx].pause();
+    this.clearDeckUrl(standbyIdx);
+    this.preloadedTrackId = null;
+    if (reloadCurrent && changed) {
+      this.reloadCurrentQuality().catch(() => {});
+    } else {
+      this.cb.onQualityChange?.(this.quality, this.currentTrack());
+    }
+  }
+
+  setDownloadQuality(q) {
+    this.downloadQuality = q || 'original';
+    localStorage.setItem('openmusic_download_quality', this.downloadQuality);
+  }
+
+  async reloadCurrentQuality() {
+    const track = this.currentTrack();
+    if (!track || track.sourceType === 'lx') {
+      this.cb.onQualityChange?.(this.quality, track);
+      return false;
+    }
+    const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+    const wasPlaying = !this.audio.paused;
+    const url = await this.resolveUrl(track);
+    this.setDeckUrl(this.activeDeckIdx, url);
+    this.audio.volume = this.muted ? 0 : this.volume;
+    this.applyReplayGain(this.activeDeckIdx, track);
+    if (pos > 0.5) {
+      const seekOnce = () => {
+        this.seekSeconds(pos);
+        this.audio.removeEventListener('loadedmetadata', seekOnce);
+      };
+      this.audio.addEventListener('loadedmetadata', seekOnce);
+    }
+    this.audio.load();
+    if (wasPlaying) {
+      this.audio.play().catch((err) => {
+        this.cb.onError?.(`音质切换后播放受阻: ${err.message || '请点击播放按钮'}`);
+      });
+    }
+    this.cb.onQualityChange?.(this.quality, track);
+    return true;
   }
 
   setGapless(enabled) {
@@ -498,12 +545,13 @@ export class Player {
 
   updateMediaSession(track) {
     if (!('mediaSession' in navigator)) return;
+    const coverSrc = track.cover || api.coverUrl(track.id);
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title,
       artist: track.artist,
       album: track.album,
       artwork: [
-        { src: api.coverUrl(track.id), sizes: '400x400', type: 'image/svg+xml' },
+        { src: coverSrc, sizes: '400x400' },
       ],
     });
   }

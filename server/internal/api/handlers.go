@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -254,6 +255,11 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 	if specErr != nil {
 		http.Error(w, specErr.Error(), http.StatusBadRequest)
 		return
+	}
+
+	if dl := r.FormValue("download"); dl == "1" || strings.EqualFold(dl, "true") {
+		fn := buildDownloadFilename(tr, spec, needTranscode)
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(fn))
 	}
 
 	if needTranscode && r.Method == http.MethodGet {
@@ -1251,6 +1257,7 @@ func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {
 			"/rest/getAlbum.view",
 			"/rest/getSong.view",
 			"/rest/stream.view",
+			"/rest/download.view",
 			"/rest/getCoverArt.view",
 			"/rest/search3.view",
 			"/rest/star.view",
@@ -1288,6 +1295,38 @@ func truncateRunes(s string, max int) string {
 		return string(runes)
 	}
 	return string(runes[:max-1]) + "…"
+}
+
+func buildDownloadFilename(tr model.Track, spec transcode.Spec, needTranscode bool) string {
+	var ext string
+	if needTranscode {
+		switch strings.ToLower(spec.Format) {
+		case "opus", "ogg":
+			ext = ".ogg"
+		case "aac":
+			ext = ".aac"
+		case "flac":
+			ext = ".flac"
+		default:
+			ext = ".mp3"
+		}
+	} else if s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tr.Suffix)), "."); s != "" {
+		ext = "." + s
+	} else {
+		ext = ".mp3"
+	}
+	base := strings.TrimSpace(tr.Title)
+	if artist := strings.TrimSpace(tr.Artist); artist != "" && base != "" {
+		base = artist + " - " + base
+	} else if base == "" {
+		base = tr.ID
+	}
+	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_", "\r", "", "\n", "")
+	base = strings.TrimSpace(replacer.Replace(base))
+	if base == "" {
+		base = "track"
+	}
+	return base + ext
 }
 
 func hashHue(s string) int {

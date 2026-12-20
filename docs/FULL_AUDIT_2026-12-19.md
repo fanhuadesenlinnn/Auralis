@@ -161,3 +161,43 @@
 | Go / Dart 词法括号平衡校验 | 字符串与注释感知词法扫描全部 8 个 `.go` 与 3 个 `.dart` 修改/新增文件 | **通过**（11/11 文件 0 失配） |
 | Flutter `search3()` 跨文件调用契约校验 | `grep -rn "search3(" client_flutter/` 核对全部调用点与单测 | **通过**（3/3 处全部对齐三元组签名） |
 | Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |
+
+---
+
+## 第五轮：欢迎引导页与全栈音质 / 转码 / 下载 / 离线缓存专项 100% 覆盖审计与整改回执
+
+- **覆盖范围**：26 / 26 个相关文件 100% 覆盖排查（Go 后端 5 文件 + Web 前端 10 文件 + Flutter 客户端 8 文件 + 文档 3 文件），共梳理并闭环 **20 项问题（5 P0 + 10 P1 + 5 P2）**。
+
+| 编号 | 级别 | 涉及文件 | 整改内容 | 状态 |
+| --- | :---: | --- | --- | :---: |
+| Q-P0-1 | P0 | `server/internal/api/lx_handlers.go` | LX 流式代理与下载改用专用 `lxStreamHTTPClient`（`ResponseHeaderTimeout: 30s`，无全局 body `Timeout`），彻底消除大体积 FLAC / 慢网下载 30 秒中途截断。 | 已修复 |
+| Q-P0-2 | P0 | `server/internal/lxsource/manager.go`, `server/internal/api/lx_handlers.go` | LX 票据 `newTicket` 按实际解析音质拼接合法扩展名（`.mp3`/`.flac` 等），`HandleLXStream` 在 `download=1` 时依据 `Content-Type` 兜底补齐扩展名。 | 已修复 |
+| Q-P0-3 | P0 | `client_flutter/lib/core/storage/offline_cache_service.dart` | 修复 Flutter 离线缓存硬编码原曲 `track.suffix` 导致转码文件（MP3/Opus）落盘为 `.flac` 的严重缺陷；新增 `extForQuality()` 按实际转码格式写入扩展名并清理旧缓存文件。 | 已修复 |
+| Q-P0-4 | P0 | `server/internal/opensubsonic/handlers.go`, `server/internal/api/handlers.go`, `web/js/api.js`, `client_flutter/lib/core/network/subsonic_client.dart` | 补齐 OpenSubsonic `/rest/download.view` 路由并在 `StreamTrack` 支持 `download=1` 返回标准 UTF-8 `Content-Disposition: attachment` 文件名；Web 与 Flutter 同步接入 `downloadUrl()`。 | 已修复 |
+| Q-P0-5 | P0 | `server/internal/lxsource/manager.go` | 修复 `orderedQualities()` 音质回退顺序，从请求档位平滑向下逐级降级后再尝试更高可用档位，避免请求 320k 失败直接跳至 128k 或盲目拉取超大母带。 | 已修复 |
+| Q-P1-1 | P1 | `web/js/player.js`, `web/js/app.js`, `web/js/lx.js`, `client_flutter/lib/core/config/app_config.dart`, `client_flutter/lib/features/settings/settings_screen.dart`, `client_flutter/lib/features/library/library_screens.dart` | 全栈彻底拆分「在线播放音质」与「下载/离线缓存音质」（本地/WebDAV 与 LX 在线源均独立持久化与选择）。 | 已修复 |
+| Q-P1-2 | P1 | `web/index.html`, `web/js/app.js`, `web/styles.css` | 底部播放栏右侧新增常驻音质胶囊按钮与快捷浮层（一键切换播放/下载音质）；正在播放面板新增一键下载按钮，曲目右键菜单补齐「下载音频文件」。 | 已修复 |
+| Q-P1-3 | P1 | `web/js/player.js`, `web/js/app.js` | `Player.setQuality()` 默认开启 `reloadCurrent: true`，清除双缓冲预加载槽并对当前非 LX 曲目保持精确 `currentTime` 与播放态无缝热重载。 | 已修复 |
+| Q-P1-4 | P1 | `web/js/app.js`, `web/styles.css` | `describeActiveQuality()` 真实区分「无损直出 / 转码输出 / 离线缓存 / LX 在线音源」，正在播放面板规格标签升级为可点击按钮直达音质切换浮层。 | 已修复 |
+| Q-P1-5 | P1 | `web/js/offline.js`, `client_flutter/lib/core/storage/offline_cache_service.dart`, `client_flutter/lib/features/player/audio_handler.dart` | 离线缓存元数据持久化记录缓存音质（Web `meta.quality` / Flutter `.cache_meta.json`），新增 `willUseCache()`：联网且请求音质高于缓存音质时优先在线串流，断网或缓存音质达标时命中本地缓存。 | 已修复 |
+| Q-P1-6 | P1 | `web/js/lx.js`, `web/js/app.js` | LX 在线音源拆分播放音质（默认 `320k`）与下载音质（默认 `flac`），支持最近可用档位自动回退与明确的下载音质回退提示。 | 已修复 |
+| Q-P1-7 | P1 | `web/js/offline.js`, `client_flutter/lib/core/storage/offline_cache_service.dart` | 离线缓存配额预检改为按目标转码码率估算字节数（`estimateDownloadBytes`），消除低配额下转码缓存被原盘 FLAC 体积误拦截的问题。 | 已修复 |
+| Q-P1-8 | P1 | `client_flutter/lib/features/settings/settings_screen.dart` | Flutter 设置页拆分在线播放与离线缓存音质、补充码率/单曲流量估算文案，并新增离线缓存配额上限选择器（100MB – 5GB）。 | 已修复 |
+| Q-P1-9 | P1 | `client_flutter/lib/features/player/audio_handler.dart`, `client_flutter/lib/main.dart` | Flutter `OpenMusicAudioHandler` 新增 `reloadCurrentQuality()`，设置页切换在线播放音质时保持进度立即热重载并带离线回退保护。 | 已修复 |
+| Q-P1-10 | P1 | `web/js/app.js`, `web/styles.css` | 欢迎引导页防刷新重复弹出与居中修复基础上，补充顶部步骤进度 + `✕` 关闭按钮、所有非末页常驻「跳过引导」以及 `ArrowLeft`/`ArrowRight`/`Escape` 键盘导航。 | 已修复 |
+| Q-P2-1 | P2 | `web/js/app.js`, `web/styles.css` | 设置页「播放与转码设置」重构为分区卡片式音质中心，展示各档位码率、单曲体积估算与推荐网络场景，并列出已缓存曲目音质与单项移除入口。 | 已修复 |
+| Q-P2-2 | P2 | `web/js/player.js` | 修复 `updateMediaSession()` 硬编码封面 MIME 为 `image/svg+xml` 的问题，改为动态取实际封面 URL 且不错误声明 MIME。 | 已修复 |
+| Q-P2-3 | P2 | `web/js/offline.js` | 同一曲目切换音质重新离线缓存时自动清理旧 `streamUrl` 缓存条目，避免 Cache Storage 产生孤儿对象。 | 已修复 |
+| Q-P2-4 | P2 | `server/internal/api/handlers.go`, `web/sw.js` | `handleSubsonicInfo` 补齐 `/rest/download.view` 端点展示；Service Worker 壳缓存递增至 `auralis-shell-v15`。 | 已修复 |
+| Q-P2-5 | P2 | `docs/EXPERIENCE_UPGRADE.md`, `docs/LX_SOURCE.md`, `docs/FULL_AUDIT_2026-12-19.md` | 同步更新功能升级说明、LX 音源接口文档并持久化第五轮审计整改回执。 | 已修复 |
+
+### 第五轮增量回归门禁与零残留扫描结果
+
+| 验证项 | 检查方式 | 结果 |
+| --- | --- | :---: |
+| Web JS / SW 语法全量校验 | `/opt/homebrew/bin/node --check web/js/*.js web/sw.js` | **通过**（0 错误） |
+| CSS `<12px` 字号零残留扫描 | 正则全量扫描 `web/styles.css`（含新增音质中心与引导页样式） | **通过**（0 处残留） |
+| Web JS 调试日志 / 原生弹窗扫描 | 扫描本轮全部修改 JS 文件（`api.js`/`player.js`/`offline.js`/`lx.js`/`app.js`/`sw.js`） | **通过**（0 处残留） |
+| Go / Dart / JS 词法括号平衡校验 | 字符串与注释感知词法扫描全部 17 个修改代码文件 | **通过**（17/17 文件 0 失配） |
+| 跨文件调用契约复核 | 检查 `downloadUrl` / `setDownloadQuality` / `reloadCurrentQuality` / `willUseCache` / `buildDownloadFilename` / `lxStreamHTTPClient` / `download.view` 全部调用点 | **通过**（签名与导入全部对齐） |
+| Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |

@@ -91,6 +91,17 @@ export const api = {
     if (maxBitRate) qs.set('maxBitRate', maxBitRate);
     return `${base}?${qs.toString()}`;
   },
+  downloadUrl: (id, quality = 'original') => {
+    const base = `/api/stream/${encodeURIComponent(id)}`;
+    const qs = new URLSearchParams();
+    if (quality && quality !== 'original') {
+      const [format, maxBitRate] = quality.split('-');
+      if (format) qs.set('format', format);
+      if (maxBitRate) qs.set('maxBitRate', maxBitRate);
+    }
+    qs.set('download', '1');
+    return `${base}?${qs.toString()}`;
+  },
 
   // ── LX custom source (optional online source) ───────────────────────────
   lxStatus: () => request('/api/lx/status'),

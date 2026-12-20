@@ -147,6 +147,9 @@
     </aside>
   </div>
 
+  <!-- Quick Audio Quality Popover -->
+  <div id="qualityPopover" class="quality-popover hidden" role="dialog" aria-label="播放与下载音质"></div>
+
   <!-- Connect Device Popover (Spotify Connect Style) -->
   <div id="connectPopover" class="connect-popover hidden" role="dialog" aria-label="多端连接设备">
     <div class="connect-popover-head">
@@ -205,6 +208,7 @@
     </div>
 
     <div class="player-right">
+      <button id="qualityBadgeBtn" class="quality-pill-btn" title="查看或切换播放与下载音质" type="button">无损</button>
       <button id="lyricsToggleBtn" class="ctrl-btn" title="歌词 (L)" type="button">
         <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h14l4 4V4c0-1.1-.9-2-2-2zm-4 11H6v-2h10v2zm2-4H6V7h12v2z"/></svg>
       </button>

@@ -189,8 +189,7 @@ func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Range", rng)
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX playback proxy)")
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := lxStreamHTTPClient.Do(req)
 	if err != nil {
 		http.Error(w, "LX upstream: "+err.Error(), http.StatusBadGateway)
 		return
@@ -209,11 +208,49 @@ func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 		if fn == "" {
 			fn = "auralis-lx-download"
 		}
+		if !hasAudioExt(fn) {
+			fn += extFromContentType(resp.Header.Get("Content-Type"))
+		}
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(fn))
 	}
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, resp.Body)
+	}
+}
+
+var lxStreamHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	},
+}
+
+func hasAudioExt(name string) bool {
+	lower := strings.ToLower(name)
+	for _, ext := range []string{".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func extFromContentType(ct string) string {
+	lower := strings.ToLower(ct)
+	switch {
+	case strings.Contains(lower, "flac"):
+		return ".flac"
+	case strings.Contains(lower, "ogg") || strings.Contains(lower, "opus"):
+		return ".ogg"
+	case strings.Contains(lower, "mp4") || strings.Contains(lower, "m4a"):
+		return ".m4a"
+	case strings.Contains(lower, "aac"):
+		return ".aac"
+	case strings.Contains(lower, "wav"):
+		return ".wav"
+	default:
+		return ".mp3"
 	}
 }
 

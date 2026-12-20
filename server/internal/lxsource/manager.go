@@ -818,11 +818,29 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 				lastErr = "non-http URL"
 				continue
 			}
-			tok := m.newTicket(u, fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))
+			tok := m.newTicket(u, sanitizeFilename(fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))+lxQualityExt(q))
 			return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: sc.ID, Source: hit.Source}, nil
 		}
 	}
 	return nil, fmt.Errorf("all LX scripts/qualities failed: %s", lastErr)
+}
+
+func lxQualityExt(q string) string {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "flac", "flac24bit", "hires", "atmos", "master":
+		return ".flac"
+	default:
+		return ".mp3"
+	}
+}
+
+func sanitizeFilename(name string) string {
+	r := strings.NewReplacer("/", "_", "\\", "_", ":", " ", "*", "", "?", "", "\"", "", "<", "", ">", "", "|", "")
+	clean := strings.TrimSpace(r.Replace(name))
+	if clean == "" {
+		return "auralis-track"
+	}
+	return clean
 }
 
 func orderedQualities(allowed []string, requested string) []string {
@@ -830,17 +848,29 @@ func orderedQualities(allowed []string, requested string) []string {
 		return []string{"128k"}
 	}
 	q := normalizeQuality(requested, allowed)
+	reqRank := qualityRank(requested)
 	out := []string{}
 	if q != "" {
 		out = append(out, q)
 	}
-	rest := append([]string{}, allowed...)
-	sort.SliceStable(rest, func(i, j int) bool { return qualityRank(rest[i]) < qualityRank(rest[j]) })
-	for _, r := range rest {
-		if r != q {
-			out = append(out, r)
+	lowerOrEq := []string{}
+	higher := []string{}
+	for _, r := range allowed {
+		if r == q {
+			continue
+		}
+		if qualityRank(r) >= reqRank {
+			lowerOrEq = append(lowerOrEq, r)
+		} else {
+			higher = append(higher, r)
 		}
 	}
+	// Step down smoothly from requested quality first (e.g. flac -> 320k -> 128k),
+	// then try higher available qualities only if all lower tiers fail.
+	sort.SliceStable(lowerOrEq, func(i, j int) bool { return qualityRank(lowerOrEq[i]) < qualityRank(lowerOrEq[j]) })
+	sort.SliceStable(higher, func(i, j int) bool { return qualityRank(higher[i]) > qualityRank(higher[j]) })
+	out = append(out, lowerOrEq...)
+	out = append(out, higher...)
 	return out
 }
 

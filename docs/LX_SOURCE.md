@@ -35,8 +35,8 @@ Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿�
 - `POST /api/lx/sources` → `{url}` 或 `{script}` 导入并 probe
 - `POST /api/lx/sources/{id}/reload | /toggle`，`DELETE /api/lx/sources/{id}`
 - `GET  /api/lx/search?q=周杰伦&limit=20` → `{results:[{token,name,singer,albumName,interval,source,sourceName,scriptId,scriptName,cover}],total,errors?}`
-- `POST /api/lx/resolve` `{token,quality}` → `{url,streamUrl,quality,scriptId,source}`；`streamUrl=/api/lx/stream?token=...`
-- `GET  /api/lx/stream?token=...` → 服务端代理远端音频（透传 `Range`），加 `&download=1` 触发附件下载
+- `POST /api/lx/resolve` `{token,quality}` → `{url,streamUrl,quality,scriptId,source}`；`streamUrl=/api/lx/stream?token=...`（音质回退按所选档位平滑向下逐级降级，再视需要尝试更高可用档位）
+- `GET  /api/lx/stream?token=...` → 服务端代理远端音频（独立 `ResponseHeaderTimeout: 30s`、无总时长截断，透传 `Range`），加 `&download=1` 触发附件下载并按实际音质 / `Content-Type` 自动补齐音频扩展名；前端 LX 搜索区与设置页独立记忆「播放音质」与「下载音质」
 
 ## 搜索与专辑（与 LX Music 搜索对齐）
 
