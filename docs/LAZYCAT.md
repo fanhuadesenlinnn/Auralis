@@ -43,9 +43,14 @@ Auralis 支持作为懒猫微服原生 `.lpk` 应用部署，与标准 Docker Co
      "admin_user": "admin",
      "public_url": "https://auralis.example.com",
      "allowed_origins": "https://auralis.example.com,https://auralis.<box>.heiyu.space",
-     "lyrics_scraper_enabled": true
+     "lyrics_scraper_enabled": true,
+     "music_bind": "/lzcapp/run/mnt/home/<user>/Music:/music",
+     "puid": 0,
+     "pgid": 0
    }
    ```
+
+   > 说明：不填写 `music_bind` 时默认挂载 `/lzcapp/var/music:/music`（`puid=10001`、`pgid=10001`）。若挂载懒猫用户网盘目录（`/lzcapp/run/mnt/home/<user>/Music`），其父目录通常为 `root:root` 拥有，建议设为 `puid: 0`、`pgid: 0` 以正常遍历并支持下载落盘与 `.lrc` 写入（若只读且 `Music` 目录本身为 `0755`，保持 `10001` 也可直接读取）。
 
 3. 生成并校验 `.lpk`（默认复用 `client_desktop/src-tauri/icons/icon.png`）：
 
