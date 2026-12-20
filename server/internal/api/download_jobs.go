@@ -57,6 +57,7 @@ type downloadManager struct {
 	queue         chan string
 	mu            sync.Mutex
 	activeCancels map[string]context.CancelFunc
+	deleted       map[string]bool
 	closed        bool
 	baseCtx       context.Context
 	baseCancel    context.CancelFunc
@@ -69,6 +70,7 @@ func newDownloadManager(srv *Server) *downloadManager {
 		srv:           srv,
 		queue:         make(chan string, 256),
 		activeCancels: make(map[string]context.CancelFunc),
+		deleted:       make(map[string]bool),
 		baseCtx:       ctx,
 		baseCancel:    cancel,
 	}
@@ -143,6 +145,28 @@ func (m *downloadManager) Cancel(jobID string) {
 	}
 }
 
+func (m *downloadManager) Delete(jobID string) error {
+	m.mu.Lock()
+	m.deleted[jobID] = true
+	cancel, ok := m.activeCancels[jobID]
+	if ok && cancel != nil {
+		cancel()
+	}
+	err := m.srv.Store.DeleteDownloadJob(jobID)
+	m.mu.Unlock()
+	return err
+}
+
+func (m *downloadManager) saveIfAlive(job model.DownloadJob) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.deleted[job.ID] {
+		return false
+	}
+	_, err := m.srv.Store.SaveDownloadJob(job)
+	return err == nil
+}
+
 func (m *downloadManager) worker() {
 	defer m.wg.Done()
 	for jobID := range m.queue {
@@ -164,7 +188,7 @@ func (m *downloadManager) runJob(jobID string) {
 
 	jobCtx, cancel := context.WithCancel(m.baseCtx)
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.deleted[jobID] {
 		m.mu.Unlock()
 		cancel()
 		return
@@ -184,7 +208,9 @@ func (m *downloadManager) runJob(jobID string) {
 	job.Progress = 0
 	job.BytesDone = 0
 	job.UpdatedAt = time.Now()
-	_, _ = m.srv.Store.SaveDownloadJob(job)
+	if !m.saveIfAlive(job) {
+		return
+	}
 
 	saveLyrics := job.SaveLyrics
 	params := saveToLibraryParams{
@@ -222,27 +248,22 @@ func (m *downloadManager) runJob(jobID string) {
 			job.Progress = progress
 		}
 		job.UpdatedAt = time.Now()
-		_, _ = m.srv.Store.SaveDownloadJob(job)
+		m.saveIfAlive(job)
 	}
 
 	res, _, runErr := m.srv.executeSaveToLibrary(jobCtx, params, onProgress)
-
-	// Re-check existence in case DELETE /api/downloads/{id} removed it while running.
-	if _, getErr := m.srv.Store.GetDownloadJob(jobID); getErr != nil {
-		return
-	}
 
 	job.UpdatedAt = time.Now()
 	if jobCtx.Err() != nil {
 		job.Status = "canceled"
 		job.Error = "canceled"
-		_, _ = m.srv.Store.SaveDownloadJob(job)
+		m.saveIfAlive(job)
 		return
 	}
 	if runErr != nil {
 		job.Status = "failed"
 		job.Error = runErr.Error()
-		_, _ = m.srv.Store.SaveDownloadJob(job)
+		m.saveIfAlive(job)
 		return
 	}
 
@@ -261,7 +282,8 @@ func (m *downloadManager) runJob(jobID string) {
 		job.SourceID = res.SourceID
 	}
 	job.Error = ""
-	_, _ = m.srv.Store.SaveDownloadJob(job)
+	job.UpdatedAt = time.Now()
+	m.saveIfAlive(job)
 }
 
 func newDownloadJobID() string {
@@ -410,15 +432,18 @@ func (s *Server) handleDownloadByID(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureAdmin(w, r) {
 		return
 	}
+	var delErr error
 	if s.dlMgr != nil {
-		s.dlMgr.Cancel(id)
+		delErr = s.dlMgr.Delete(id)
+	} else {
+		delErr = s.Store.DeleteDownloadJob(id)
 	}
-	if err := s.Store.DeleteDownloadJob(id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	if delErr != nil {
+		if errors.Is(delErr, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "download job not found"})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": delErr.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
