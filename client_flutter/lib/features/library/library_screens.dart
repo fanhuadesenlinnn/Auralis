@@ -1459,58 +1459,124 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
     }
   }
 
+  Future<void> _createPlaylistDialog() async {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('新建播放列表'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '歌单名称',
+            hintText: '例如：深夜循环',
+          ),
+          onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (name == null || name.isEmpty) return;
+    try {
+      await widget.client.createPlaylist(name);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已创建歌单「$name」')));
+        await _load();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('创建失败: $e')));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) return const Center(child: CircularProgressIndicator());
-    if (_playlists.isEmpty) {
-      return const Center(child: Text('暂无播放列表'));
-    }
-    return RefreshIndicator(
-      onRefresh: _load,
-      child: ListView.builder(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        itemCount: _playlists.length,
-        itemBuilder: (_, idx) {
-          final pl = _playlists[idx];
-          return ListTile(
-            leading: Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Icon(Icons.queue_music_rounded,
-                  color: Theme.of(context).colorScheme.primary),
-            ),
-            title: Text(pl.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text('${pl.songCount} 首曲目'),
-            trailing: IconButton(
-              icon: const Icon(Icons.play_circle_fill_rounded),
-              color: Theme.of(context).colorScheme.primary,
-              tooltip: '立即播放歌单',
-              onPressed: () async {
-                final (_, tracks) = await widget.client.getPlaylist(pl.id);
-                if (tracks.isNotEmpty) {
-                  widget.handler.playTracks(tracks, 0);
-                }
-              },
-            ),
-            onTap: () {
-              Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => PlaylistDetailScreen(
-                  playlistId: pl.id,
-                  playlistName: pl.name,
-                  client: widget.client,
-                  handler: widget.handler,
-                  offlineCache: widget.offlineCache,
-                  config: widget.config,
+    return Stack(
+      children: [
+        _playlists.isEmpty
+            ? Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('暂无播放列表'),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: _createPlaylistDialog,
+                      icon: const Icon(Icons.add_rounded),
+                      label: const Text('新建播放列表'),
+                    ),
+                  ],
                 ),
-              ));
-            },
-          );
-        },
-      ),
+              )
+            : RefreshIndicator(
+                onRefresh: _load,
+                child: ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(0, 8, 0, 80),
+                  itemCount: _playlists.length,
+                  itemBuilder: (_, idx) {
+                    final pl = _playlists[idx];
+                    return ListTile(
+                      leading: Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(Icons.queue_music_rounded,
+                            color: Theme.of(context).colorScheme.primary),
+                      ),
+                      title: Text(pl.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: Text('${pl.songCount} 首曲目'),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.play_circle_fill_rounded),
+                        color: Theme.of(context).colorScheme.primary,
+                        tooltip: '立即播放歌单',
+                        onPressed: () async {
+                          final (_, tracks) = await widget.client.getPlaylist(pl.id);
+                          if (tracks.isNotEmpty) {
+                            widget.handler.playTracks(tracks, 0);
+                          }
+                        },
+                      ),
+                      onTap: () async {
+                        final changed = await Navigator.of(context).push<bool>(MaterialPageRoute(
+                          builder: (_) => PlaylistDetailScreen(
+                            playlistId: pl.id,
+                            playlistName: pl.name,
+                            client: widget.client,
+                            handler: widget.handler,
+                            offlineCache: widget.offlineCache,
+                            config: widget.config,
+                          ),
+                        ));
+                        if (changed == true && mounted) _load();
+                      },
+                    );
+                  },
+                ),
+              ),
+        if (_playlists.isNotEmpty)
+          Positioned(
+            right: 16,
+            bottom: 16,
+            child: FloatingActionButton.extended(
+              onPressed: _createPlaylistDialog,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('新建歌单'),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -1556,6 +1622,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     super.dispose();
   }
 
+  bool _mutated = false;
+
   Future<void> _load() async {
     try {
       final (pl, trs) = await widget.client.getPlaylist(widget.playlistId);
@@ -1567,6 +1635,89 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       }
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _renamePlaylist() async {
+    final ctrl = TextEditingController(text: _playlist?.name ?? widget.playlistName);
+    final nextName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名歌单'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '新名称'),
+          onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (nextName == null || nextName.isEmpty) return;
+    try {
+      await widget.client.updatePlaylist(widget.playlistId, name: nextName);
+      _mutated = true;
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已更新歌单名称')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('更新失败: $e')));
+      }
+    }
+  }
+
+  Future<void> _deletePlaylist() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除歌单'),
+        content: Text('确定要删除「${_playlist?.name ?? widget.playlistName}」吗？不会删除本地音频文件。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await widget.client.deletePlaylist(widget.playlistId);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已删除歌单')));
+        Navigator.of(context).pop(true);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败: $e')));
+      }
+    }
+  }
+
+  Future<void> _removeTrack(TrackModel track) async {
+    final origIdx = _tracks.indexWhere((t) => t.id == track.id);
+    if (origIdx < 0) return;
+    try {
+      await widget.client.updatePlaylist(widget.playlistId, songIndexToRemove: origIdx);
+      _mutated = true;
+      if (mounted) {
+        setState(() => _tracks.removeAt(origIdx));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已从歌单移出「${track.title}」')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('移出失败: $e')));
+      }
     }
   }
 
@@ -1583,7 +1734,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             .toList();
     final coverId = _tracks.isNotEmpty ? _tracks.first.coverArtId : '';
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) Navigator.of(context).pop(_mutated);
+      },
+      child: Scaffold(
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : Container(
@@ -1595,6 +1751,19 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                   SliverAppBar(
                     pinned: true,
                     expandedHeight: 240,
+                    actions: [
+                      PopupMenuButton<String>(
+                        tooltip: '管理歌单',
+                        onSelected: (val) {
+                          if (val == 'rename') _renamePlaylist();
+                          if (val == 'delete') _deletePlaylist();
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(value: 'rename', child: Text('重命名歌单')),
+                          PopupMenuItem(value: 'delete', child: Text('删除歌单')),
+                        ],
+                      ),
+                    ],
                     flexibleSpace: FlexibleSpaceBar(
                       title: Text(
                         _playlist?.name ?? widget.playlistName,
@@ -1712,13 +1881,24 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                     delegate: SliverChildBuilderDelegate(
                       (context, idx) {
                         final track = filtered[idx];
-                        return TrackListTile(
-                          track: track,
-                          client: widget.client,
-                          handler: widget.handler,
-                          offlineCache: widget.offlineCache,
-                          config: widget.config,
-                          onTap: () => widget.handler.playTracks(filtered, idx),
+                        return Dismissible(
+                          key: ValueKey('pl_${widget.playlistId}_${track.id}_$idx'),
+                          direction: DismissDirection.endToStart,
+                          background: Container(
+                            color: Theme.of(context).colorScheme.error,
+                            alignment: Alignment.centerRight,
+                            padding: const EdgeInsets.only(right: 20),
+                            child: const Icon(Icons.delete_outline_rounded, color: Colors.white),
+                          ),
+                          onDismissed: (_) => _removeTrack(track),
+                          child: TrackListTile(
+                            track: track,
+                            client: widget.client,
+                            handler: widget.handler,
+                            offlineCache: widget.offlineCache,
+                            config: widget.config,
+                            onTap: () => widget.handler.playTracks(filtered, idx),
+                          ),
                         );
                       },
                       childCount: filtered.length,
@@ -1728,6 +1908,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                 ],
               ),
             ),
+      ),
     );
   }
 }

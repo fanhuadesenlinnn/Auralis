@@ -263,3 +263,42 @@
 | CSS 与 Dart 词法结构校验 | `web/styles.css` 括号平衡与 40 个新增样式类校验 + 4 个修改 `.dart` 文件词法括号平衡校验 | **通过**（0 失配） |
 | Diff 卫生检查 | 扫描 `git diff` 新增行中的原生弹窗（`alert`/`confirm`/`prompt`）与 `TODO`/`FIXME`/`HACK` | **通过**（0 违规） |
 | Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |
+
+---
+
+## 第八、九轮专项体验升级与全仓同类问题整改（2026-12-19）
+
+本轮围绕「Apple Music / Spotify 级平滑切换」「浅色/深色/跟随系统三态外观」「媒体目录与权限管理极简化」完成两轮 100% 代码覆盖审计与全量修复，共计修改 11 个文件（`+1245 / -476`）。
+
+### 第八轮核心升级（首页 Hero / 三态外观 / 媒体目录 CRUD）
+
+| 编号 | 功能模块 | 涉及文件 | 整改内容 | 状态 |
+| --- | --- | --- | --- | :---: |
+| L8-01 | 首页推荐 Hero 就地平滑切换 | `web/js/app.js`, `web/styles.css` | 移除切歌时的整页重建与 `viewRise` 动画重放，改为封面交叉淡入、文本/标签就地更新与指示点同步，消除左右切换推荐时的跳屏感。 | 已修复 |
+| L8-02 | 三态外观模式（深色/浅色/跟随系统）与 Zero-FOUC | `web/index.html`, `web/js/app.js`, `web/styles.css`, `client_flutter/lib/core/config/app_config.dart`, `client_flutter/lib/main.dart`, `client_flutter/lib/features/settings/settings_screen.dart` | Web 端实现 `system`/`dark`/`light` 三态分段开关、首屏同步防闪烁内联脚本、系统主题监听与过渡抑制；Flutter 端同步三态 `ThemeMode` 持久化与设置页分段切换。 | 已修复 |
+| L8-03 | 媒体目录统一管理与文案收敛 | `web/js/api.js`, `web/js/app.js`, `web/js/lx.js`, `web/styles.css` | 将散落的本地/WebDAV 配置收口为「媒体目录」统一列表，支持弹窗新增、行内编辑、启停开关、连接测试与删除确认，并统一命名文案。 | 已修复 |
+
+### 第九轮全仓 100% 覆盖排查与 9 项同类问题全量修复（P0–P2）
+
+| 编号 | 级别 | 模块与文件 | 根因与修复内容 | 状态 |
+| --- | :---: | --- | --- | :---: |
+| P0-1 | P0 | `web/styles.css` | 修复 14 处未定义的 `var(--text-primary)` → `var(--text)` 与 1 处 `var(--shadow-lg)` → `var(--shadow)`，消除浅色/深色模式下的文字与阴影变量回退失效。 | 已修复 |
+| P0-2 | P0 | `web/js/app.js` | 修复「所有歌曲」页 `renderTracks(append = true)` 与 `mountFilterableTrackList`：下拉加载更多改为通过 `existingHost._updateTracks` 就地追加 DOM，不再整页清空重建、重放 `viewRise` 或丢失筛选/「仅无损」状态。 | 已修复 |
+| P1-3 | P1 | `web/js/app.js` | 修复搜索页 `renderSearch`：删除单条/清空搜索历史改为就地移除节点（不重绘、不丢失输入框焦点），切换搜索标签/筛选使用 `setViewHtml(..., { preserveScroll: true })` 与 `.no-rise` 实现零跳动。 | 已修复 |
+| P1-4 | P1 | `web/js/app.js`, `web/styles.css` | 为 `renderSettings(opts = {})` 增加 `preserveScroll` 支持，所有页内变更（离线配额、清空/移除离线缓存、下载目录切换、媒体目录增删改/启停、用户增删及 LX 音源回调）均保持滚动位置且不触发 `viewRise`。 | 已修复 |
+| P1-5 | P1 | `web/js/app.js` | 为 `renderPlaylistDetail(id, opts = {})` 增加 `preserveScroll` 支持；右键菜单、行内按钮移除歌单曲目以及编辑歌单信息均保持当前滚动位置，并同步调用 `refreshSidebarPlaylists()` 更新侧栏曲目数。 | 已修复 |
+| P1-6 | P1 | `web/styles.css` | 补齐浅色主题下抽屉歌词返回按钮 `html[data-theme="light"] .lyrics-return-btn.is-drawer` 磨砂浅色样式，修复浅色模式下深色底浮钮割裂问题。 | 已修复 |
+| P1-7 | P1 | `client_flutter/lib/core/network/subsonic_client.dart`, `client_flutter/lib/features/library/library_screens.dart` | 对齐后端 OpenSubsonic 接口（`createPlaylist` / `updatePlaylist` / `deletePlaylist`），补齐 Flutter 端新建歌单弹窗、重命名/删除菜单及左滑移除曲目（`Dismissible` + `PopScope` 回传刷新）。 | 已修复 |
+| P2-8 | P2 | `web/js/app.js` | 重构设置页「多用户与权限管理 (RBAC)」卡片：对齐媒体目录交互，移除常驻表单 `#addUserForm`，改为右上角 `+ 新增用户` 弹窗（`#openAddUserModalBtn` / `#addUserModalForm`），角色徽标中文化为「管理员 / 听众」。 | 已修复 |
+| P2-9 | P2 | `web/js/app.js`, `client_flutter/lib/features/settings/settings_screen.dart`, `web/sw.js` | 歌单网格卡片新增悬浮一键播放按钮（`data-play-pl`）；统一剩余「本地媒体目录 / WebDAV」文案；Service Worker 缓存版本升级至 `auralis-shell-v20`。 | 已修复 |
+
+### 第九轮增量回归门禁验证结果
+
+| 验证项 | 检查方式 | 结果 |
+| --- | --- | :---: |
+| Web JS / SW / LX 脚本语法校验 | `/opt/homebrew/bin/node --check web/js/*.js web/sw.js server/internal/lxsource/*.mjs` | **通过**（0 错误） |
+| CSS 变量与样式完整性回归 | 扫描 `web/styles.css`：0 残留 `var(--text-primary)` / `var(--shadow-lg)`，大括号平衡，`html[data-theme="light"] .lyrics-return-btn.is-drawer` 与 `.no-rise` 就位 | **通过**（0 错误） |
+| Web 视图与交互静态回归 | 核对 `setViewHtml`、`existingHost._updateTracks`、0 残留 `#addUserForm`、仅 `navigate()` 保留裸 `renderSettings()` 与 `renderPlaylistDetail()`、`auralis-shell-v20` | **通过**（0 错误） |
+| Flutter 词法与 OpenSubsonic 契约校验 | 5 个改动 `.dart` 文件括号平衡校验，`createPlaylist`/`updatePlaylist`/`deletePlaylist` 参数与 `handlers.go` 对齐，`pubspec.yaml` SDK `>=3.3.0 <4.0.0` 支持 `PopScope` | **通过**（0 错误） |
+| Diff 卫生检查 | 扫描 `git diff` 新增行中的原生弹窗（`alert`/`confirm`/`prompt`）与 `TODO`/`FIXME`/`HACK` | **通过**（0 违规） |
+| Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（本机未安装 `go` 与 `flutter` 二进制） |

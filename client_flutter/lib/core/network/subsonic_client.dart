@@ -243,6 +243,33 @@ class SubsonicClient {
     );
   }
 
+  Future<PlaylistModel> createPlaylist(String name) async {
+    final data = await _call('createPlaylist', {'name': name.trim()});
+    final pl = (data['playlist'] as Map<String, dynamic>?) ?? const {};
+    return PlaylistModel.fromSubsonic(pl);
+  }
+
+  Future<void> updatePlaylist(
+    String id, {
+    String? name,
+    String? comment,
+    String? songIdToAdd,
+    int? songIndexToRemove,
+  }) async {
+    final params = <String, String>{'playlistId': id};
+    if (name != null) params['name'] = name.trim();
+    if (comment != null) params['comment'] = comment.trim();
+    if (songIdToAdd != null) params['songIdToAdd'] = songIdToAdd;
+    if (songIndexToRemove != null) {
+      params['songIndexToRemove'] = songIndexToRemove.toString();
+    }
+    await _call('updatePlaylist', params);
+  }
+
+  Future<void> deletePlaylist(String id) async {
+    await _call('deletePlaylist', {'id': id});
+  }
+
   Future<LyricsData> getLyricsBySongId(String songId) async {
     final data = await _call('getLyricsBySongId', {'id': songId});
     final list = (data['lyricsList']?['structuredLyrics'] as List?) ?? const [];

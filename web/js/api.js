@@ -77,6 +77,8 @@ export const api = {
   downloadTargets: () => request('/api/download-targets'),
   createSource: (payload) =>
     request('/api/sources', { method: 'POST', body: JSON.stringify(payload) }),
+  updateSource: (id, payload) =>
+    request(`/api/sources/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteSource: (id) =>
     request(`/api/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testSource: (id) =>

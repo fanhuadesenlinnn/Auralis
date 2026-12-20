@@ -20,7 +20,7 @@ export const LX_EXAMPLES = [
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-/** Build the compact LX card shown inside Settings > 音源与设置. */
+/** Build the compact LX card shown inside Settings > 媒体库与设置. */
 export function buildLxSettingsHtml(st) {
   const scripts = st?.scripts || [];
   const enabled = !!st?.enabled;

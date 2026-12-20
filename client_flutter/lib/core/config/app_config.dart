@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ServerCredentials {
@@ -21,6 +21,7 @@ class AppConfig extends ChangeNotifier {
   static const _kPassword = 'openmusic_password';
   static const _kQuality = 'openmusic_stream_quality';
   static const _kDarkMode = 'openmusic_dark_mode';
+  static const _kThemeMode = 'openmusic_theme_mode';
   static const _kAccentStyle = 'openmusic_accent_style';
   static const _kCacheQuotaMB = 'openmusic_cache_quota_mb';
 
@@ -30,13 +31,14 @@ class AppConfig extends ChangeNotifier {
     password: '',
   );
   String _streamQuality = 'raw'; // raw | mp3-320 | mp3-192 | opus-128
-  bool _darkMode = true;
+  ThemeMode _themeMode = ThemeMode.system;
   String _accentStyle = 'apple'; // apple | spotify
   int _cacheQuotaMB = 500;
 
   ServerCredentials get credentials => _credentials;
   String get streamQuality => _streamQuality;
-  bool get darkMode => _darkMode;
+  ThemeMode get themeMode => _themeMode;
+  bool get darkMode => _themeMode == ThemeMode.dark;
   String get accentStyle => _accentStyle;
   int get cacheQuotaMB => _cacheQuotaMB;
 
@@ -48,7 +50,18 @@ class AppConfig extends ChangeNotifier {
       password: prefs.getString(_kPassword) ?? '',
     );
     _streamQuality = prefs.getString(_kQuality) ?? 'raw';
-    _darkMode = prefs.getBool(_kDarkMode) ?? true;
+    final savedThemeMode = prefs.getString(_kThemeMode);
+    if (savedThemeMode == 'dark') {
+      _themeMode = ThemeMode.dark;
+    } else if (savedThemeMode == 'light') {
+      _themeMode = ThemeMode.light;
+    } else if (savedThemeMode == 'system') {
+      _themeMode = ThemeMode.system;
+    } else if (prefs.containsKey(_kDarkMode)) {
+      _themeMode = (prefs.getBool(_kDarkMode) ?? true) ? ThemeMode.dark : ThemeMode.light;
+    } else {
+      _themeMode = ThemeMode.system;
+    }
     _accentStyle = prefs.getString(_kAccentStyle) ?? 'apple';
     _cacheQuotaMB = prefs.getInt(_kCacheQuotaMB) ?? 500;
     notifyListeners();
@@ -84,12 +97,23 @@ class AppConfig extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setDarkMode(bool dark) async {
+  Future<void> setThemeMode(ThemeMode mode) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_kDarkMode, dark);
-    _darkMode = dark;
+    final raw = mode == ThemeMode.dark
+        ? 'dark'
+        : mode == ThemeMode.light
+            ? 'light'
+            : 'system';
+    await prefs.setString(_kThemeMode, raw);
+    if (mode != ThemeMode.system) {
+      await prefs.setBool(_kDarkMode, mode == ThemeMode.dark);
+    }
+    _themeMode = mode;
     notifyListeners();
   }
+
+  Future<void> setDarkMode(bool dark) =>
+      setThemeMode(dark ? ThemeMode.dark : ThemeMode.light);
 
   Future<void> setAccentStyle(String style) async {
     final clean = style == 'spotify' ? 'spotify' : 'apple';

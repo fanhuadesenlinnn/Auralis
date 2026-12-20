@@ -67,7 +67,7 @@ class _OpenMusicAppState extends State<OpenMusicApp> {
           debugShowCheckedModeBanner: false,
           theme: AppleMusicTheme.light(accentStyle: widget.config.accentStyle),
           darkTheme: AppleMusicTheme.dark(accentStyle: widget.config.accentStyle),
-          themeMode: widget.config.darkMode ? ThemeMode.dark : ThemeMode.light,
+          themeMode: widget.config.themeMode,
           home: widget.config.credentials.isValid
               ? MainShell(
                   config: widget.config,
@@ -145,7 +145,7 @@ class _MainShellState extends State<MainShell> {
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: IconButton(
-              tooltip: '设置与音源',
+              tooltip: '媒体库与设置',
               icon: CircleAvatar(
                 radius: 15,
                 backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.16),
@@ -159,7 +159,7 @@ class _MainShellState extends State<MainShell> {
                 Navigator.of(context).push(
                   MaterialPageRoute(
                     builder: (_) => Scaffold(
-                      appBar: AppBar(title: const Text('音源与设置')),
+                      appBar: AppBar(title: const Text('媒体库与设置')),
                       body: SettingsScreen(
                         config: widget.config,
                         client: _client,

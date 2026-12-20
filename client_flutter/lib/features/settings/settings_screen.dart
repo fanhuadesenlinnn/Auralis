@@ -84,14 +84,47 @@ class SettingsScreen extends StatelessWidget {
                       },
                     ),
                   ),
-                  SwitchListTile(
-                    title: const Text('深色外观'),
-                    value: config.darkMode,
-                    onChanged: config.setDarkMode,
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('外观模式', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: SegmentedButton<ThemeMode>(
+                            segments: const [
+                              ButtonSegment(
+                                value: ThemeMode.system,
+                                label: Text('跟随系统'),
+                                icon: Icon(Icons.brightness_auto_rounded, size: 16),
+                              ),
+                              ButtonSegment(
+                                value: ThemeMode.dark,
+                                label: Text('深色'),
+                                icon: Icon(Icons.dark_mode_rounded, size: 16),
+                              ),
+                              ButtonSegment(
+                                value: ThemeMode.light,
+                                label: Text('浅色'),
+                                icon: Icon(Icons.light_mode_rounded, size: 16),
+                              ),
+                            ],
+                            selected: {config.themeMode},
+                            onSelectionChanged: (selection) {
+                              if (selection.isNotEmpty) {
+                                config.setThemeMode(selection.first);
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                   ListTile(
                     title: const Text('全局音质偏好'),
-                    subtitle: const Text('所有音源与离线缓存统一生效；切换后当前播放立即重载'),
+                    subtitle: const Text('本地媒体目录、在线音源与离线缓存统一生效；切换后当前播放立即重载'),
                     trailing: DropdownButton<String>(
                       value: config.streamQuality,
                       underline: const SizedBox.shrink(),
