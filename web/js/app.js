@@ -202,6 +202,7 @@ const state = {
   queueHistoryOpen: false,
   statsRange: '30d',
   remoteState: null,
+  remoteBannerDismissedKey: '',
   downloadJobs: [],
   downloadPollTimer: null,
   scanPollTimer: null,
@@ -653,12 +654,16 @@ const player = new Player($('audioEl'), {
 const connect = new ConnectClient({
   onConnectionChange: (online) => {
     state.connectOnline = online;
+    if (!online) state.remoteState = null;
     renderConnectPopover();
     renderRemoteControlBanner();
     if (state.view === 'settings') renderConnectPanel();
   },
   onDevicesChange: (devices) => {
     state.connectDevices = devices || [];
+    if (state.remoteState?.activeDeviceId && !state.connectDevices.some((d) => d.deviceId === state.remoteState.activeDeviceId)) {
+      state.remoteState = null;
+    }
     renderConnectPopover();
     renderRemoteControlBanner();
     if (state.view === 'settings') renderConnectPanel();
@@ -736,13 +741,17 @@ function renderRemoteControlBanner() {
   const el = els.remoteControlBanner;
   if (!el) return;
   const rs = state.remoteState;
-  const activeId = rs?.activeDeviceId || connect.activeDeviceId;
+  const activeDevice = (state.connectDevices || []).find((d) => d.active);
+  const activeId = activeDevice?.deviceId || connect.activeDeviceId;
+  const bannerKey = activeId + '|' + (rs?.trackId || '') + '|' + (rs?.title || '');
   const isOtherActive = Boolean(
     state.connectOnline &&
     rs &&
     activeId &&
     activeId !== connect.deviceId &&
-    (rs.playing || rs.trackId || rs.title)
+    (state.connectDevices || []).some((d) => d.deviceId === activeId) &&
+    (rs.playing || rs.trackId || rs.title) &&
+    state.remoteBannerDismissedKey !== bannerKey
   );
   if (!isOtherActive) {
     el.classList.add('hidden');
@@ -755,6 +764,9 @@ function renderRemoteControlBanner() {
   const trackLabel = rs.title
     ? `${rs.title}${rs.artist ? ` - ${rs.artist}` : ''}`
     : '正在播放';
+  const bannerSig = bannerKey + '|' + (rs.playing ? '1' : '0') + '|' + devName;
+  if (el.dataset.bannerSig === bannerSig && !el.classList.contains('hidden')) return;
+  el.dataset.bannerSig = bannerSig;
   el.innerHTML = `
     <div class="remote-banner-info">
       <span class="remote-banner-dot ${rs.playing ? 'is-playing' : ''}" aria-hidden="true"></span>
@@ -764,6 +776,7 @@ function renderRemoteControlBanner() {
       <button type="button" class="remote-ctrl-btn" id="remoteTogglePlayBtn" title="${rs.playing ? '暂停远程设备' : '继续远程设备'}">${rs.playing ? '暂停' : '播放'}</button>
       <button type="button" class="remote-ctrl-btn" id="remoteNextBtn" title="远程下一首">下一首</button>
       <button type="button" class="remote-takeover-btn" id="remoteTakeoverBtn">接管播放</button>
+      <button type="button" class="remote-ctrl-btn" id="remoteDismissBtn" title="关闭提示" aria-label="关闭远程控制提示">✕</button>
     </div>
   `;
   el.classList.remove('hidden');
@@ -776,6 +789,10 @@ function renderRemoteControlBanner() {
   });
   $('remoteTakeoverBtn')?.addEventListener('click', () => {
     connect.transferTo(connect.deviceId);
+  });
+  $('remoteDismissBtn')?.addEventListener('click', () => {
+    state.remoteBannerDismissedKey = bannerKey;
+    renderRemoteControlBanner();
   });
 }
 
@@ -907,6 +924,7 @@ function syncRepeatButtons() {
 function closeSleepPopover() {
   els.sleepPopover?.classList.add('hidden');
   els.sleepTimerBtn?.classList.remove('popover-open');
+  els.sleepTimerBtn?.setAttribute('aria-expanded', 'false');
 }
 
 function syncSleepTimerUI() {
@@ -1002,6 +1020,7 @@ const EQ_BAND_LABELS = ['60Hz', '230Hz', '910Hz', '3.6k', '14k'];
 function closeAudioEqPopover() {
   els.audioEqPopover?.classList.add('hidden');
   els.audioEqBtn?.classList.remove('popover-open');
+  els.audioEqBtn?.setAttribute('aria-expanded', 'false');
 }
 
 function syncAudioEqUI() {
@@ -1437,6 +1456,7 @@ function syncQualityBadge() {
 function closeQualityPopover() {
   els.qualityPopover?.classList.add('hidden');
   els.qualityBadgeBtn?.classList.remove('active');
+  els.qualityBadgeBtn?.setAttribute('aria-expanded', 'false');
 }
 
 function confirmDownloadDowngradeModal({ title, requestedLabel, actualLabel }) {
@@ -1544,6 +1564,19 @@ function extractStreamToken(streamUrl) {
 function closeDownloadQueuePopover() {
   els.downloadQueuePopover?.classList.add('hidden');
   els.downloadQueueBtn?.setAttribute('aria-expanded', 'false');
+}
+
+/** Close every popover (optionally keeping one open) and report whether any was open. */
+function closeAllPopovers(except) {
+  let closed = false;
+  const isOpen = (el) => Boolean(el && !el.classList.contains('hidden'));
+  if (except !== 'quality' && isOpen(els.qualityPopover)) { closeQualityPopover(); closed = true; }
+  if (except !== 'sleep' && isOpen(els.sleepPopover)) { closeSleepPopover(); closed = true; }
+  if (except !== 'audioEq' && isOpen(els.audioEqPopover)) { closeAudioEqPopover(); closed = true; }
+  if (except !== 'downloadQueue' && isOpen(els.downloadQueuePopover)) { closeDownloadQueuePopover(); closed = true; }
+  if (except !== 'connect' && isOpen(els.connectPopover)) { els.connectPopover.classList.add('hidden'); closed = true; }
+  if (except !== 'userMenu' && isOpen(els.userMenuPopover)) { closeUserMenu(); closed = true; }
+  return closed;
 }
 
 function stopDownloadPolling() {
@@ -1920,11 +1953,11 @@ function renderNowPlaying() {
   $('nowStarBtn')?.addEventListener('click', () => toggleStarTrack(cur.id, cur).catch((err) => showToast(`操作失败: ${err.message}`, 'error')));
   $('nowQualityBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    els.connectPopover?.classList.add('hidden');
-    closeSleepPopover();
+    closeAllPopovers('quality');
     const wasHidden = els.qualityPopover?.classList.contains('hidden');
     els.qualityPopover?.classList.toggle('hidden', !wasHidden);
     els.qualityBadgeBtn?.classList.toggle('active', !!wasHidden);
+    els.qualityBadgeBtn?.setAttribute('aria-expanded', String(Boolean(wasHidden)));
     if (wasHidden) renderQualityPopover();
   });
   $('nowNextUpItem')?.addEventListener('click', () => player.next());
@@ -1934,6 +1967,7 @@ function renderNowPlaying() {
 
 function renderConnectPopover() {
   if (!els.connectPopoverList) return;
+  els.connectToggleBtn?.setAttribute('aria-expanded', String(!els.connectPopover.classList.contains('hidden')));
   els.connectStatusDot.textContent = state.connectOnline ? '在线' : '重连中';
   const hasOthers = state.connectDevices.some((d) => d.deviceId !== connect.deviceId);
   els.connectToggleBtn.classList.toggle('active', hasOthers || !els.connectPopover.classList.contains('hidden'));
@@ -2818,6 +2852,8 @@ function openStage() {
     showToast('请先选择一首歌曲播放');
     return;
   }
+  closeAllPopovers();
+  closeContextMenu();
   captureFocus();
   state.stageOpen = true;
   state.stageManualScrollUntil = 0;
@@ -3009,6 +3045,8 @@ function renderStageLyrics() {
 }
 
 function openCmdPalette() {
+  closeAllPopovers();
+  closeContextMenu();
   captureFocus();
   state.cmdOpen = true;
   els.cmdPaletteBackdrop?.classList.remove('hidden');
@@ -3464,10 +3502,7 @@ async function navigate(view, params = {}, opts = {}) {
   cancelPendingSkeleton();
   els.viewContainer?.classList.remove('no-rise');
   closeContextMenu();
-  closeSleepPopover();
-  closeAudioEqPopover();
-  closeQualityPopover();
-  closeDownloadQueuePopover();
+  closeAllPopovers();
   clearSelection();
   setStickyPlayContext(null);
   const myNavSeq = ++state.navSeq;
@@ -4632,7 +4667,7 @@ async function renderStats(rangeOverride = null) {
     </section>
     ${topTracks.length ? `
       <section class="section-block" style="margin-bottom:28px">
-        <div class="section-head-row">
+        <div class="section-header">
           <h2 class="section-title">最常播放的歌曲</h2>
           <button type="button" class="btn btn-secondary btn-sm" id="playStatsTopBtn">播放全部</button>
         </div>
@@ -5388,9 +5423,10 @@ async function renderSearch(q, opts = {}) {
       confirmDowngrade: confirmDownloadDowngradeModal,
       isStarred: (id, hit) => isTrackStarredByIdOrMeta(id, hit),
       onOpenQuality: () => {
-        els.connectPopover?.classList.add('hidden');
+        closeAllPopovers('quality');
         els.qualityPopover?.classList.remove('hidden');
         els.qualityBadgeBtn?.classList.add('active');
+        els.qualityBadgeBtn?.setAttribute('aria-expanded', 'true');
         renderQualityPopover();
       },
       onLoaded: (count) => {
@@ -6396,7 +6432,7 @@ async function openDuplicatesModal() {
               <div class="dup-item-row">
                 <div style="min-width:0">
                   <div class="dup-item-path">${escapeHtml(tr.album || '单曲')} · ${escapeHtml(String(tr.suffix || '').toUpperCase() || 'AUDIO')}${tr.bitRate ? ` · ${tr.bitRate}kbps` : ''}${tr.size ? ` · ${formatMB(tr.size)}` : ''}</div>
-                  <div class="source-meta" style="font-size:11px;word-break:break-all">${escapeHtml(tr.location || tr.id)}</div>
+                  <div class="source-meta" style="font-size:12px;word-break:break-all">${escapeHtml(tr.location || tr.id)}</div>
                 </div>
                 <button type="button" class="btn btn-danger btn-sm" data-dup-del="${escapeHtml(tr.id)}">删除</button>
               </div>
@@ -6819,53 +6855,6 @@ function bindTrackRows(tracks, opts = {}, rootEl = els.viewContainer) {
       }
     });
   });
-  rootEl.querySelectorAll('[data-cache-idx]').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const tr = tracks[Number(btn.dataset.cacheIdx)];
-      if (!tr || tr.unavailable) return;
-      if (offline.isCached(tr.id)) {
-        await offline.removeTrack(tr.id);
-        btn.textContent = '↓';
-        btn.classList.remove('active');
-        showToast('已移除离线缓存');
-        renderNowPlaying();
-        return;
-      }
-      btn.disabled = true;
-      btn.textContent = '…';
-      try {
-        await offline.cacheTrack(tr, player.quality);
-        btn.textContent = '✓';
-        btn.classList.add('active');
-        showToast(`已按 ${formatUnifiedQuality(player.quality)} 离线缓存「${tr.title}」`, 'success');
-        syncQualityBadge();
-        renderNowPlaying();
-      } catch (err) {
-        btn.textContent = '↓';
-        showToast(err.message, 'error');
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  });
-  rootEl.querySelectorAll('[data-add-pl]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const tr = tracks.find((t) => t.id === btn.dataset.addPl) || null;
-      openAddToPlaylistModal(btn.dataset.addPl, tr);
-    });
-  });
-  rootEl.querySelectorAll('[data-remove-pl]').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      if (!opts.playlistId) return;
-      await api.removeTrackFromPlaylist(opts.playlistId, btn.dataset.removePl);
-      showToast('已从歌单移除');
-      refreshSidebarPlaylists();
-      renderPlaylistDetail(opts.playlistId, { preserveScroll: true });
-    });
-  });
   highlightPlayingRows();
 }
 
@@ -7209,6 +7198,7 @@ function bindEvents() {
   // Topbar User Menu Popover
   els.userMenuBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
+    closeAllPopovers('userMenu');
     const hidden = els.userMenuPopover?.classList.toggle('hidden');
     els.userMenuBtn?.setAttribute('aria-expanded', hidden ? 'false' : 'true');
   });
@@ -7398,6 +7388,7 @@ function bindEvents() {
       if (item) execCmdItem(item, { shiftKey: e.shiftKey });
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       closeCmdPalette();
     }
   });
@@ -7597,33 +7588,25 @@ function bindEvents() {
   });
   els.sleepTimerBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    closeQualityPopover();
-    closeAudioEqPopover();
-    closeDownloadQueuePopover();
-    els.connectPopover?.classList.add('hidden');
+    closeAllPopovers('sleep');
     const willOpen = els.sleepPopover?.classList.contains('hidden');
     els.sleepPopover?.classList.toggle('hidden', !willOpen);
     els.sleepTimerBtn.classList.toggle('popover-open', !!willOpen);
+    els.sleepTimerBtn.setAttribute('aria-expanded', String(Boolean(willOpen)));
     if (willOpen) renderSleepPopover();
   });
   els.audioEqBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    closeQualityPopover();
-    closeSleepPopover();
-    closeDownloadQueuePopover();
-    els.connectPopover?.classList.add('hidden');
+    closeAllPopovers('audioEq');
     const willOpen = els.audioEqPopover?.classList.contains('hidden');
     els.audioEqPopover?.classList.toggle('hidden', !willOpen);
     els.audioEqBtn.classList.toggle('popover-open', !!willOpen);
+    els.audioEqBtn.setAttribute('aria-expanded', String(Boolean(willOpen)));
     if (willOpen) renderAudioEqPopover();
   });
   els.downloadQueueBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    closeUserMenu();
-    closeQualityPopover();
-    closeSleepPopover();
-    closeAudioEqPopover();
-    els.connectPopover?.classList.add('hidden');
+    closeAllPopovers('downloadQueue');
     const willOpen = els.downloadQueuePopover?.classList.contains('hidden');
     els.downloadQueuePopover?.classList.toggle('hidden', !willOpen);
     els.downloadQueueBtn.setAttribute('aria-expanded', String(Boolean(willOpen)));
@@ -7648,22 +7631,18 @@ function bindEvents() {
 
   els.qualityBadgeBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    els.connectPopover?.classList.add('hidden');
-    closeSleepPopover();
-    closeAudioEqPopover();
-    closeDownloadQueuePopover();
+    closeAllPopovers('quality');
     const willOpen = els.qualityPopover?.classList.contains('hidden');
     els.qualityPopover?.classList.toggle('hidden', !willOpen);
     els.qualityBadgeBtn.classList.toggle('active', !!willOpen);
+    els.qualityBadgeBtn.setAttribute('aria-expanded', String(Boolean(willOpen)));
     if (willOpen) renderQualityPopover();
   });
   els.connectToggleBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    closeQualityPopover();
-    closeSleepPopover();
-    closeAudioEqPopover();
-    closeDownloadQueuePopover();
+    closeAllPopovers('connect');
     els.connectPopover.classList.toggle('hidden');
+    els.connectToggleBtn.setAttribute('aria-expanded', String(!els.connectPopover.classList.contains('hidden')));
     renderConnectPopover();
   });
   document.addEventListener('click', (e) => {
@@ -7705,6 +7684,7 @@ function bindEvents() {
 
   window.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (e.defaultPrevented) return;
     if (els.authGate && !els.authGate.classList.contains('hidden')) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -7723,14 +7703,16 @@ function bindEvents() {
       return;
     }
     if (e.key === 'Escape') {
+      const hadPopover = closeAllPopovers();
+      const hadContextMenu = Boolean(els.contextMenu && !els.contextMenu.classList.contains('hidden'));
       closeContextMenu();
-      closeQualityPopover();
-      closeSleepPopover();
-      closeAudioEqPopover();
-      closeDownloadQueuePopover();
+      if (hadPopover || hadContextMenu) {
+        e.preventDefault();
+        return;
+      }
       if (state.cmdOpen) closeCmdPalette();
-      else if (state.stageOpen) closeStage();
       else if (!els.modalBackdrop.classList.contains('hidden')) closeModal();
+      else if (state.stageOpen) closeStage();
       else if (!els.sideDrawer.classList.contains('hidden')) closeDrawer();
       else if (state.selectedTrackIds.size) clearSelection();
       return;
@@ -7886,10 +7868,7 @@ function clearSessionUI() {
   closeModal();
   closeCmdPalette();
   closeContextMenu();
-  closeQualityPopover();
-  closeSleepPopover();
-  closeAudioEqPopover();
-  closeDownloadQueuePopover();
+  closeAllPopovers();
   stopDownloadPolling();
   stopScanPolling();
   state.remoteState = null;
@@ -7969,7 +7948,7 @@ async function boot() {
   bindEvents();
 
   // Default-open the right Now Playing panel immediately on desktop (no network delay)
-  if (window.innerWidth >= 960 && localStorage.getItem('openmusic-now-playing-view') !== '0') {
+  if (window.innerWidth > 960 && localStorage.getItem('openmusic-now-playing-view') !== '0') {
     openDrawer('now');
   }
 

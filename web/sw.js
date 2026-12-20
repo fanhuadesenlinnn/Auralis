@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v30';
+const SHELL_CACHE = 'auralis-shell-v31';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [
