@@ -236,3 +236,30 @@
 | Go / Dart 词法括号平衡校验 | 字符串与注释感知词法扫描（36 个 Go 文件 + 11 个 Dart 文件） | **通过**（47/47 文件 0 失配） |
 | 跨文件符号与契约联动复核 | 验证 `UpsertTrack` / `ScanLocalFile` / `handleDownloadTargets` / `handleLXSaveToLibrary` / `StarTrackSnapshot` / `AddTrackSnapshotToPlaylist` / `RecordPlaySnapshot` / `resolveSnapshotLocked` / `downloadLxTrack` / `renderHome` 去噪 | **通过**（全部对齐） |
 | Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |
+
+---
+
+## 第七轮：全功能模块精细化打磨（Apple Music + Spotify 级体验闭环）
+
+- **审计覆盖范围**：全仓 63 个源文件（`server/**/*.go`、`server/**/*.mjs`、`web/**/*`、`client_flutter/lib/**/*.dart`、`client_flutter/test/**/*.dart`）100% 扫描与链路核验；确认后端 `PUT /api/playlists/{id}` 已就绪，无需额外破坏性 Schema 变更。
+
+| 编号 | 功能模块 | 涉及文件 | 精细化整改内容 | 状态 |
+| --- | --- | --- | --- | :---: |
+| L7-01 | 音频核心引擎（双端统一） | `web/js/player.js`, `client_flutter/lib/features/player/audio_handler.dart` | 升级为「智能洗牌袋 + 历史回溯栈」（`shuffleBag`/`shuffleHistory`），随机播放一轮内不提前重复且「上一曲」可精准回溯；Web 端新增睡眠定时引擎（15/30/45/60 分钟、本曲播完后停、取消与倒计时徽标）及音量/静音双声道持久化同步。 | 已修复 |
+| L7-02 | 底部播放栏与移动端导航 | `web/index.html`, `web/js/app.js`, `web/styles.css`, `web/sw.js` | 封面悬浮展开全屏提示与 `onerror` 兜底；进度条拖动实时预览与悬浮时间气泡（`#seekTooltip`）；音量区支持滚轮微调与动态喇叭图标；单曲循环 `'1'` 角标；新增睡眠定时弹窗（`#sleepPopover`）；移动端底栏升级为 SVG 图标 + 标签布局；`web/sw.js` 升级至 `auralis-shell-v18`。 | 已修复 |
+| L7-03 | 侧边栏与首页发现 | `web/js/app.js`, `web/styles.css` | 侧边栏置顶渐变红心「我的收藏」入口、歌单激活态高亮、悬浮一键播放与右键菜单（播放/编辑/删除）；首页移除冗余 `api.health()` 请求、收藏筛选时自动隐藏大横幅、Hero 新增多张精选专辑左右切换与指示点。 | 已修复 |
+| L7-04 | 专辑 / 艺人 / 歌单与曲目表 | `web/js/api.js`, `web/js/app.js`, `web/styles.css` | 新增 `api.updatePlaylist()` 与「编辑歌单」弹窗；专辑/艺人页增加即时筛选、排序与计数徽标，艺人卡片新增悬浮快播；详情页补充 Kicker/无损徽标/总时长/加入队列/随机播放及多碟专辑自动分碟（`groupByDisc`）；曲目表新增「仅无损」开关、时长排序、已离线缓存 `✓` 标识，并修复批量缓存 `[data-cache-idx]` 失效选择器。 | 已修复 |
+| L7-05 | 右侧抽屉 / 队列 / 全屏舞台 / 命令面板 | `web/js/app.js`, `web/styles.css` | 正在播放抽屉新增点击封面进全屏、快捷操作胶囊（全屏舞台/加入歌单/离线缓存）及技术参数行；待播队列显示剩余总时长、一键「存为歌单」与拖拽手柄；全屏舞台队列增加摘要头、清空待播与单曲移除；`⌘K` 命令面板按艺人/歌曲/专辑/歌单/快捷命令分组展示。 | 已修复 |
+| L7-06 | 设置中心与离线配额可视化 | `web/js/app.js`, `web/styles.css`, `client_flutter/lib/features/settings/settings_screen.dart` | Web 设置页新增分类分段标签（全部/音源与曲库/播放与外观/下载与缓存/账户与协议）、离线缓存可视化配额进度条（含 72%/90% 告警色）及歌词显示偏好设置；Flutter 设置页同步加入可视化缓存配额进度条与占比提示。 | 已修复 |
+| L7-07 | Flutter 播放器与登录页细节 | `client_flutter/lib/features/player/player_widgets.dart`, `client_flutter/lib/features/auth/login_screen.dart` | 全屏播放器进度条改为局部 `_dragSeekMs` 拖动预览 + `onChangeEnd` 提交定位，并展示音质格式角标（`track.suffix`）；登录页升级为圆角卡片容器，补齐密码显隐切换、输入框前缀图标及键盘 `next`/`done` 回车提交。 | 已修复 |
+
+### 第七轮增量回归门禁验证结果
+
+| 验证项 | 检查方式 | 结果 |
+| --- | --- | :---: |
+| Web JS / SW / LX 脚本语法校验 | `/opt/homebrew/bin/node --check web/js/*.js web/sw.js server/internal/lxsource/*.mjs` | **通过**（0 错误） |
+| Node 核心行为单测 | `lrc.js` 双语/间奏/时间格式化 + `Player` 音量持久化/双声道同步/洗牌袋无重复遍历/睡眠定时状态机 | **通过**（全部断言通过） |
+| DOM ID 与后端 API 路由对齐 | Python 静态扫描 `web/js/app.js` 全部 `$()` 引用（236 项）及 `web/js/api.js` 全部 `/api/...` 路径（30 项） | **通过**（0 缺失） |
+| CSS 与 Dart 词法结构校验 | `web/styles.css` 括号平衡与 40 个新增样式类校验 + 4 个修改 `.dart` 文件词法括号平衡校验 | **通过**（0 失配） |
+| Diff 卫生检查 | 扫描 `git diff` 新增行中的原生弹窗（`alert`/`confirm`/`prompt`）与 `TODO`/`FIXME`/`HACK` | **通过**（0 违规） |
+| Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |

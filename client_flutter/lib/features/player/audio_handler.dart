@@ -20,6 +20,8 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   SubsonicClient? _client;
   List<TrackModel> _tracks = [];
   int _currentIndex = -1;
+  final List<int> _shuffleBag = [];
+  final List<int> _shuffleHistory = [];
   LyricsData _lyrics = const LyricsData(synced: false, lines: []);
   String? _scrobbledTrackId;
 
@@ -116,8 +118,36 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     }
   }
 
+  void _resetShuffleState() {
+    _shuffleBag.clear();
+    _shuffleHistory.clear();
+  }
+
+  void _refillShuffleBag(int excludeIndex) {
+    _shuffleBag.clear();
+    for (var i = 0; i < _tracks.length; i++) {
+      if (i != excludeIndex) _shuffleBag.add(i);
+    }
+    for (var i = _shuffleBag.length - 1; i > 0; i--) {
+      final j = _rng.nextInt(i + 1);
+      final tmp = _shuffleBag[i];
+      _shuffleBag[i] = _shuffleBag[j];
+      _shuffleBag[j] = tmp;
+    }
+  }
+
+  int _pickNextShuffleIndex() {
+    if (_tracks.length <= 1) return _currentIndex;
+    _shuffleBag.removeWhere((i) => i < 0 || i >= _tracks.length || i == _currentIndex);
+    if (_shuffleBag.isEmpty) {
+      _refillShuffleBag(_currentIndex);
+    }
+    return _shuffleBag.isNotEmpty ? _shuffleBag.removeLast() : _currentIndex;
+  }
+
   void toggleShuffle() {
     shuffleNotifier.value = !shuffleNotifier.value;
+    _resetShuffleState();
   }
 
   void cycleRepeat() {
@@ -132,6 +162,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
       return;
     }
     _tracks.insert(_currentIndex + 1, track);
+    _resetShuffleState();
     _emitQueue();
   }
 
@@ -142,6 +173,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
       return;
     }
     _tracks.add(track);
+    _resetShuffleState();
     _emitQueue();
   }
 
@@ -151,6 +183,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     if (index < _currentIndex) {
       _currentIndex -= 1;
     }
+    _resetShuffleState();
     _emitQueue();
   }
 
@@ -165,12 +198,14 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     if (target < 0 || target >= upcomingLen || target == oldOffset) return;
     final item = _tracks.removeAt(start + oldOffset);
     _tracks.insert(start + target, item);
+    _resetShuffleState();
     _emitQueue();
   }
 
   void clearUpcoming() {
     if (_currentIndex < 0 || _currentIndex >= _tracks.length - 1) return;
     _tracks = _tracks.sublist(0, _currentIndex + 1);
+    _resetShuffleState();
     _emitQueue();
   }
 
@@ -253,6 +288,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     if (list.isEmpty || _client == null) return;
     _tracks = List.of(list);
     _currentIndex = startIndex.clamp(0, _tracks.length - 1);
+    _resetShuffleState();
     _emitQueue();
     await _loadCurrentAndPlay();
   }
@@ -352,11 +388,11 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
   Future<void> skipToNext() async {
     if (_tracks.isEmpty) return;
     if (shuffleNotifier.value && _tracks.length > 1) {
-      var nextIdx = _currentIndex;
-      while (nextIdx == _currentIndex) {
-        nextIdx = _rng.nextInt(_tracks.length);
+      if (_currentIndex >= 0) {
+        _shuffleHistory.add(_currentIndex);
+        if (_shuffleHistory.length > 100) _shuffleHistory.removeAt(0);
       }
-      _currentIndex = nextIdx;
+      _currentIndex = _pickNextShuffleIndex();
       await _loadCurrentAndPlay();
       return;
     }
@@ -375,6 +411,14 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     if (_player.position.inSeconds > 3) {
       await _player.seek(Duration.zero);
       return;
+    }
+    if (shuffleNotifier.value && _shuffleHistory.isNotEmpty) {
+      final prevIdx = _shuffleHistory.removeLast();
+      if (prevIdx >= 0 && prevIdx < _tracks.length) {
+        _currentIndex = prevIdx;
+        await _loadCurrentAndPlay();
+        return;
+      }
     }
     if (_currentIndex > 0) {
       _currentIndex -= 1;

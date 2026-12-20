@@ -166,23 +166,12 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
   final ScrollController _lyricsScrollCtrl = ScrollController();
   int _lastScrolledLyricIdx = -1;
   String? _lastLyricsTrackId;
+  double? _dragSeekMs;
 
   @override
   void dispose() {
     _lyricsScrollCtrl.dispose();
     super.dispose();
-  }
-
-  int _findActiveLine(List<LyricLine> lines, int posMs) {
-    var active = -1;
-    for (var i = 0; i < lines.length; i++) {
-      if (lines[i].timeMs <= posMs) {
-        active = i;
-      } else {
-        break;
-      }
-    }
-    return active;
   }
 
   void _scrollToLyricLine(int activeIdx) {
@@ -399,16 +388,40 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            Text(
-                              '${track.artist} · ${track.album}',
-                              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withValues(alpha: 0.7),
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    '${track.artist} · ${track.album}',
+                                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .onSurface
+                                              .withValues(alpha: 0.7),
+                                        ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                   ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                                ),
+                                if (track.suffix.isNotEmpty) ...[
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: primary.withValues(alpha: 0.16),
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      track.suffix.toUpperCase(),
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: primary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ],
                         ),
@@ -432,18 +445,23 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                           final maxMs =
                               dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
                           final curMs = pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
+                          final displayMs = (_dragSeekMs ?? curMs).clamp(0.0, maxMs);
+                          final displayPos = Duration(milliseconds: displayMs.toInt());
                           return Column(
                             children: [
                               Slider(
-                                value: curMs,
+                                value: displayMs,
                                 max: maxMs,
-                                onChanged: (v) =>
-                                    widget.handler.seek(Duration(milliseconds: v.toInt())),
+                                onChanged: (v) => setState(() => _dragSeekMs = v),
+                                onChangeEnd: (v) {
+                                  setState(() => _dragSeekMs = null);
+                                  widget.handler.seek(Duration(milliseconds: v.toInt()));
+                                },
                               ),
                               Row(
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
-                                  Text(formatDuration(pos),
+                                  Text(formatDuration(displayPos),
                                       style: Theme.of(context).textTheme.bodySmall),
                                   Text(formatDuration(dur),
                                       style: Theme.of(context).textTheme.bodySmall),
@@ -524,6 +542,9 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
     );
   }
 
+  bool _userScrollingLyrics = false;
+  DateTime _resumeLyricsAutoScrollAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   Widget _buildCoverView(TrackModel track) {
     return GestureDetector(
       onHorizontalDragEnd: (details) {
@@ -535,27 +556,37 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
         }
       },
       child: Center(
-        child: AspectRatio(
-          aspectRatio: 1,
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(22),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.35),
-                  blurRadius: 28,
-                  offset: const Offset(0, 14),
+        child: ValueListenableBuilder<bool>(
+          valueListenable: widget.handler.isPlayingNotifier,
+          builder: (_, playing, __) => AnimatedScale(
+            scale: playing ? 1.0 : 0.92,
+            duration: const Duration(milliseconds: 360),
+            curve: Curves.easeOutCubic,
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 360),
+                curve: Curves.easeOutCubic,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(22),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: playing ? 0.45 : 0.25),
+                      blurRadius: playing ? 36 : 18,
+                      offset: Offset(0, playing ? 18 : 8),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(22),
-              child: Image.network(
-                widget.client.coverArtUrl(track.coverArtId, size: 600),
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => Container(
-                  color: Theme.of(context).cardColor,
-                  child: const Icon(Icons.music_note_rounded, size: 96),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(22),
+                  child: Image.network(
+                    widget.client.coverArtUrl(track.coverArtId, size: 600),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      color: Theme.of(context).cardColor,
+                      child: const Icon(Icons.music_note_rounded, size: 96),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -565,17 +596,68 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
     );
   }
 
+  List<_GroupedLyricLine> _groupBilingualLines(List<LyricLine> raw) {
+    final out = <_GroupedLyricLine>[];
+    for (final line in raw) {
+      final text = line.text.trim();
+      if (text.isEmpty) continue;
+      if (out.isNotEmpty && (line.timeMs - out.last.timeMs).abs() <= 50 && out.last.text != text) {
+        final prev = out.last;
+        out[out.length - 1] = _GroupedLyricLine(
+          timeMs: prev.timeMs,
+          text: prev.text,
+          translation: prev.translation.isEmpty ? text : '${prev.translation} · $text',
+        );
+      } else {
+        out.add(_GroupedLyricLine(timeMs: line.timeMs, text: text));
+      }
+    }
+    return out;
+  }
+
   Widget _buildLyricsView() {
     return ValueListenableBuilder<LyricsData>(
       valueListenable: widget.handler.lyricsNotifier,
       builder: (_, data, __) {
         if (data.lines.isEmpty && data.raw.isEmpty) {
-          return const Center(child: Text('暂无歌词'));
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.lyrics_outlined,
+                    size: 42,
+                    color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.35)),
+                const SizedBox(height: 10),
+                Text('暂无歌词',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+                        )),
+              ],
+            ),
+          );
         }
         if (!data.synced) {
-          return SingleChildScrollView(
-            child: Text(data.raw, style: const TextStyle(height: 1.8, fontSize: 16)),
+          return ShaderMask(
+            shaderCallback: (bounds) => const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+              stops: [0.0, 0.08, 0.92, 1.0],
+            ).createShader(bounds),
+            blendMode: BlendMode.dstIn,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 8),
+              child: Text(
+                data.raw,
+                textAlign: TextAlign.center,
+                style: const TextStyle(height: 1.9, fontSize: 16.5, fontWeight: FontWeight.w500),
+              ),
+            ),
           );
+        }
+        final grouped = _groupBilingualLines(data.lines);
+        if (grouped.isEmpty) {
+          return const Center(child: Text('暂无歌词'));
         }
         return ValueListenableBuilder<Duration>(
           valueListenable: widget.handler.positionNotifier,
@@ -584,43 +666,153 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
             if (curId != _lastLyricsTrackId) {
               _lastLyricsTrackId = curId;
               _lastScrolledLyricIdx = -1;
+              _userScrollingLyrics = false;
             }
-            final activeIdx = _findActiveLine(data.lines, pos.inMilliseconds);
-            _scrollToLyricLine(activeIdx);
-            return ListView.builder(
-              controller: _lyricsScrollCtrl,
-              padding: const EdgeInsets.symmetric(vertical: 80),
-              itemCount: data.lines.length,
-              itemBuilder: (_, idx) {
-                final line = data.lines[idx];
-                final isActive = idx == activeIdx;
-                return InkWell(
-                  onTap: () => widget.handler.seek(Duration(milliseconds: line.timeMs)),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: AnimatedDefaultTextStyle(
-                      duration: const Duration(milliseconds: 220),
-                      style: TextStyle(
-                        fontSize: isActive ? 22 : 16,
-                        fontWeight: isActive ? FontWeight.w800 : FontWeight.normal,
-                        color: isActive
-                            ? Theme.of(context).colorScheme.primary
-                            : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.45),
-                      ),
-                      child: Text(
-                        line.text.isEmpty ? '♪' : line.text,
-                        textAlign: TextAlign.center,
+            var activeIdx = -1;
+            for (var i = 0; i < grouped.length; i++) {
+              if (grouped[i].timeMs <= pos.inMilliseconds) {
+                activeIdx = i;
+              } else {
+                break;
+              }
+            }
+            final canAutoScroll = !_userScrollingLyrics &&
+                DateTime.now().isAfter(_resumeLyricsAutoScrollAt);
+            if (canAutoScroll) {
+              _scrollToLyricLine(activeIdx);
+            }
+            final onSurface = Theme.of(context).colorScheme.onSurface;
+            return Stack(
+              children: [
+                ShaderMask(
+                  shaderCallback: (bounds) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+                    stops: [0.0, 0.14, 0.86, 1.0],
+                  ).createShader(bounds),
+                  blendMode: BlendMode.dstIn,
+                  child: NotificationListener<UserScrollNotification>(
+                    onNotification: (n) {
+                      if (!_userScrollingLyrics) {
+                        setState(() => _userScrollingLyrics = true);
+                      }
+                      _resumeLyricsAutoScrollAt =
+                          DateTime.now().add(const Duration(seconds: 5));
+                      return false;
+                    },
+                    child: ListView.builder(
+                      controller: _lyricsScrollCtrl,
+                      padding: const EdgeInsets.symmetric(vertical: 140),
+                      itemCount: grouped.length,
+                      itemBuilder: (_, idx) {
+                        final line = grouped[idx];
+                        final diff = activeIdx < 0 ? 3 : idx - activeIdx;
+                        final absDiff = diff.abs();
+                        final isActive = idx == activeIdx;
+                        final opacity = isActive
+                            ? 1.0
+                            : absDiff == 1
+                                ? 0.54
+                                : absDiff == 2
+                                    ? 0.34
+                                    : 0.20;
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            setState(() => _userScrollingLyrics = false);
+                            _resumeLyricsAutoScrollAt =
+                                DateTime.fromMillisecondsSinceEpoch(0);
+                            widget.handler.seek(Duration(milliseconds: line.timeMs));
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 8),
+                            child: AnimatedScale(
+                              scale: isActive ? 1.04 : 0.98,
+                              duration: const Duration(milliseconds: 280),
+                              curve: Curves.easeOutCubic,
+                              child: AnimatedOpacity(
+                                opacity: opacity,
+                                duration: const Duration(milliseconds: 280),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      line.text,
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: isActive ? 23 : 18,
+                                        height: 1.35,
+                                        fontWeight:
+                                            isActive ? FontWeight.w800 : FontWeight.w600,
+                                        color: onSurface,
+                                      ),
+                                    ),
+                                    if (line.translation.isNotEmpty) ...[
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        line.translation,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: isActive ? 14.5 : 13,
+                                          height: 1.35,
+                                          fontWeight: FontWeight.w500,
+                                          color: onSurface.withValues(alpha: 0.72),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                if (_userScrollingLyrics)
+                  Positioned(
+                    bottom: 10,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: () {
+                          setState(() => _userScrollingLyrics = false);
+                          _resumeLyricsAutoScrollAt =
+                              DateTime.fromMillisecondsSinceEpoch(0);
+                          _lastScrolledLyricIdx = -1;
+                          _scrollToLyricLine(activeIdx);
+                        },
+                        icon: const Icon(Icons.my_location_rounded, size: 16),
+                        label: const Text('回到当前句'),
                       ),
                     ),
                   ),
-                );
-              },
+              ],
             );
           },
         );
       },
     );
   }
+}
+
+class _GroupedLyricLine {
+  final int timeMs;
+  final String text;
+  final String translation;
+
+  const _GroupedLyricLine({
+    required this.timeMs,
+    required this.text,
+    this.translation = '',
+  });
 }
 
 class _QueueBottomSheet extends StatelessWidget {

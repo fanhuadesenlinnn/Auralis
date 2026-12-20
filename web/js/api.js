@@ -60,6 +60,8 @@ export const api = {
   playlist: (id) => request(`/api/playlists/${encodeURIComponent(id)}`),
   createPlaylist: (payload) =>
     request('/api/playlists', { method: 'POST', body: JSON.stringify(payload) }),
+  updatePlaylist: (id, payload) =>
+    request(`/api/playlists/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deletePlaylist: (id) =>
     request(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   addTrackToPlaylist: (playlistId, trackId, snapshot = null) =>
@@ -84,10 +86,25 @@ export const api = {
     request('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
   deleteUser: (username) =>
     request(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
-  lyrics: (id, scrape = false) =>
-    request(`/api/lyrics/${encodeURIComponent(id)}${scrape ? '?scrape=true' : ''}`),
-  fetchLyrics: (id) =>
-    request(`/api/lyrics/${encodeURIComponent(id)}/fetch`, { method: 'POST' }),
+  lyrics: (id, opts = false) => {
+    const qs = new URLSearchParams();
+    if (typeof opts === 'boolean') {
+      if (opts) qs.set('scrape', 'true');
+    } else if (opts && typeof opts === 'object') {
+      if (opts.scrape) qs.set('scrape', 'true');
+      if (opts.title) qs.set('title', opts.title);
+      if (opts.artist) qs.set('artist', opts.artist);
+      if (opts.album) qs.set('album', opts.album);
+      if (opts.duration) qs.set('duration', String(Math.round(opts.duration)));
+    }
+    const qStr = qs.toString();
+    return request(`/api/lyrics/${encodeURIComponent(id)}${qStr ? `?${qStr}` : ''}`);
+  },
+  fetchLyrics: (id, payload = null) =>
+    request(`/api/lyrics/${encodeURIComponent(id)}/fetch`, {
+      method: 'POST',
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+    }),
   connectDevices: () => request('/api/connect/devices'),
   subsonicInfo: () => request('/api/subsonic/info'),
   coverUrl: (id) => `/api/cover/${encodeURIComponent(id || '')}`,

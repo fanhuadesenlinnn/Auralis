@@ -1246,18 +1246,54 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 	}
 	id := parts[0]
 
-	tr, err := s.Store.GetTrack(id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
-		return
-	}
-
-	// POST /api/lyrics/{id}/fetch triggers explicit online LrcLib scraping
+	// POST /api/lyrics/{id}/fetch triggers explicit online LrcLib scraping (supports force re-fetch & online LX tracks)
 	if len(parts) == 2 && parts[1] == "fetch" {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		var body struct {
+			Force    bool   `json:"force"`
+			Title    string `json:"title"`
+			Artist   string `json:"artist"`
+			Album    string `json:"album"`
+			Duration int    `json:"duration"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		force := body.Force || r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+
+		tr, err := s.Store.GetTrack(id)
+		if err != nil {
+			if strings.TrimSpace(body.Title) == "" {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+				return
+			}
+			tr = model.Track{
+				ID:         id,
+				Title:      strings.TrimSpace(body.Title),
+				Artist:     strings.TrimSpace(body.Artist),
+				Album:      strings.TrimSpace(body.Album),
+				Duration:   body.Duration,
+				SourceType: model.SourceOnline,
+			}
+		}
+
+		if force && s.Scraper != nil {
+			if fetched, srcName, err := s.Scraper.Fetch(r.Context(), tr); err == nil && strings.TrimSpace(fetched) != "" {
+				_ = lyrics.WriteCache(s.Cfg.DataDir, tr, fetched)
+				parsed := scanner.ParseLRC(fetched)
+				parsed.TrackID = tr.ID
+				parsed.Source = srcName
+				if parsed.Lines == nil {
+					parsed.Lines = []model.LyricLine{}
+				}
+				writeJSON(w, http.StatusOK, parsed)
+				return
+			}
+		}
+
 		res := s.ResolveLyrics(r.Context(), tr, true)
 		writeJSON(w, http.StatusOK, res)
 		return
@@ -1270,6 +1306,24 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+
+	tr, err := s.Store.GetTrack(id)
+	if err != nil {
+		qTitle := strings.TrimSpace(r.URL.Query().Get("title"))
+		if qTitle == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+			return
+		}
+		dur, _ := strconv.Atoi(r.URL.Query().Get("duration"))
+		tr = model.Track{
+			ID:         id,
+			Title:      qTitle,
+			Artist:     strings.TrimSpace(r.URL.Query().Get("artist")),
+			Album:      strings.TrimSpace(r.URL.Query().Get("album")),
+			Duration:   dur,
+			SourceType: model.SourceOnline,
+		}
 	}
 
 	allowScrape := r.URL.Query().Get("scrape") == "true" || r.URL.Query().Get("scrape") == "1"

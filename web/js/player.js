@@ -18,8 +18,19 @@ export class Player {
     this.currentIndex = -1;
     this.shuffle = false;
     this.repeat = 'off'; // 'off' | 'all' | 'one'
-    this.volume = 0.85;
-    this.muted = false;
+    const savedVol = Number(localStorage.getItem('openmusic_volume'));
+    this.volume = Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1 ? savedVol : 0.85;
+    this.muted = localStorage.getItem('openmusic_muted') === 'true';
+
+    // Smart shuffle bag & back-history so shuffle never repeats immediately and prev() works
+    this.shuffleBag = [];
+    this.shuffleHistory = [];
+
+    // Sleep timer state
+    this._sleepTimerId = null;
+    this._sleepTickId = null;
+    this.sleepEndsAt = 0;
+    this.sleepAfterTrack = false;
 
     // Phase 3 settings persisted in localStorage (unified across Local, WebDAV & Online)
     this.quality = normalizeQualityId(localStorage.getItem('openmusic_quality') || 'original');
@@ -40,6 +51,7 @@ export class Player {
 
     this.decks.forEach((el, idx) => {
       el.volume = this.volume;
+      el.muted = this.muted;
       el.crossOrigin = 'anonymous';
       el.addEventListener('timeupdate', () => {
         if (idx !== this.activeDeckIdx) return;
@@ -202,10 +214,35 @@ export class Player {
     return -1;
   }
 
+  resetShuffleState() {
+    this.shuffleBag = [];
+    this.shuffleHistory = [];
+  }
+
+  _refillShuffleBag(excludeIdx = -1) {
+    const pool = [];
+    for (let i = 0; i < this.queue.length; i += 1) { if (i !== excludeIdx) pool.push(i); }
+    for (let i = pool.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    this.shuffleBag = pool;
+  }
+
+  _pickNextShuffleIndex() {
+    if (this.queue.length <= 1) return this.currentIndex;
+    this.shuffleBag = this.shuffleBag.filter((i) => i >= 0 && i < this.queue.length && i !== this.currentIndex);
+    if (!this.shuffleBag.length) {
+      this._refillShuffleBag(this.currentIndex);
+    }
+    return this.shuffleBag.length ? this.shuffleBag.pop() : this.currentIndex;
+  }
+
   playQueue(tracks, startIndex = 0) {
     if (!tracks || !tracks.length) return;
     this.queue = [...tracks];
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
+    this.resetShuffleState();
     this.loadAndPlay(this.queue[this.currentIndex]);
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
@@ -496,18 +533,24 @@ export class Player {
   setVolume(val) {
     this.muted = false;
     this.volume = Math.max(0, Math.min(1, val));
-    this.audio.muted = false;
-    this.audio.volume = this.volume;
+    this.decks.forEach((el) => {
+      el.muted = false;
+      el.volume = this.volume;
+    });
+    localStorage.setItem('openmusic_volume', String(this.volume));
+    localStorage.setItem('openmusic_muted', 'false');
   }
 
   toggleMute() {
     this.muted = !this.muted;
-    this.audio.muted = this.muted;
+    this.decks.forEach((el) => { el.muted = this.muted; });
+    localStorage.setItem('openmusic_muted', String(this.muted));
     return this.muted;
   }
 
   toggleShuffle() {
     this.shuffle = !this.shuffle;
+    this.resetShuffleState();
     return this.shuffle;
   }
 
@@ -516,14 +559,58 @@ export class Player {
     return this.repeat;
   }
 
+  // ── Sleep Timer ────────────────────────────────────────────────────────────
+  getSleepTimerState() {
+    if (this.sleepAfterTrack) {
+      return { active: true, mode: 'track', label: '本曲后停', remainingMin: 0 };
+    }
+    if (this.sleepEndsAt > Date.now()) {
+      const remMs = this.sleepEndsAt - Date.now();
+      const mins = Math.max(1, Math.ceil(remMs / 60000));
+      return { active: true, mode: 'duration', label: `${mins}m`, remainingMin: mins };
+    }
+    return { active: false, mode: 'off', label: '', remainingMin: 0 };
+  }
+
+  setSleepTimer(minutes) {
+    this.cancelSleepTimer({ silent: true });
+    const ms = Math.max(1, Number(minutes) || 0) * 60000;
+    this.sleepEndsAt = Date.now() + ms;
+    this._sleepTimerId = setTimeout(() => {
+      this.audio.pause();
+      this.cancelSleepTimer();
+      this.cb.onSleepTimerFired?.();
+    }, ms);
+    this._sleepTickId = setInterval(() => {
+      this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+    }, 15000);
+    this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+  }
+
+  setSleepAfterTrack() {
+    this.cancelSleepTimer({ silent: true });
+    this.sleepAfterTrack = true;
+    this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+  }
+
+  cancelSleepTimer({ silent = false } = {}) {
+    if (this._sleepTimerId) clearTimeout(this._sleepTimerId);
+    if (this._sleepTickId) clearInterval(this._sleepTickId);
+    this._sleepTimerId = null;
+    this._sleepTickId = null;
+    this.sleepEndsAt = 0;
+    this.sleepAfterTrack = false;
+    if (!silent) this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+  }
+
   next(preferPreloaded = false) {
     if (!this.queue.length) return;
     if (this.shuffle && this.queue.length > 1) {
-      let nextIdx = this.currentIndex;
-      while (nextIdx === this.currentIndex) {
-        nextIdx = Math.floor(Math.random() * this.queue.length);
+      if (this.currentIndex >= 0) {
+        this.shuffleHistory.push(this.currentIndex);
+        if (this.shuffleHistory.length > 100) this.shuffleHistory.shift();
       }
-      this.currentIndex = nextIdx;
+      this.currentIndex = this._pickNextShuffleIndex();
     } else if (this.currentIndex + 1 < this.queue.length) {
       this.currentIndex += 1;
     } else if (this.repeat === 'all') {
@@ -541,6 +628,15 @@ export class Player {
       this.audio.currentTime = 0;
       return;
     }
+    if (this.shuffle && this.shuffleHistory.length) {
+      const prevIdx = this.shuffleHistory.pop();
+      if (prevIdx >= 0 && prevIdx < this.queue.length) {
+        this.currentIndex = prevIdx;
+        this.loadAndPlay(this.queue[this.currentIndex], false);
+        this.cb.onQueueChange?.(this.queue, this.currentIndex);
+        return;
+      }
+    }
     if (this.currentIndex > 0) {
       this.currentIndex -= 1;
     } else if (this.repeat === 'all') {
@@ -555,6 +651,12 @@ export class Player {
 
   handleEnded() {
     if (this.crossfading) return;
+    if (this.sleepAfterTrack) {
+      this.cancelSleepTimer();
+      this.audio.pause();
+      this.cb.onSleepTimerFired?.();
+      return;
+    }
     if (this.repeat === 'one') {
       this.audio.currentTime = 0;
       this.audio.play().catch(() => {});

@@ -34,10 +34,20 @@ class SettingsScreen extends StatelessWidget {
     return AnimatedBuilder(
       animation: Listenable.merge([config, offlineCache]),
       builder: (context, _) {
-        final usedMB = (offlineCache.totalBytes / (1024 * 1024)).toStringAsFixed(1);
+        final usedBytesMB = offlineCache.totalBytes / (1024 * 1024);
+        final usedMB = usedBytesMB.toStringAsFixed(1);
         final quotaValue = _quotaOptions.contains(config.cacheQuotaMB)
             ? config.cacheQuotaMB
             : 500;
+        final quotaRatio = config.cacheQuotaMB > 0
+            ? (usedBytesMB / config.cacheQuotaMB).clamp(0.0, 1.0)
+            : 0.0;
+        final quotaPct = (quotaRatio * 100).round();
+        final meterColor = quotaRatio >= 0.9
+            ? Theme.of(context).colorScheme.error
+            : quotaRatio >= 0.72
+                ? Colors.amber.shade700
+                : Theme.of(context).colorScheme.primary;
         return ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -128,8 +138,25 @@ class SettingsScreen extends StatelessWidget {
                   ListTile(
                     leading: const Icon(Icons.offline_pin_rounded),
                     title: const Text('离线缓存管理'),
-                    subtitle: Text(
-                      '已缓存 ${offlineCache.cachedCount} 首 · 已用 $usedMB MB / 配额 ${config.cacheQuotaMB} MB',
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const SizedBox(height: 4),
+                        Text(
+                          '已缓存 ${offlineCache.cachedCount} 首 · 已用 $usedMB MB / 配额 ${config.cacheQuotaMB} MB ($quotaPct%)',
+                        ),
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: LinearProgressIndicator(
+                            value: quotaRatio,
+                            minHeight: 6,
+                            color: meterColor,
+                            backgroundColor:
+                                Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.1),
+                          ),
+                        ),
+                      ],
                     ),
                     trailing: TextButton(
                       onPressed: () async {
