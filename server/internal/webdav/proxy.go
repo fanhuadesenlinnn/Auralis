@@ -181,6 +181,8 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 
 	var tracks []model.Track
 	now := time.Now()
+	albumMode := model.NormalizeAlbumMode(src.AlbumMode)
+	filenamePattern := model.NormalizeFilenamePattern(src.FilenamePattern)
 	for dirURL, entries := range dirEntries {
 		folderCover := ""
 		lrcByStem := make(map[string]string)
@@ -215,16 +217,63 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 			}
 			stemRaw := strings.TrimSuffix(e.Name, path.Ext(e.Name))
 			stemLower := strings.ToLower(stemRaw)
-			title, artist, trackNum := scanner.ParseFilename(stemRaw)
-			albumName, folderArtist := inferFromWebDAVDir(baseURL, dirURL)
-			if artist == "" {
+			title, artist, trackNum := scanner.ParseFilenameWithPattern(stemRaw, filenamePattern)
+			folderAlbum, folderArtist := inferFromWebDAVDir(baseURL, dirURL)
+			relDir := webDAVRelDir(baseURL, dirURL)
+			albumName := folderAlbum
+			if artist == "" && albumMode != model.AlbumModeFolder {
 				artist = folderArtist
+			}
+
+			year := 0
+			genre := ""
+			discNum := 0
+			duration := 0
+			bitRate := 0
+			rgTrack := 0.0
+			rgAlbum := 0.0
+			embeddedCover := false
+			if meta, ok := c.FetchHeadMeta(ctx, e.URL, src, ext, e.Size); ok {
+				if meta.Title != "" {
+					title = meta.Title
+				}
+				if meta.Artist != "" {
+					artist = meta.Artist
+				}
+				if albumMode != model.AlbumModeFolder && meta.Album != "" {
+					albumName = meta.Album
+				}
+				if meta.Year > 0 {
+					year = meta.Year
+				}
+				if meta.Genre != "" {
+					genre = meta.Genre
+				}
+				if meta.Track > 0 {
+					trackNum = meta.Track
+				}
+				if meta.Disc > 0 {
+					discNum = meta.Disc
+				}
+				if meta.Duration > 0 {
+					duration = meta.Duration
+				}
+				if meta.BitRate > 0 {
+					bitRate = meta.BitRate
+				}
+				rgTrack = meta.ReplayGainTrack
+				rgAlbum = meta.ReplayGainAlbum
+				embeddedCover = meta.HasEmbeddedArt
+			}
+
+			if albumMode == model.AlbumModeFolder {
+				albumName = folderAlbum
+			}
+			if title == "" {
+				title = stemRaw
 			}
 			if artist == "" {
 				artist = "Unknown Artist"
-			}
-			if albumName == "" {
-				albumName = "Singles"
 			}
 
 			coverURL := imgByStem[stemLower]
@@ -238,29 +287,44 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 				mod = now
 			}
 			artistID := scanner.StableID("ar", strings.ToLower(artist))
-			albumID := scanner.StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(albumName))
+			albumID := ""
+			if albumName != "" {
+				if albumMode == model.AlbumModeFolder && relDir != "" {
+					albumID = scanner.StableID("al", src.ID+"|"+relDir)
+				} else {
+					albumID = scanner.StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(albumName))
+				}
+			}
 			trackID := scanner.StableID("tr", src.ID+"|"+e.URL)
 
 			tracks = append(tracks, model.Track{
-				ID:          trackID,
-				Title:       title,
-				Artist:      artist,
-				ArtistID:    artistID,
-				Album:       albumName,
-				AlbumID:     albumID,
-				TrackNumber: trackNum,
-				Size:        e.Size,
-				Suffix:      strings.TrimPrefix(ext, "."),
-				ContentType: ct,
-				SourceID:    src.ID,
-				SourceType:  model.SourceWebDAV,
-				Location:    e.URL,
-				CoverPath:   coverURL,
-				HasCover:    coverURL != "",
-				LyricsPath:  lyricsURL,
-				HasLyrics:   lyricsURL != "",
-				AddedAt:     now,
-				ModifiedAt:  mod,
+				ID:              trackID,
+				Title:           title,
+				Artist:          artist,
+				ArtistID:        artistID,
+				Album:           albumName,
+				AlbumID:         albumID,
+				Genre:           genre,
+				Year:            year,
+				TrackNumber:     trackNum,
+				DiscNumber:      discNum,
+				Duration:        duration,
+				Size:            e.Size,
+				BitRate:         bitRate,
+				Suffix:          strings.TrimPrefix(ext, "."),
+				ContentType:     ct,
+				SourceID:        src.ID,
+				SourceType:      model.SourceWebDAV,
+				Location:        e.URL,
+				CoverPath:       coverURL,
+				EmbeddedCover:   embeddedCover,
+				HasCover:        coverURL != "" || embeddedCover,
+				LyricsPath:      lyricsURL,
+				HasLyrics:       lyricsURL != "",
+				ReplayGainTrack: rgTrack,
+				ReplayGainAlbum: rgAlbum,
+				AddedAt:         now,
+				ModifiedAt:      mod,
 			})
 		}
 	}
@@ -383,6 +447,156 @@ func (c *Client) FetchText(ctx context.Context, targetURL string, src model.Sour
 	return string(data), nil
 }
 
+const maxHeadMetaBytes = 262144
+
+// FetchHeadMeta fetches the first 256 KiB of a WebDAV audio file via HTTP Range
+// and attempts to parse embedded FLAC/ID3v2/MP4 metadata tags.
+func (c *Client) FetchHeadMeta(ctx context.Context, targetURL string, src model.Source, ext string, totalSize int64) (scanner.AudioMeta, bool) {
+	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return scanner.AudioMeta{}, false
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxHeadMetaBytes-1))
+	if src.Username != "" || src.Password != "" {
+		req.SetBasicAuth(src.Username, src.Password)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return scanner.AudioMeta{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return scanner.AudioMeta{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHeadMetaBytes))
+	if err != nil && len(data) == 0 {
+		return scanner.AudioMeta{}, false
+	}
+	return scanner.ParseAudioMetaFromBytes(ext, data, totalSize)
+}
+
+// ListSubDirs returns sorted immediate non-hidden subdirectory names under src.URL.
+func (c *Client) ListSubDirs(ctx context.Context, src model.Source) ([]string, error) {
+	if err := ValidateURL(src.URL); err != nil {
+		return nil, err
+	}
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	entries, err := c.propfind(tctx, strings.TrimRight(src.URL, "/")+"/", src.Username, src.Password)
+	if err != nil {
+		return nil, err
+	}
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir && e.Name != "" && !strings.HasPrefix(e.Name, ".") {
+			dirs = append(dirs, e.Name)
+		}
+	}
+	sort.Strings(dirs)
+	return dirs, nil
+}
+
+// JoinURL safely appends relative path segments (percent-encoded) onto a base WebDAV URL.
+func JoinURL(baseURL string, relParts ...string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return "", err
+	}
+	basePath := strings.TrimRight(u.EscapedPath(), "/")
+	var b strings.Builder
+	b.WriteString(basePath)
+	for _, p := range relParts {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." || p == ".." {
+			continue
+		}
+		b.WriteByte('/')
+		b.WriteString(url.PathEscape(p))
+	}
+	out := *u
+	out.RawPath = b.String()
+	decoded, err := url.PathUnescape(out.RawPath)
+	if err != nil {
+		decoded = out.RawPath
+	}
+	out.Path = decoded
+	return out.String(), nil
+}
+
+// EnsureDir creates each missing directory segment under src.URL using WebDAV MKCOL.
+func (c *Client) EnsureDir(ctx context.Context, src model.Source, relParts []string) error {
+	if len(relParts) == 0 {
+		return nil
+	}
+	if err := ValidateURL(src.URL); err != nil {
+		return err
+	}
+	var cur []string
+	for _, part := range relParts {
+		part = strings.TrimSpace(part)
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		cur = append(cur, part)
+		dirURL, err := JoinURL(src.URL, cur...)
+		if err != nil {
+			return err
+		}
+		dirURL = strings.TrimRight(dirURL, "/") + "/"
+		tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		req, err := http.NewRequestWithContext(tctx, "MKCOL", dirURL, nil)
+		if err != nil {
+			cancel()
+			return err
+		}
+		if src.Username != "" || src.Password != "" {
+			req.SetBasicAuth(src.Username, src.Password)
+		}
+		resp, err := c.HTTPClient.Do(req)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("MKCOL %s: %w", dirURL, err)
+		}
+		_ = resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusCreated, http.StatusOK, http.StatusNoContent,
+			http.StatusMethodNotAllowed, http.StatusMovedPermanently, http.StatusFound:
+			// Created or already exists
+		default:
+			return fmt.Errorf("MKCOL %s returned status %d", dirURL, resp.StatusCode)
+		}
+	}
+	return nil
+}
+
+// PutFile uploads a file to WebDAV via HTTP PUT.
+func (c *Client) PutFile(ctx context.Context, targetURL string, src model.Source, body io.Reader, size int64, contentType string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, body)
+	if err != nil {
+		return err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if src.Username != "" || src.Password != "" {
+		req.SetBasicAuth(src.Username, src.Password)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("PUT %s returned status %d", targetURL, resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *Client) propfind(ctx context.Context, targetURL, user, pass string) ([]Entry, error) {
 	req, err := http.NewRequestWithContext(ctx, "PROPFIND", targetURL, bytes.NewBufferString(propfindBody))
 	if err != nil {
@@ -458,13 +672,29 @@ func (c *Client) propfind(ctx context.Context, targetURL, user, pass string) ([]
 	return entries, nil
 }
 
-func inferFromWebDAVDir(baseURL, dirURL string) (album, artist string) {
+func webDAVRelDir(baseURL, dirURL string) string {
 	bu, err1 := url.Parse(baseURL)
 	du, err2 := url.Parse(dirURL)
 	if err1 != nil || err2 != nil {
-		return "", ""
+		return ""
 	}
-	rel := strings.Trim(strings.TrimPrefix(du.Path, bu.Path), "/")
+	bp := bu.Path
+	dp := du.Path
+	if d, err := url.PathUnescape(bu.EscapedPath()); err == nil {
+		bp = d
+	}
+	if d, err := url.PathUnescape(du.EscapedPath()); err == nil {
+		dp = d
+	}
+	rel := strings.Trim(strings.TrimPrefix(dp, bp), "/")
+	if rel == "." {
+		return ""
+	}
+	return rel
+}
+
+func inferFromWebDAVDir(baseURL, dirURL string) (album, artist string) {
+	rel := webDAVRelDir(baseURL, dirURL)
 	if rel == "" {
 		return "", ""
 	}

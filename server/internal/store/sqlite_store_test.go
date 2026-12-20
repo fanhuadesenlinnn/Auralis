@@ -79,6 +79,79 @@ func TestSQLiteStoreFullLifecycleAndMigration(t *testing.T) {
 	}
 }
 
+func TestStoreLooseTracksAndCompilationAlbumAndMeta(t *testing.T) {
+	sq, err := NewSQLiteStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sq.Close()
+	js, err := NewJSONStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer js.Close()
+
+	for _, tc := range []struct {
+		name string
+		st   Store
+	}{{"sqlite", sq}, {"json", js}} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved, err := tc.st.SaveSource(model.Source{
+				ID:              "src-meta",
+				Name:            "DAV",
+				Type:            model.SourceWebDAV,
+				URL:             "http://example.invalid/dav",
+				Enabled:         true,
+				AlbumMode:       model.AlbumModeFolder,
+				FilenamePattern: model.FilenameTitleArtist,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.AlbumMode != model.AlbumModeFolder || saved.FilenamePattern != model.FilenameTitleArtist {
+				t.Fatalf("source opts lost: %+v", saved)
+			}
+			if err := tc.st.ReplaceSourceTracks(saved.ID, []model.Track{
+				{ID: "t1", Title: "好日子", Artist: "宋祖英", ArtistID: "ar-1", Album: "", AlbumID: "", SourceID: saved.ID, SourceType: model.SourceWebDAV, Location: "http://x/1"},
+				{ID: "t2", Title: "逝去日子", Artist: "BEYOND", ArtistID: "ar-2", Album: "华语经典", AlbumID: "al-comp", SourceID: saved.ID, SourceType: model.SourceWebDAV, Location: "http://x/2"},
+				{ID: "t3", Title: "伤心太平洋", Artist: "任贤齐", ArtistID: "ar-3", Album: "华语经典", AlbumID: "al-comp", SourceID: saved.ID, SourceType: model.SourceWebDAV, Location: "http://x/3"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			albums := tc.st.ListAlbums("", "", "name")
+			if len(albums) != 1 {
+				t.Fatalf("albums = %d, want 1 (loose track excluded)", len(albums))
+			}
+			if albums[0].Artist != "Various Artists" || albums[0].ArtistID != "" || albums[0].TrackCount != 2 {
+				t.Fatalf("compilation album = %+v", albums[0])
+			}
+			alDetail, _, err := tc.st.GetAlbum("al-comp")
+			if err != nil || alDetail.Artist != "Various Artists" || alDetail.ArtistID != "" {
+				t.Fatalf("GetAlbum compilation = %+v err=%v", alDetail, err)
+			}
+			tracks, alCount, arCount, _ := tc.st.Counts()
+			if tracks != 3 || alCount != 1 || arCount != 3 {
+				t.Fatalf("Counts = (%d, %d, %d), want (3, 1, 3)", tracks, alCount, arCount)
+			}
+			artists := tc.st.ListArtists("")
+			for _, ar := range artists {
+				if ar.Name == "宋祖英" && ar.AlbumCount != 0 {
+					t.Errorf("loose-only artist AlbumCount = %d, want 0", ar.AlbumCount)
+				}
+			}
+			if _, ok := tc.st.GetMeta("defaultSourcesSeeded"); ok {
+				t.Fatal("meta should not exist initially")
+			}
+			if err := tc.st.SetMeta("defaultSourcesSeeded", "1"); err != nil {
+				t.Fatal(err)
+			}
+			if v, ok := tc.st.GetMeta("defaultSourcesSeeded"); !ok || v != "1" {
+				t.Fatalf("GetMeta = (%q, %v), want (\"1\", true)", v, ok)
+			}
+		})
+	}
+}
+
 func BenchmarkSQLiteStoreSearch50k(b *testing.B) {
 	dir := b.TempDir()
 	sq, err := NewSQLiteStore(dir)

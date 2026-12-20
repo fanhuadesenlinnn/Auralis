@@ -225,6 +225,8 @@ const els = {
   stageLyrics: $('stageLyrics'),
   stageQueue: $('stageQueue'),
   viewTitle: $('viewTitle'),
+  topbarCompactTitle: $('topbarCompactTitle'),
+  pageLargeHeader: $('pageLargeHeader'),
   viewContainer: $('viewContainer'),
   sidebarPlaylists: $('sidebarPlaylists'),
   globalSearch: $('globalSearch'),
@@ -382,10 +384,12 @@ function renderPlayerSubLinks(track) {
   const artistHtml = track.artistId
     ? `<button class="meta-link" data-jump-artist="${escapeHtml(track.artistId)}" type="button">${escapeHtml(track.artist)}</button>`
     : escapeHtml(track.artist);
-  const albumHtml = track.albumId
-    ? `<button class="meta-link" data-jump-album="${escapeHtml(track.albumId)}" type="button">${escapeHtml(track.album)}</button>`
-    : escapeHtml(track.album);
-  els.playerArtist.innerHTML = `${artistHtml} · ${albumHtml}`;
+  const albumPart = track.album
+    ? (track.albumId
+        ? `<button class="meta-link" data-jump-album="${escapeHtml(track.albumId)}" type="button">${escapeHtml(track.album)}</button>`
+        : escapeHtml(track.album))
+    : '';
+  els.playerArtist.innerHTML = albumPart ? `${artistHtml} · ${albumPart}` : artistHtml;
   els.playerArtist.querySelector('[data-jump-artist]')?.addEventListener('click', (e) => {
     navigate('artist', { id: e.currentTarget.dataset.jumpArtist });
   });
@@ -1128,9 +1132,9 @@ async function downloadLxTrack({ track, streamUrl = '', actualQ = '', token = ''
         showToast(`已保存到「${res.sourceName || chosen.name}」：${res.relativePath}${lrcNote}（${lxQualityLabel(res.quality || actualQ)}）`, 'success');
         return true;
       }
-      showToast('未检测到可写本地目录，已改用浏览器下载（可在设置中配置可写目录）', 'info');
+      showToast('未检测到可写曲库目录或 WebDAV，已改用浏览器下载（可在设置中配置）', 'info');
     } catch (err) {
-      showToast(`保存到本地曲库失败（${err.message}），已改用浏览器下载`, 'error');
+      showToast(`保存到曲库失败（${err.message}），已改用浏览器下载`, 'error');
     }
   }
   if (!streamUrl) {
@@ -1221,9 +1225,11 @@ function renderNowPlaying() {
   const artistHtml = cur.artistId
     ? `<button class="meta-link" data-jump-artist="${escapeHtml(cur.artistId)}" type="button">${escapeHtml(cur.artist)}</button>`
     : escapeHtml(cur.artist);
-  const albumHtml = cur.albumId
-    ? `<button class="meta-link" data-jump-album="${escapeHtml(cur.albumId)}" type="button">${escapeHtml(cur.album)}</button>`
-    : escapeHtml(cur.album);
+  const albumHtml = cur.album
+    ? (cur.albumId
+        ? `<button class="meta-link" data-jump-album="${escapeHtml(cur.albumId)}" type="button">${escapeHtml(cur.album)}</button>`
+        : escapeHtml(cur.album))
+    : '';
   const qInfo = describeActiveQuality(cur);
   const isCached = offline.isCached(cur.id);
   const dlTitle = cur.sourceType === 'lx'
@@ -1242,7 +1248,7 @@ function renderNowPlaying() {
     <div class="now-header-row">
       <div style="min-width:0">
         <h3 class="now-title">${escapeHtml(cur.title)}</h3>
-        <p class="now-sub">${artistHtml} · ${albumHtml}</p>
+        <p class="now-sub">${albumHtml ? `${artistHtml} · ${albumHtml}` : artistHtml}</p>
       </div>
       <div style="display:flex;gap:4px;flex-shrink:0">
         <button class="icon-btn" id="nowDownloadBtn" title="${escapeHtml(dlTitle)}" type="button">↓</button>
@@ -1769,7 +1775,7 @@ function renderQueue(queue, currentIndex) {
              <img class="queue-thumb" src="${cur.cover || api.coverUrl(cur.id)}" alt="" loading="lazy" />
              <div class="queue-meta">
                <div class="queue-title">${escapeHtml(cur.title)}</div>
-               <div class="queue-sub">${escapeHtml(cur.artist)} · ${escapeHtml(cur.album)}</div>
+               <div class="queue-sub">${escapeHtml(cur.artist)}${cur.album ? ` · ${escapeHtml(cur.album)}` : ''}</div>
              </div>
              <span class="eq-bars" style="display:inline-flex;flex-shrink:0" aria-hidden="true"><span></span><span></span><span></span></span>
            </div>`
@@ -1790,7 +1796,7 @@ function renderQueue(queue, currentIndex) {
                 <img class="queue-thumb" src="${tr.cover || api.coverUrl(tr.id)}" alt="" loading="lazy" />
                 <div class="queue-meta">
                   <div class="queue-title">${escapeHtml(tr.title)}</div>
-                  <div class="queue-sub">${escapeHtml(tr.artist)} · ${escapeHtml(tr.album)}</div>
+                  <div class="queue-sub">${escapeHtml(tr.artist)}${tr.album ? ` · ${escapeHtml(tr.album)}` : ''}</div>
                 </div>
                 <button class="queue-remove-btn" data-remove-q="${absIdx}" title="移出队列" type="button">✕</button>
               </div>`;
@@ -2051,7 +2057,7 @@ function renderStageQueue() {
           <img class="queue-thumb" src="${tr.cover || api.coverUrl(tr.id)}" alt="" loading="lazy" />
           <div class="queue-meta">
             <div class="queue-title" style="color:#fff">${escapeHtml(tr.title)}</div>
-            <div class="queue-sub" style="color:rgba(255,255,255,0.68)">${escapeHtml(tr.artist)} · ${escapeHtml(tr.album)}</div>
+            <div class="queue-sub" style="color:rgba(255,255,255,0.68)">${escapeHtml(tr.artist)}${tr.album ? ` · ${escapeHtml(tr.album)}` : ''}</div>
           </div>
           ${idx === curIdx
             ? `<span class="badge badge-accent">播放中</span>`
@@ -2091,10 +2097,12 @@ function renderStage() {
   const artistHtml = cur.artistId
     ? `<button class="meta-link" data-stage-artist="${escapeHtml(cur.artistId)}" type="button">${escapeHtml(cur.artist)}</button>`
     : escapeHtml(cur.artist);
-  const albumHtml = cur.albumId
-    ? `<button class="meta-link" data-stage-album="${escapeHtml(cur.albumId)}" type="button">${escapeHtml(cur.album)}</button>`
-    : escapeHtml(cur.album);
-  els.stageSub.innerHTML = `${artistHtml} · ${albumHtml}`;
+  const albumHtml = cur.album
+    ? (cur.albumId
+        ? `<button class="meta-link" data-stage-album="${escapeHtml(cur.albumId)}" type="button">${escapeHtml(cur.album)}</button>`
+        : escapeHtml(cur.album))
+    : '';
+  els.stageSub.innerHTML = albumHtml ? `${artistHtml} · ${albumHtml}` : artistHtml;
   els.stageSub.querySelector('[data-stage-artist]')?.addEventListener('click', (e) => {
     const id = e.currentTarget.dataset.stageArtist;
     closeStage();
@@ -2256,7 +2264,7 @@ async function renderCmdPalette(rawQuery) {
       items.push({ kind: 'artist', title: ar.name, sub: `艺人 · ${ar.albumCount} 张专辑 · ${ar.trackCount} 首`, cover: api.coverUrl(ar.coverId || ar.id), round: true, data: ar });
     }
     for (const tr of (res.tracks || []).slice(0, 6)) {
-      items.push({ kind: 'track', title: tr.title, sub: `歌曲 · ${tr.artist} · ${tr.album}`, cover: api.coverUrl(tr.id), data: tr });
+      items.push({ kind: 'track', title: tr.title, sub: `歌曲 · ${tr.artist}${tr.album ? ` · ${tr.album}` : ''}`, cover: api.coverUrl(tr.id), data: tr });
     }
     for (const al of (res.albums || []).slice(0, 4)) {
       items.push({ kind: 'album', title: al.name, sub: `专辑 · ${al.artist}`, cover: api.coverUrl(al.coverId || al.id), data: al });
@@ -2702,7 +2710,7 @@ async function navigate(view, params = {}, opts = {}) {
   if (state.navSeq !== myNavSeq) return;
   if (els.mainScroll) {
     els.mainScroll.scrollTop = opts.fromHistory ? (opts.scrollTop || 0) : 0;
-    els.topbar?.classList.toggle('scrolled', els.mainScroll.scrollTop > 24);
+    updateStickyTopbar(els.mainScroll.scrollTop);
   }
 }
 
@@ -2742,8 +2750,21 @@ function setOfflineMode(flag, { silent = false } = {}) {
   }
 }
 
+function setViewTitle(text, opts = {}) {
+  if (els.viewTitle) els.viewTitle.textContent = text;
+  if (els.topbarCompactTitle) els.topbarCompactTitle.textContent = text;
+  if (els.pageLargeHeader) els.pageLargeHeader.classList.toggle('hidden', Boolean(opts.hideLarge));
+  updateStickyTopbar(els.mainScroll?.scrollTop || 0);
+}
+
+function updateStickyTopbar(scrollTop = 0) {
+  const hideLarge = Boolean(els.pageLargeHeader?.classList.contains('hidden'));
+  const threshold = hideLarge ? 120 : 40;
+  els.topbar?.classList.toggle('scrolled', scrollTop > threshold);
+}
+
 async function renderOfflineLibrary(opts = {}) {
-  els.viewTitle.textContent = '离线曲库';
+  setViewTitle('离线曲库');
   applyAmbientColor(defaultAccentRGB());
   const cached = offline.listCached();
   const tracks = cached.map((item) => offline.toTrack(item)).filter(Boolean);
@@ -2838,7 +2859,7 @@ async function tryReconnectServer() {
 
 async function renderHome() {
   const seq = state.navSeq;
-  els.viewTitle.textContent = getTimeGreeting();
+  setViewTitle(getTimeGreeting());
   const [albumsRes, tracksRes, smartRes, starredRes] = await Promise.all([
     api.albums({ sort: 'newest' }),
     api.tracks({ sort: 'newest', limit: 12 }),
@@ -3219,7 +3240,7 @@ async function renderSmartPlaylistDetail(id) {
   const tracks = sp.tracks || [];
   const cover = tracks[0] ? api.coverUrl(tracks[0].id) : '/icons/icon.svg';
   applyAmbientFromCover(cover);
-  els.viewTitle.textContent = sp.name;
+  setViewTitle(sp.name);
   els.viewContainer.innerHTML = `
     <div class="detail-hero">
       <img src="${cover}" alt="" class="detail-cover" />
@@ -3242,7 +3263,7 @@ async function renderSmartPlaylistDetail(id) {
 
 async function renderAlbums() {
   const seq = state.navSeq;
-  els.viewTitle.textContent = '专辑';
+  setViewTitle('专辑');
   applyAmbientColor(defaultAccentRGB());
   const res = await api.albums({ sort: 'name' });
   if (state.navSeq !== seq) return;
@@ -3301,7 +3322,7 @@ async function renderAlbumDetail(id) {
   const tracks = res.tracks || [];
   const cover = api.coverUrl(album.coverId || album.id);
   applyAmbientFromCover(cover);
-  els.viewTitle.textContent = album.name;
+  setViewTitle(album.name, { hideLarge: true });
   const artistLink = album.artistId
     ? `<button class="meta-link" id="albumHeroArtistBtn" type="button">${escapeHtml(album.artist)}</button>`
     : escapeHtml(album.artist);
@@ -3338,7 +3359,7 @@ async function renderAlbumDetail(id) {
 
 async function renderArtists() {
   const seq = state.navSeq;
-  els.viewTitle.textContent = '艺人';
+  setViewTitle('艺人');
   applyAmbientColor(defaultAccentRGB());
   const res = await api.artists();
   if (state.navSeq !== seq) return;
@@ -3422,7 +3443,7 @@ async function renderArtistDetail(id) {
   const tracks = res.tracks || [];
   const cover = api.coverUrl(artist.coverId || artist.id);
   applyAmbientFromCover(cover);
-  els.viewTitle.textContent = artist.name;
+  setViewTitle(artist.name, { hideLarge: true });
   const totalSec = tracks.reduce((s, t) => s + (Number(t.duration) || 0), 0);
   const durStr = formatTotalDuration(totalSec);
   els.viewContainer.innerHTML = `
@@ -3463,7 +3484,7 @@ let tracksScrollObserver = null;
 
 async function renderTracks(append = false) {
   const seq = state.navSeq;
-  els.viewTitle.textContent = '歌曲';
+  setViewTitle('歌曲');
   if (!append) applyAmbientColor(defaultAccentRGB());
   if (tracksScrollObserver) {
     tracksScrollObserver.disconnect();
@@ -3529,7 +3550,7 @@ async function renderTracks(append = false) {
 
 async function renderPlaylistsView() {
   const seq = state.navSeq;
-  els.viewTitle.textContent = '播放列表';
+  setViewTitle('播放列表');
   applyAmbientColor(defaultAccentRGB());
   await refreshSidebarPlaylists();
   if (state.navSeq !== seq) return;
@@ -3586,7 +3607,7 @@ async function renderPlaylistDetail(id, opts = {}) {
   const tracks = res.tracks || [];
   const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg';
   applyAmbientFromCover(cover);
-  els.viewTitle.textContent = playlist.name;
+  setViewTitle(playlist.name, { hideLarge: true });
   const totalSec = tracks.reduce((s, t) => s + (Number(t.duration) || 0), 0);
   const durStr = formatTotalDuration(totalSec);
   setViewHtml(`
@@ -3678,7 +3699,7 @@ async function renderSearch(q, opts = {}) {
   }
   if (els.globalSearch && els.globalSearch.value !== query) els.globalSearch.value = query;
   if (els.mobileSearchInput && els.mobileSearchInput.value !== query) els.mobileSearchInput.value = query;
-  els.viewTitle.textContent = query ? `搜索：${query}` : genre ? `浏览：${genre}` : lossless ? '无损精选' : '搜索与浏览';
+  setViewTitle(query ? `搜索：${query}` : genre ? `浏览：${genre}` : lossless ? '无损精选' : '搜索与浏览');
   applyAmbientColor(defaultAccentRGB());
 
   let data;
@@ -3948,7 +3969,7 @@ async function renderSearch(q, opts = {}) {
                 <img class="queue-thumb" src="${api.coverUrl(tr.id)}" alt="" loading="lazy" />
                 <div class="queue-meta">
                   <div class="queue-title">${highlightQuery(tr.title, query)}</div>
-                  <div class="queue-sub">${highlightQuery(tr.artist, query)} · ${highlightQuery(tr.album, query)}</div>
+                  <div class="queue-sub">${highlightQuery(tr.artist, query)}${tr.album ? ` · ${highlightQuery(tr.album, query)}` : ''}</div>
                 </div>
                 <div class="top-song-actions">
                   <button class="btn btn-ghost" data-top-next="${i}" type="button" title="下一首播放">下一首</button>
@@ -4004,7 +4025,7 @@ async function renderSearch(q, opts = {}) {
             <img class="queue-thumb" src="${api.coverUrl(lm.track.id)}" alt="" loading="lazy" />
             <div class="queue-meta">
               <div class="queue-title">${highlightQuery(lm.track.title, query)}</div>
-              <div class="queue-sub">${escapeHtml(lm.track.artist)} · ${escapeHtml(lm.track.album)}</div>
+              <div class="queue-sub">${escapeHtml(lm.track.artist)}${lm.track.album ? ` · ${escapeHtml(lm.track.album)}` : ''}</div>
               <div class="lyric-match-snippet">“${highlightQuery(lm.snippet, query)}”</div>
             </div>
             <span class="badge">播放</span>
@@ -4246,7 +4267,7 @@ function renderConnectPanel() {
 
 async function renderSettings(opts = {}) {
   const seq = state.navSeq;
-  els.viewTitle.textContent = '媒体库与设置';
+  setViewTitle('媒体库与设置');
   applyAmbientColor(defaultAccentRGB());
   const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes] = await Promise.all([
     api.sources(),
@@ -4308,7 +4329,7 @@ async function renderSettings(opts = {}) {
         <div class="media-dir-head">
           <div>
             <h3 style="margin:0 0 4px">媒体目录</h3>
-            <p class="panel-desc" style="margin:0">统一管理本地文件夹与 WebDAV 远程目录；可写的本地文件夹会自动作为下载保存候选。</p>
+            <p class="panel-desc" style="margin:0">统一管理本地文件夹与 WebDAV 远程目录；可写本地目录与 WebDAV 均支持作为下载保存目标。</p>
           </div>
           <div class="media-dir-head-actions">
             <button class="btn btn-primary btn-sm" id="openAddLocalModalBtn" type="button">+ 本地文件夹</button>
@@ -4322,14 +4343,19 @@ async function renderSettings(opts = {}) {
             const dlInfo = !isWebdav ? dlTargetById.get(src.id) : null;
             const isEnabled = src.enabled !== false;
             const roTip = '环境变量挂载的默认目录不可在界面修改或删除';
+            const albumModeLabel = src.albumMode === 'folder' ? '按文件夹' : '按标签';
+            const fnLabel = src.filenamePattern === 'artist-title' ? '歌手-歌名' : '歌名-歌手';
             return `
             <div class="source-item ${!isEnabled ? 'is-disabled' : ''}">
               <div class="source-main">
                 <div class="source-name">
                   <span>${escapeHtml(src.name)}</span>
                   <span class="badge ${isWebdav ? 'badge-accent' : ''}">${isWebdav ? 'WebDAV' : '本地'}</span>
+                  <span class="badge badge-muted">${albumModeLabel}</span>
+                  <span class="badge badge-muted">${fnLabel}</span>
                   ${!isWebdav && dlInfo ? (dlInfo.writable ? '<span class="badge badge-ok">可写</span>' : '<span class="badge badge-warn">只读</span>') : ''}
-                  ${src.readOnly ? '<span class="badge badge-muted" title="通过环境变量挂载">默认挂载</span>' : ''}
+                  ${isWebdav && isEnabled ? '<span class="badge badge-ok">支持写入</span>' : ''}
+                  ${src.readOnly ? '<span class="badge badge-muted" title="只读保护目录">只读保护</span>' : ''}
                   ${!isEnabled ? '<span class="badge badge-muted">已停用</span>' : ''}
                 </div>
                 <div class="source-meta">
@@ -4509,7 +4535,7 @@ async function renderSettings(opts = {}) {
               <div class="field">
                 <label>保存目录</label>
                 <select id="settingDlSourceId">
-                  ${dlTargets.map((t) => `<option value="${escapeHtml(t.id)}" ${selectedTarget && t.id === selectedTarget.id ? 'selected' : ''} ${!t.writable ? 'disabled' : ''}>${escapeHtml(t.name)}（${escapeHtml(t.path)}）${t.writable ? ' · 可写' : ' · 只读'}</option>`).join('')}
+                  ${dlTargets.map((t) => `<option value="${escapeHtml(t.id)}" ${selectedTarget && t.id === selectedTarget.id ? 'selected' : ''} ${!t.writable ? 'disabled' : ''}>[${t.type === 'webdav' ? 'WebDAV' : '本地'}] ${escapeHtml(t.name)}（${escapeHtml(t.path)}）${t.writable ? ' · 可写' : ' · 只读'}</option>`).join('')}
                 </select>
               </div>
               <div class="field">
@@ -4532,9 +4558,9 @@ async function renderSettings(opts = {}) {
                 同时保存同名 .lrc 歌词到歌曲同目录
               </label>
             </div>
-            <div class="dl-dest-preview" id="dlDestPreview">保存路径预览：<code>${escapeHtml(`${previewTargetPath}${previewSub}${previewOrg}/艺人 - 歌曲名.flac`)}</code>${dlDest.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : ''}</div>
+            <div class="dl-dest-preview" id="dlDestPreview">保存路径预览：<code>${escapeHtml(`${previewTargetPath}${previewSub}${previewOrg}/${selectedTarget?.filenamePattern === 'artist-title' ? '艺人 - 歌曲名' : '歌曲名 - 艺人'}.flac`)}</code>${dlDest.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : ''}</div>
           ` : `
-            <div class="dl-dest-preview">当前未检测到可写的本地文件夹（例如 Docker 挂载了 <code>:ro</code> 只读目录）。可在「媒体目录」点击「+ 本地文件夹」新增可写目录，或移除 <code>:ro</code> 后刷新；当前下载将自动回退为浏览器下载。</div>
+            <div class="dl-dest-preview">当前未检测到可写的本地文件夹或已启用的 WebDAV 目录。可在「媒体目录」新增可写本地目录或 WebDAV；当前下载将自动回退为浏览器下载。</div>
           `}
         </div>
       </div>
@@ -4716,7 +4742,8 @@ async function renderSettings(opts = {}) {
     const org = cur.organizeByArtistAlbum !== false ? '/艺人/专辑' : '';
     const lrcHtml = cur.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : '';
     const previewEl = $('dlDestPreview');
-    if (previewEl) previewEl.innerHTML = `保存路径预览：<code>${escapeHtml(`${root}${sub}${org}/艺人 - 歌曲名.flac`)}</code>${lrcHtml}`;
+    const sampleName = t?.filenamePattern === 'artist-title' ? '艺人 - 歌曲名.flac' : '歌曲名 - 艺人.flac';
+    if (previewEl) previewEl.innerHTML = `保存路径预览：<code>${escapeHtml(`${root}${sub}${org}/${sampleName}`)}</code>${lrcHtml}`;
   };
   els.viewContainer.querySelectorAll('[data-dl-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -4793,6 +4820,20 @@ async function renderSettings(opts = {}) {
               <input name="path" required value="${escapeHtml(existing?.path || '')}" placeholder="例如：/music/downloads" />
             </div>
           `}
+          <div class="field">
+            <label>专辑归类方式</label>
+            <select name="albumMode">
+              <option value="tags" ${(existing?.albumMode || 'tags') === 'tags' ? 'selected' : ''}>按内嵌标签（标准专辑）</option>
+              <option value="folder" ${existing?.albumMode === 'folder' ? 'selected' : ''}>按文件夹（合集/歌单目录推荐）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>文件名解析与保存规则</label>
+            <select name="filenamePattern">
+              <option value="title-artist" ${(existing?.filenamePattern || 'title-artist') === 'title-artist' ? 'selected' : ''}>歌名 - 歌手</option>
+              <option value="artist-title" ${existing?.filenamePattern === 'artist-title' ? 'selected' : ''}>歌手 - 歌名</option>
+            </select>
+          </div>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
           <button class="btn btn-ghost" type="button" id="cancelSourceModalBtn">取消</button>
@@ -4804,7 +4845,11 @@ async function renderSettings(opts = {}) {
     $('sourceModalForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const payload = { name: String(fd.get('name') || '').trim() };
+      const payload = {
+        name: String(fd.get('name') || '').trim(),
+        albumMode: String(fd.get('albumMode') || 'tags'),
+        filenamePattern: String(fd.get('filenamePattern') || 'title-artist'),
+      };
       if (isWebdav) {
         payload.url = String(fd.get('url') || '').trim();
         payload.username = String(fd.get('username') || '').trim();
@@ -5016,9 +5061,11 @@ function buildTrackTableHTML(tracks, opts = {}) {
           const artistHtml = !unavailable && tr.artistId
             ? `<button class="meta-link" data-jump-artist="${escapeHtml(tr.artistId)}" type="button">${escapeHtml(tr.artist)}</button>`
             : escapeHtml(tr.artist);
-          const albumHtml = !unavailable && tr.albumId
-            ? `<button class="meta-link" data-jump-album="${escapeHtml(tr.albumId)}" type="button">${escapeHtml(tr.album)}</button>`
-            : escapeHtml(tr.album);
+          const albumHtml = tr.album
+            ? (!unavailable && tr.albumId
+                ? `<button class="meta-link" data-jump-album="${escapeHtml(tr.albumId)}" type="button">${escapeHtml(tr.album)}</button>`
+                : escapeHtml(tr.album))
+            : '<span style="color:var(--text-tertiary)">—</span>';
           let discHeader = '';
           if (opts.groupByDisc) {
             const discNo = Number(tr.discNumber) || 1;
@@ -5637,7 +5684,7 @@ function bindEvents() {
   els.mainScroll?.addEventListener('scroll', () => {
     closeContextMenu();
     const top = els.mainScroll.scrollTop;
-    els.topbar?.classList.toggle('scrolled', top > 24);
+    updateStickyTopbar(top);
     const showStickyPlay = Boolean(state.stickyPlayAction) && top > 180;
     els.stickyPlayBtn?.classList.toggle('hidden', !showStickyPlay);
   }, { passive: true });

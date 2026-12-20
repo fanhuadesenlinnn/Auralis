@@ -36,8 +36,19 @@ var coverPriority = []string{
 var lrcLineRe = regexp.MustCompile(`^((?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\])+)(.*)$`)
 var lrcTimeRe = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]`)
 
+// ScanOptions configures per-source album grouping and filename parsing behavior.
+type ScanOptions struct {
+	AlbumMode       string // "tags" (default) | "folder"
+	FilenamePattern string // "title-artist" (default) | "artist-title"
+}
+
 // ScanLocalDir recursively indexes supported audio files inside a local directory.
 func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
+	return ScanLocalDirWithOptions(sourceID, rootDir, ScanOptions{})
+}
+
+// ScanLocalDirWithOptions recursively indexes audio files using per-source options.
+func ScanLocalDirWithOptions(sourceID, rootDir string, opts ScanOptions) ([]model.Track, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
@@ -72,7 +83,7 @@ func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
 		if err != nil {
 			return nil
 		}
-		if tr, ok := scanLocalFileWithCache(sourceID, absRoot, p, fi, coverCache, now); ok {
+		if tr, ok := scanLocalFileWithCache(sourceID, absRoot, p, fi, coverCache, now, opts); ok {
 			tracks = append(tracks, tr)
 		}
 		return nil
@@ -95,6 +106,11 @@ func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
 
 // ScanLocalFile indexes a single local audio file inside rootDir for incremental library updates.
 func ScanLocalFile(sourceID, rootDir, filePath string) (model.Track, error) {
+	return ScanLocalFileWithOptions(sourceID, rootDir, filePath, ScanOptions{})
+}
+
+// ScanLocalFileWithOptions indexes a single local audio file using per-source options.
+func ScanLocalFileWithOptions(sourceID, rootDir, filePath string, opts ScanOptions) (model.Track, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return model.Track{}, err
@@ -110,14 +126,17 @@ func ScanLocalFile(sourceID, rootDir, filePath string) (model.Track, error) {
 	if fi.IsDir() {
 		return model.Track{}, os.ErrInvalid
 	}
-	tr, ok := scanLocalFileWithCache(sourceID, absRoot, absFile, fi, make(map[string]string), time.Now())
+	tr, ok := scanLocalFileWithCache(sourceID, absRoot, absFile, fi, make(map[string]string), time.Now(), opts)
 	if !ok {
 		return model.Track{}, os.ErrInvalid
 	}
 	return tr, nil
 }
 
-func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCache map[string]string, now time.Time) (model.Track, bool) {
+func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCache map[string]string, now time.Time, opts ScanOptions) (model.Track, bool) {
+	albumMode := model.NormalizeAlbumMode(opts.AlbumMode)
+	filenamePattern := model.NormalizeFilenamePattern(opts.FilenamePattern)
+
 	name := filepath.Base(p)
 	ext := strings.ToLower(filepath.Ext(name))
 	ct, ok := audioExts[ext]
@@ -137,10 +156,16 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 	}
 
 	dir := filepath.Dir(p)
+	relDir, _ := filepath.Rel(absRoot, dir)
+	relDirSlash := filepath.ToSlash(relDir)
+	if relDirSlash == "." || relDirSlash == "" {
+		relDirSlash = ""
+	}
 	stem := strings.TrimSuffix(name, filepath.Ext(name))
-	title, artist, trackNum := ParseFilename(stem)
-	album, dirArtist := inferFromPath(absRoot, dir)
-	if artist == "" {
+	title, artist, trackNum := ParseFilenameWithPattern(stem, filenamePattern)
+	folderAlbum, dirArtist := inferFromPath(absRoot, dir)
+	album := folderAlbum
+	if artist == "" && albumMode != model.AlbumModeFolder {
 		artist = dirArtist
 	}
 
@@ -159,7 +184,7 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 		if meta.Artist != "" {
 			artist = meta.Artist
 		}
-		if meta.Album != "" {
+		if albumMode != model.AlbumModeFolder && meta.Album != "" {
 			album = meta.Album
 		}
 		if meta.Year > 0 {
@@ -185,21 +210,28 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 		embeddedCover = meta.HasEmbeddedArt
 	}
 
+	if albumMode == model.AlbumModeFolder {
+		album = folderAlbum // empty for root-level files
+	}
 	if title == "" {
 		title = stem
 	}
 	if artist == "" {
 		artist = "Unknown Artist"
 	}
-	if album == "" {
-		album = "Singles"
-	}
 
 	coverPath := findSidecarCover(dir, stem, coverCache)
 	lyricsPath := findSidecarLyrics(dir, stem)
 
 	artistID := StableID("ar", strings.ToLower(artist))
-	albumID := StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(album))
+	albumID := ""
+	if album != "" {
+		if albumMode == model.AlbumModeFolder && relDirSlash != "" {
+			albumID = StableID("al", sourceID+"|"+relDirSlash)
+		} else {
+			albumID = StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(album))
+		}
+	}
 	trackID := StableID("tr", sourceID+"|"+filepath.ToSlash(rel))
 
 	return model.Track{
@@ -298,8 +330,15 @@ func inferFromPath(root, dir string) (album, artist string) {
 	return parts[len(parts)-1], parts[len(parts)-2]
 }
 
-// ParseFilename extracts track number, artist, and title from a filename stem.
+// ParseFilename extracts track number, artist, and title from a filename stem
+// using the legacy "artist - title" ordering.
 func ParseFilename(stem string) (title, artist string, trackNum int) {
+	return ParseFilenameWithPattern(stem, model.FilenameArtistTitle)
+}
+
+// ParseFilenameWithPattern extracts track number, title, and artist using the
+// specified pattern ("title-artist" or "artist-title").
+func ParseFilenameWithPattern(stem, pattern string) (title, artist string, trackNum int) {
 	s := strings.TrimSpace(stem)
 	// Strip leading track numbers like "01. ", "01 - ", "01_"
 	if len(s) >= 2 && s[0] >= '0' && s[0] <= '9' {
@@ -319,8 +358,15 @@ func ParseFilename(stem string) (title, artist string, trackNum int) {
 		}
 	}
 	if parts := strings.SplitN(s, " - ", 2); len(parts) == 2 {
-		artist = strings.TrimSpace(parts[0])
-		title = strings.TrimSpace(parts[1])
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+		if model.NormalizeFilenamePattern(pattern) == model.FilenameArtistTitle {
+			artist = left
+			title = right
+		} else {
+			title = left
+			artist = right
+		}
 	} else {
 		title = strings.TrimSpace(s)
 	}

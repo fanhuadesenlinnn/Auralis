@@ -310,7 +310,10 @@ func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
 		}
 		switch src.Type {
 		case model.SourceLocal:
-			tracks, err := scanner.ScanLocalDir(src.ID, src.Path)
+			tracks, err := scanner.ScanLocalDirWithOptions(src.ID, src.Path, scanner.ScanOptions{
+				AlbumMode:       src.AlbumMode,
+				FilenamePattern: src.FilenamePattern,
+			})
 			if err != nil {
 				errs = append(errs, fmt.Sprintf("%s: %v", src.Name, err))
 				continue
@@ -1082,13 +1085,15 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var req struct {
-			Name     string           `json:"name"`
-			Type     model.SourceType `json:"type"`
-			Path     string           `json:"path"`
-			URL      string           `json:"url"`
-			Username string           `json:"username"`
-			Password string           `json:"password"`
-			Enabled  *bool            `json:"enabled"`
+			Name            string           `json:"name"`
+			Type            model.SourceType `json:"type"`
+			Path            string           `json:"path"`
+			URL             string           `json:"url"`
+			Username        string           `json:"username"`
+			Password        string           `json:"password"`
+			Enabled         *bool            `json:"enabled"`
+			AlbumMode       string           `json:"albumMode"`
+			FilenamePattern string           `json:"filenamePattern"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
@@ -1120,13 +1125,15 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 			enabled = *req.Enabled
 		}
 		saved, err := s.Store.SaveSource(model.Source{
-			Name:     strings.TrimSpace(req.Name),
-			Type:     req.Type,
-			Path:     strings.TrimSpace(req.Path),
-			URL:      strings.TrimSpace(req.URL),
-			Username: strings.TrimSpace(req.Username),
-			Password: req.Password,
-			Enabled:  enabled,
+			Name:            strings.TrimSpace(req.Name),
+			Type:            req.Type,
+			Path:            strings.TrimSpace(req.Path),
+			URL:             strings.TrimSpace(req.URL),
+			Username:        strings.TrimSpace(req.Username),
+			Password:        req.Password,
+			Enabled:         enabled,
+			AlbumMode:       model.NormalizeAlbumMode(req.AlbumMode),
+			FilenamePattern: model.NormalizeFilenamePattern(req.FilenamePattern),
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1207,12 +1214,14 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			Name     string  `json:"name"`
-			Path     string  `json:"path"`
-			URL      string  `json:"url"`
-			Username *string `json:"username"`
-			Password *string `json:"password"`
-			Enabled  *bool   `json:"enabled"`
+			Name            string  `json:"name"`
+			Path            string  `json:"path"`
+			URL             string  `json:"url"`
+			Username        *string `json:"username"`
+			Password        *string `json:"password"`
+			Enabled         *bool   `json:"enabled"`
+			AlbumMode       *string `json:"albumMode"`
+			FilenamePattern *string `json:"filenamePattern"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
@@ -1239,6 +1248,12 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Enabled != nil {
 			existing.Enabled = *req.Enabled
+		}
+		if req.AlbumMode != nil {
+			existing.AlbumMode = model.NormalizeAlbumMode(*req.AlbumMode)
+		}
+		if req.FilenamePattern != nil {
+			existing.FilenamePattern = model.NormalizeFilenamePattern(*req.FilenamePattern)
 		}
 		saved, err := s.Store.SaveSource(existing)
 		if err != nil {
@@ -1450,12 +1465,15 @@ func (s *Server) handleConnectDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 type downloadTargetInfo struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Path     string   `json:"path"`
-	Writable bool     `json:"writable"`
-	ReadOnly bool     `json:"readOnly"`
-	SubDirs  []string `json:"subDirs"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Type            string   `json:"type"`
+	Path            string   `json:"path"`
+	AlbumMode       string   `json:"albumMode,omitempty"`
+	FilenamePattern string   `json:"filenamePattern,omitempty"`
+	Writable        bool     `json:"writable"`
+	ReadOnly        bool     `json:"readOnly"`
+	SubDirs         []string `json:"subDirs"`
 }
 
 func (s *Server) handleDownloadTargets(w http.ResponseWriter, r *http.Request) {
@@ -1466,27 +1484,51 @@ func (s *Server) handleDownloadTargets(w http.ResponseWriter, r *http.Request) {
 	sources := s.Store.ListSources()
 	targets := make([]downloadTargetInfo, 0)
 	for _, src := range sources {
-		if src.Type != model.SourceLocal || !src.Enabled || strings.TrimSpace(src.Path) == "" {
+		if !src.Enabled {
 			continue
 		}
-		writable := isDirWritable(src.Path)
-		subDirs := make([]string, 0)
-		if entries, err := os.ReadDir(src.Path); err == nil {
-			for _, e := range entries {
-				if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-					subDirs = append(subDirs, e.Name())
+		if src.Type == model.SourceLocal && strings.TrimSpace(src.Path) != "" {
+			writable := isDirWritable(src.Path)
+			subDirs := make([]string, 0)
+			if entries, err := os.ReadDir(src.Path); err == nil {
+				for _, e := range entries {
+					if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+						subDirs = append(subDirs, e.Name())
+					}
 				}
+				sort.Strings(subDirs)
 			}
-			sort.Strings(subDirs)
+			targets = append(targets, downloadTargetInfo{
+				ID:              src.ID,
+				Name:            src.Name,
+				Type:            string(model.SourceLocal),
+				Path:            src.Path,
+				AlbumMode:       model.NormalizeAlbumMode(src.AlbumMode),
+				FilenamePattern: model.NormalizeFilenamePattern(src.FilenamePattern),
+				Writable:        writable,
+				ReadOnly:        !writable,
+				SubDirs:         subDirs,
+			})
+		} else if src.Type == model.SourceWebDAV && strings.TrimSpace(src.URL) != "" {
+			subDirs, err := s.WebDAV.ListSubDirs(r.Context(), src)
+			if err != nil {
+				subDirs = make([]string, 0)
+			}
+			if subDirs == nil {
+				subDirs = make([]string, 0)
+			}
+			targets = append(targets, downloadTargetInfo{
+				ID:              src.ID,
+				Name:            src.Name,
+				Type:            string(model.SourceWebDAV),
+				Path:            src.URL,
+				AlbumMode:       model.NormalizeAlbumMode(src.AlbumMode),
+				FilenamePattern: model.NormalizeFilenamePattern(src.FilenamePattern),
+				Writable:        true,
+				ReadOnly:        false,
+				SubDirs:         subDirs,
+			})
 		}
-		targets = append(targets, downloadTargetInfo{
-			ID:       src.ID,
-			Name:     src.Name,
-			Path:     src.Path,
-			Writable: writable,
-			ReadOnly: !writable,
-			SubDirs:  subDirs,
-		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
 }

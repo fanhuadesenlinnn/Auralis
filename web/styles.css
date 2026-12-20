@@ -245,16 +245,54 @@ html[data-theme="light"] .main-content {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin: -20px -28px 18px;
-  padding: 16px 28px 14px;
+  margin: -20px -28px 6px;
+  padding: 12px 28px 10px;
+  min-height: 54px;
   border-bottom: 1px solid transparent;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.topbar-compact-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transform: translateY(5px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.22s ease;
+}
+
+.topbar.scrolled .topbar-compact-title {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.page-large-header {
+  margin: 2px 0 18px;
+}
+
+.page-large-header.hidden {
+  display: none;
 }
 
 .view-title {
   margin: 0;
-  font-size: 30px;
+  font-size: 32px;
   font-weight: 800;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
 }
 
 .topbar-actions {
@@ -1676,11 +1714,11 @@ html[data-theme="light"] .track-row {
   transition: background 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
 }
 .topbar.scrolled {
-  background: color-mix(in srgb, rgb(var(--ambient-rgb, 250, 36, 60)) 20%, var(--bg-panel));
+  background: color-mix(in srgb, var(--bg-panel) 80%, transparent);
   backdrop-filter: blur(22px) saturate(160%);
   -webkit-backdrop-filter: blur(22px) saturate(160%);
   border-bottom-color: var(--border);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
 }
 .sticky-play-btn {
   width: 34px;

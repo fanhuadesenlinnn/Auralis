@@ -70,6 +70,10 @@ type Store interface {
 	GetUser(username string) (model.User, error)
 	SaveUser(u model.User) (model.User, error)
 	DeleteUser(username string) error
+
+	// Metadata flags
+	GetMeta(key string) (string, bool)
+	SetMeta(key, value string) error
 }
 
 type libraryFile struct {
@@ -119,6 +123,7 @@ type JSONStore struct {
 	starred   map[string]map[string]starredEntry // username -> trackID -> starredEntry
 	history   []model.PlayEvent
 	users     map[string]model.User
+	meta      map[string]string
 }
 
 // NewJSONStore initializes the store directory and loads persisted files.
@@ -133,6 +138,7 @@ func NewJSONStore(dataDir string) (*JSONStore, error) {
 		playlists: make(map[string]model.Playlist),
 		starred:   make(map[string]map[string]starredEntry),
 		users:     make(map[string]model.User),
+		meta:      make(map[string]string),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -143,6 +149,12 @@ func NewJSONStore(dataDir string) (*JSONStore, error) {
 func (s *JSONStore) Close() error { return nil }
 
 func (s *JSONStore) load() error {
+	var mf map[string]string
+	if err := readJSON(filepath.Join(s.dataDir, "meta.json"), &mf); err == nil && mf != nil {
+		for k, v := range mf {
+			s.meta[k] = v
+		}
+	}
 	var sf sourcesFile
 	if err := readJSON(filepath.Join(s.dataDir, "sources.json"), &sf); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -611,7 +623,11 @@ func (s *JSONStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 		TrackCount: len(tracks),
 		CreatedAt:  first.ModifiedAt,
 	}
+	artistSet := make(map[string]bool)
 	for _, tr := range tracks {
+		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
+			artistSet[key] = true
+		}
 		al.Duration += tr.Duration
 		if al.Year == 0 && tr.Year > 0 {
 			al.Year = tr.Year
@@ -623,6 +639,10 @@ func (s *JSONStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 			al.HasCover = true
 			al.CoverID = tr.ID
 		}
+	}
+	if len(artistSet) > 1 {
+		al.Artist = "Various Artists"
+		al.ArtistID = ""
 	}
 	if al.CoverID == "" {
 		al.CoverID = first.ID
@@ -652,7 +672,7 @@ func (s *JSONStore) ListArtists(query string) []model.Artist {
 			albumSeen[tr.ArtistID] = make(map[string]bool)
 		}
 		ar.TrackCount++
-		if !albumSeen[tr.ArtistID][tr.AlbumID] {
+		if tr.AlbumID != "" && tr.Album != "" && !albumSeen[tr.ArtistID][tr.AlbumID] {
 			albumSeen[tr.ArtistID][tr.AlbumID] = true
 			ar.AlbumCount++
 		}
@@ -714,7 +734,9 @@ func (s *JSONStore) Counts() (tracks, albums, artists, sources int) {
 	alSet := make(map[string]bool)
 	arSet := make(map[string]bool)
 	for _, tr := range s.tracks {
-		alSet[tr.AlbumID] = true
+		if tr.AlbumID != "" && tr.Album != "" {
+			alSet[tr.AlbumID] = true
+		}
 		arSet[tr.ArtistID] = true
 	}
 	return len(s.tracks), len(alSet), len(arSet), len(s.sources)
@@ -1298,10 +1320,31 @@ func (s *JSONStore) DeleteUser(username string) error {
 	return s.saveUsersLocked()
 }
 
+func (s *JSONStore) GetMeta(key string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.meta[key]
+	return v, ok
+}
+
+func (s *JSONStore) SetMeta(key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.meta == nil {
+		s.meta = make(map[string]string)
+	}
+	s.meta[key] = value
+	return writeJSONAtomic(filepath.Join(s.dataDir, "meta.json"), s.meta, 0o600)
+}
+
 func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album {
 	tokens := TokenizeQuery(query)
 	albumMap := make(map[string]*model.Album)
+	albumArtists := make(map[string]map[string]bool)
 	for _, tr := range s.tracks {
+		if tr.AlbumID == "" || tr.Album == "" {
+			continue
+		}
 		if artistID != "" && tr.ArtistID != artistID {
 			continue
 		}
@@ -1321,6 +1364,10 @@ func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album 
 				CreatedAt: tr.ModifiedAt,
 			}
 			albumMap[tr.AlbumID] = al
+			albumArtists[tr.AlbumID] = make(map[string]bool)
+		}
+		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
+			albumArtists[tr.AlbumID][key] = true
 		}
 		al.TrackCount++
 		al.Duration += tr.Duration
@@ -1336,7 +1383,11 @@ func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album 
 		}
 	}
 	out := make([]model.Album, 0, len(albumMap))
-	for _, al := range albumMap {
+	for id, al := range albumMap {
+		if len(albumArtists[id]) > 1 {
+			al.Artist = "Various Artists"
+			al.ArtistID = ""
+		}
 		out = append(out, *al)
 	}
 	return out

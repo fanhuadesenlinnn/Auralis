@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS sources (
 	password TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1,
 	read_only INTEGER NOT NULL DEFAULT 0,
+	album_mode TEXT NOT NULL DEFAULT 'tags',
+	filename_pattern TEXT NOT NULL DEFAULT 'title-artist',
 	last_scan_at TEXT,
 	track_count INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
@@ -167,6 +169,11 @@ CREATE TABLE IF NOT EXISTS users (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -178,6 +185,8 @@ CREATE TABLE IF NOT EXISTS users (
 
 	// Safe additive migrations for source-agnostic user library snapshots.
 	migrations := []string{
+		`ALTER TABLE sources ADD COLUMN album_mode TEXT NOT NULL DEFAULT 'tags'`,
+		`ALTER TABLE sources ADD COLUMN filename_pattern TEXT NOT NULL DEFAULT 'title-artist'`,
 		`ALTER TABLE tracks ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_tracks_canonical ON tracks(canonical_key)`,
 		`ALTER TABLE playlist_tracks ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
@@ -352,7 +361,7 @@ func boolToInt(b bool) int {
 func (s *SQLiteStore) ListSources() []model.Source {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT id, name, type, path, url, username, password, enabled, read_only, last_scan_at, track_count, created_at, updated_at FROM sources ORDER BY type ASC, name ASC`)
+	rows, err := s.db.Query(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources ORDER BY type ASC, name ASC`)
 	if err != nil {
 		return []model.Source{}
 	}
@@ -370,7 +379,7 @@ func (s *SQLiteStore) ListSources() []model.Source {
 func (s *SQLiteStore) GetSource(id string) (model.Source, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	row := s.db.QueryRow(`SELECT id, name, type, path, url, username, password, enabled, read_only, last_scan_at, track_count, created_at, updated_at FROM sources WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources WHERE id = ?`, id)
 	src, err := scanSourceRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Source{}, ErrNotFound
@@ -386,7 +395,7 @@ func (s *SQLiteStore) SaveSource(src model.Source) (model.Source, error) {
 		src.ID = "src-" + randID(6)
 		src.CreatedAt = now
 	} else {
-		row := s.db.QueryRow(`SELECT id, name, type, path, url, username, password, enabled, read_only, last_scan_at, track_count, created_at, updated_at FROM sources WHERE id = ?`, src.ID)
+		row := s.db.QueryRow(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources WHERE id = ?`, src.ID)
 		if existing, err := scanSourceRow(row); err == nil {
 			if src.CreatedAt.IsZero() {
 				src.CreatedAt = existing.CreatedAt
@@ -400,10 +409,18 @@ func (s *SQLiteStore) SaveSource(src model.Source) (model.Source, error) {
 			if src.TrackCount == 0 && existing.TrackCount > 0 {
 				src.TrackCount = existing.TrackCount
 			}
+			if src.AlbumMode == "" {
+				src.AlbumMode = existing.AlbumMode
+			}
+			if src.FilenamePattern == "" {
+				src.FilenamePattern = existing.FilenamePattern
+			}
 		} else if src.CreatedAt.IsZero() {
 			src.CreatedAt = now
 		}
 	}
+	src.AlbumMode = model.NormalizeAlbumMode(src.AlbumMode)
+	src.FilenamePattern = model.NormalizeFilenamePattern(src.FilenamePattern)
 	src.HasPassword = src.Password != ""
 	src.UpdatedAt = now
 
@@ -412,15 +429,16 @@ func (s *SQLiteStore) SaveSource(src model.Source) (model.Source, error) {
 		lastScan = sql.NullString{String: formatTime(*src.LastScanAt), Valid: true}
 	}
 	_, err := s.db.Exec(`
-INSERT INTO sources (id, name, type, path, url, username, password, enabled, read_only, last_scan_at, track_count, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO sources (id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	name=excluded.name, type=excluded.type, path=excluded.path, url=excluded.url,
 	username=excluded.username, password=excluded.password, enabled=excluded.enabled,
-	read_only=excluded.read_only, last_scan_at=excluded.last_scan_at,
+	read_only=excluded.read_only, album_mode=excluded.album_mode,
+	filename_pattern=excluded.filename_pattern, last_scan_at=excluded.last_scan_at,
 	track_count=excluded.track_count, updated_at=excluded.updated_at`,
 		src.ID, src.Name, string(src.Type), src.Path, src.URL, src.Username, src.Password,
-		boolToInt(src.Enabled), boolToInt(src.ReadOnly), lastScan, src.TrackCount,
+		boolToInt(src.Enabled), boolToInt(src.ReadOnly), src.AlbumMode, src.FilenamePattern, lastScan, src.TrackCount,
 		formatTime(src.CreatedAt), formatTime(src.UpdatedAt),
 	)
 	if err != nil {
@@ -718,7 +736,11 @@ func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 	tracks := s.ListTracks(model.TrackQuery{ArtistID: artistID})
 	tokens := TokenizeQuery(query)
 	albumMap := make(map[string]*model.Album)
+	albumArtists := make(map[string]map[string]bool)
 	for _, tr := range tracks {
+		if tr.AlbumID == "" || tr.Album == "" {
+			continue
+		}
 		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.Genre) {
 			continue
 		}
@@ -735,6 +757,10 @@ func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 				CreatedAt: tr.ModifiedAt,
 			}
 			albumMap[tr.AlbumID] = al
+			albumArtists[tr.AlbumID] = make(map[string]bool)
+		}
+		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
+			albumArtists[tr.AlbumID][key] = true
 		}
 		al.TrackCount++
 		al.Duration += tr.Duration
@@ -750,7 +776,11 @@ func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 		}
 	}
 	albums := make([]model.Album, 0, len(albumMap))
-	for _, al := range albumMap {
+	for id, al := range albumMap {
+		if len(albumArtists[id]) > 1 {
+			al.Artist = "Various Artists"
+			al.ArtistID = ""
+		}
 		albums = append(albums, *al)
 	}
 	sort.Slice(albums, func(i, j int) bool {
@@ -790,7 +820,11 @@ func (s *SQLiteStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 		TrackCount: len(tracks),
 		CreatedAt:  first.ModifiedAt,
 	}
+	artistSet := make(map[string]bool)
 	for _, tr := range tracks {
+		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
+			artistSet[key] = true
+		}
 		al.Duration += tr.Duration
 		if al.Year == 0 && tr.Year > 0 {
 			al.Year = tr.Year
@@ -802,6 +836,10 @@ func (s *SQLiteStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 			al.HasCover = true
 			al.CoverID = tr.ID
 		}
+	}
+	if len(artistSet) > 1 {
+		al.Artist = "Various Artists"
+		al.ArtistID = ""
 	}
 	if al.CoverID == "" {
 		al.CoverID = first.ID
@@ -825,7 +863,7 @@ func (s *SQLiteStore) ListArtists(query string) []model.Artist {
 			albumSeen[tr.ArtistID] = make(map[string]bool)
 		}
 		ar.TrackCount++
-		if !albumSeen[tr.ArtistID][tr.AlbumID] {
+		if tr.AlbumID != "" && tr.Album != "" && !albumSeen[tr.ArtistID][tr.AlbumID] {
 			albumSeen[tr.ArtistID][tr.AlbumID] = true
 			ar.AlbumCount++
 		}
@@ -870,7 +908,7 @@ func (s *SQLiteStore) GetArtist(id string) (model.Artist, []model.Album, []model
 func (s *SQLiteStore) Counts() (tracks, albums, artists, sources int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_ = s.db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT album_id), COUNT(DISTINCT artist_id) FROM tracks`).Scan(&tracks, &albums, &artists)
+	_ = s.db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT CASE WHEN album_id != '' AND album != '' THEN album_id END), COUNT(DISTINCT artist_id) FROM tracks`).Scan(&tracks, &albums, &artists)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sources`).Scan(&sources)
 	return
 }
@@ -1512,6 +1550,24 @@ func (s *SQLiteStore) DeleteUser(username string) error {
 	return nil
 }
 
+func (s *SQLiteStore) GetMeta(key string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if err != nil {
+		return "", false
+	}
+	return val, true
+}
+
+func (s *SQLiteStore) SetMeta(key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
 // --- Row Scan Helpers ---
 
 type rowScanner interface {
@@ -1525,7 +1581,7 @@ func scanSource(r rowScanner) (model.Source, error) {
 	var lastScan sql.NullString
 	err := r.Scan(
 		&src.ID, &src.Name, &srcType, &src.Path, &src.URL, &src.Username, &src.Password,
-		&enabled, &readOnly, &lastScan, &src.TrackCount, &createdAt, &updatedAt,
+		&enabled, &readOnly, &src.AlbumMode, &src.FilenamePattern, &lastScan, &src.TrackCount, &createdAt, &updatedAt,
 	)
 	if err != nil {
 		return model.Source{}, err
@@ -1533,6 +1589,8 @@ func scanSource(r rowScanner) (model.Source, error) {
 	src.Type = model.SourceType(srcType)
 	src.Enabled = enabled != 0
 	src.ReadOnly = readOnly != 0
+	src.AlbumMode = model.NormalizeAlbumMode(src.AlbumMode)
+	src.FilenamePattern = model.NormalizeFilenamePattern(src.FilenamePattern)
 	src.HasPassword = src.Password != ""
 	if lastScan.Valid && lastScan.String != "" {
 		t := parseTime(lastScan.String)

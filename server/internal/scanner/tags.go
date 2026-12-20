@@ -155,13 +155,54 @@ func parseYear(raw string) int {
 	return 0
 }
 
-// --- ID3v2 (MP3) ---
-
-func readID3v2Full(path string) (AudioMeta, bool) {
-	buf, ver, ok := readID3v2TagBytes(path, 2*1024*1024)
-	if !ok {
+// ParseAudioMetaFromBytes parses embedded metadata (ID3v2, FLAC, or MP4 header)
+// from an in-memory prefix buffer (e.g. HTTP Range bytes from WebDAV).
+func ParseAudioMetaFromBytes(ext string, data []byte, totalSize int64) (AudioMeta, bool) {
+	if len(data) < 10 {
 		return AudioMeta{}, false
 	}
+	ext = strings.ToLower(ext)
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	switch ext {
+	case ".mp3":
+		return parseID3v2FromBytes(data)
+	case ".flac":
+		return parseFLACFromBytes(data, totalSize)
+	case ".m4a", ".mp4", ".aac":
+		return parseMP4FromBytes(data, totalSize)
+	default:
+		if len(data) >= 4 && string(data[:4]) == "fLaC" {
+			return parseFLACFromBytes(data, totalSize)
+		}
+		if len(data) >= 3 && string(data[:3]) == "ID3" {
+			return parseID3v2FromBytes(data)
+		}
+		return AudioMeta{}, false
+	}
+}
+
+func parseID3v2FromBytes(data []byte) (AudioMeta, bool) {
+	if len(data) < 10 || string(data[:3]) != "ID3" {
+		return AudioMeta{}, false
+	}
+	ver := data[3]
+	if ver != 3 && ver != 4 {
+		return AudioMeta{}, false
+	}
+	tagSize := int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
+	if tagSize <= 0 {
+		return AudioMeta{}, false
+	}
+	end := 10 + tagSize
+	if end > len(data) {
+		end = len(data)
+	}
+	return parseID3v2Frames(data[10:end], ver), true
+}
+
+func parseID3v2Frames(buf []byte, ver byte) AudioMeta {
 	var out AudioMeta
 	pos := 0
 	for pos+10 <= len(buf) {
@@ -220,7 +261,78 @@ func readID3v2Full(path string) (AudioMeta, bool) {
 			}
 		}
 	}
-	return out, true
+	return out
+}
+
+func parseFLACFromBytes(data []byte, totalSize int64) (AudioMeta, bool) {
+	if len(data) < 8 || string(data[:4]) != "fLaC" {
+		return AudioMeta{}, false
+	}
+	var out AudioMeta
+	pos := 4
+	parsedAny := false
+	for pos+4 <= len(data) {
+		isLast := (data[pos] & 0x80) != 0
+		blockType := data[pos] & 0x7f
+		blockLen := int(data[pos+1])<<16 | int(data[pos+2])<<8 | int(data[pos+3])
+		pos += 4
+		if blockLen < 0 || blockLen > 16*1024*1024 {
+			break
+		}
+		if blockType == 6 { // PICTURE (mark present even if image payload truncated)
+			out.HasEmbeddedArt = true
+			parsedAny = true
+		}
+		if pos+blockLen > len(data) {
+			break
+		}
+		block := data[pos : pos+blockLen]
+		pos += blockLen
+		switch blockType {
+		case 0: // STREAMINFO
+			if blockLen >= 34 {
+				sampleRate := uint32(block[10])<<12 | uint32(block[11])<<4 | uint32(block[12]>>4)
+				totalSamples := uint64(block[13]&0x0f)<<32 | uint64(binary.BigEndian.Uint32(block[14:18]))
+				if sampleRate > 0 && totalSamples > 0 {
+					out.Duration = int(totalSamples / uint64(sampleRate))
+					if out.Duration > 0 && totalSize > 0 {
+						out.BitRate = int((totalSize * 8) / int64(out.Duration) / 1000)
+					}
+				}
+				parsedAny = true
+			}
+		case 4: // VORBIS_COMMENT
+			parseVorbisComments(block, &out)
+			parsedAny = true
+		}
+		if isLast {
+			break
+		}
+	}
+	return out, parsedAny
+}
+
+func parseMP4FromBytes(data []byte, totalSize int64) (AudioMeta, bool) {
+	if len(data) < 16 {
+		return AudioMeta{}, false
+	}
+	var out AudioMeta
+	r := bytes.NewReader(data)
+	found := parseMP4ContainerAt(r, 0, int64(len(data)), &out, nil, nil)
+	if out.Duration > 0 && totalSize > 0 {
+		out.BitRate = int((totalSize * 8) / int64(out.Duration) / 1000)
+	}
+	return out, found
+}
+
+// --- ID3v2 (MP3) ---
+
+func readID3v2Full(path string) (AudioMeta, bool) {
+	buf, ver, ok := readID3v2TagBytes(path, 2*1024*1024)
+	if !ok {
+		return AudioMeta{}, false
+	}
+	return parseID3v2Frames(buf, ver), true
 }
 
 func extractID3Cover(path string) ([]byte, string, bool) {
@@ -585,6 +697,10 @@ func extractMP4Cover(path string) ([]byte, string, bool) {
 }
 
 func parseMP4Container(f *os.File, start, end int64, out *AudioMeta, coverOut *[]byte, mimeOut *string) bool {
+	return parseMP4ContainerAt(f, start, end, out, coverOut, mimeOut)
+}
+
+func parseMP4ContainerAt(f io.ReaderAt, start, end int64, out *AudioMeta, coverOut *[]byte, mimeOut *string) bool {
 	pos := start
 	found := false
 	var hdr [8]byte
@@ -613,13 +729,13 @@ func parseMP4Container(f *os.File, start, end int64, out *AudioMeta, coverOut *[
 
 		switch atomType {
 		case "moov", "udta":
-			if parseMP4Container(f, bodyStart, bodyEnd, out, coverOut, mimeOut) {
+			if parseMP4ContainerAt(f, bodyStart, bodyEnd, out, coverOut, mimeOut) {
 				found = true
 			}
 		case "meta":
 			// meta is a FullBox (4-byte version+flags before children)
 			if bodyStart+4 < bodyEnd {
-				if parseMP4Container(f, bodyStart+4, bodyEnd, out, coverOut, mimeOut) {
+				if parseMP4ContainerAt(f, bodyStart+4, bodyEnd, out, coverOut, mimeOut) {
 					found = true
 				}
 			}
@@ -656,7 +772,7 @@ func parseMP4Container(f *os.File, start, end int64, out *AudioMeta, coverOut *[
 	return found
 }
 
-func parseMP4Ilst(f *os.File, start, end int64, out *AudioMeta, coverOut *[]byte, mimeOut *string) bool {
+func parseMP4Ilst(f io.ReaderAt, start, end int64, out *AudioMeta, coverOut *[]byte, mimeOut *string) bool {
 	pos := start
 	found := false
 	var hdr [8]byte
@@ -724,7 +840,7 @@ func parseMP4Ilst(f *os.File, start, end int64, out *AudioMeta, coverOut *[]byte
 	return found
 }
 
-func readMP4DataAtom(f *os.File, start, end int64) ([]byte, uint32, bool) {
+func readMP4DataAtom(f io.ReaderAt, start, end int64) ([]byte, uint32, bool) {
 	pos := start
 	var hdr [8]byte
 	for pos+8 <= end {

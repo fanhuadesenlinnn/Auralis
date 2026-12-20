@@ -134,34 +134,39 @@ func ensureAdminUser(st store.Store, username, password string) {
 }
 
 func ensureLocalSources(st store.Store, dirs []string) {
+	if len(dirs) == 0 {
+		return
+	}
+	if v, ok := st.GetMeta("defaultSourcesSeeded"); ok && v == "1" {
+		return
+	}
 	existing := st.ListSources()
-	byPath := make(map[string]bool)
-	for _, s := range existing {
-		if s.Type == model.SourceLocal {
-			byPath[filepath.Clean(s.Path)] = true
-		}
+	if len(existing) > 0 {
+		// Existing deployments already configured their sources; don't re-seed deleted defaults.
+		_ = st.SetMeta("defaultSourcesSeeded", "1")
+		return
 	}
 	for i, d := range dirs {
 		clean := filepath.Clean(d)
-		if byPath[clean] {
-			continue
-		}
 		name := "Local Library"
 		if i > 0 {
 			name = fmt.Sprintf("Local Library %d", i+1)
 		}
 		_, err := st.SaveSource(model.Source{
-			ID:       scanner.StableID("src", "local|"+clean),
-			Name:     name,
-			Type:     model.SourceLocal,
-			Path:     clean,
-			Enabled:  true,
-			ReadOnly: true,
+			ID:              scanner.StableID("src", "local|"+clean),
+			Name:            name,
+			Type:            model.SourceLocal,
+			Path:            clean,
+			Enabled:         true,
+			ReadOnly:        false,
+			AlbumMode:       model.AlbumModeTags,
+			FilenamePattern: model.FilenameTitleArtist,
 		})
 		if err != nil {
 			log.Printf("seed local source %s failed: %v", clean, err)
 		}
 	}
+	_ = st.SetMeta("defaultSourcesSeeded", "1")
 }
 
 func isDesktopAppOrigin(origin string) bool {

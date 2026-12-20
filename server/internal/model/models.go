@@ -34,22 +34,48 @@ func (u User) Masked() User {
 	return u
 }
 
+// Album grouping modes and filename parsing patterns for media sources.
+const (
+	AlbumModeTags       = "tags"
+	AlbumModeFolder     = "folder"
+	FilenameTitleArtist = "title-artist"
+	FilenameArtistTitle = "artist-title"
+)
+
+// NormalizeAlbumMode returns a validated album grouping mode (default "tags").
+func NormalizeAlbumMode(v string) string {
+	if v == AlbumModeFolder {
+		return AlbumModeFolder
+	}
+	return AlbumModeTags
+}
+
+// NormalizeFilenamePattern returns a validated filename parsing pattern (default "title-artist").
+func NormalizeFilenamePattern(v string) string {
+	if v == FilenameArtistTitle {
+		return FilenameArtistTitle
+	}
+	return FilenameTitleArtist
+}
+
 // Source represents a local folder or WebDAV endpoint (Alist/OpenList).
 type Source struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name"`
-	Type        SourceType `json:"type"`
-	Path        string     `json:"path,omitempty"`     // Local directory path
-	URL         string     `json:"url,omitempty"`      // WebDAV base URL
-	Username    string     `json:"username,omitempty"` // WebDAV username
-	Password    string     `json:"password,omitempty"` // Never exposed unmasked in API responses
-	HasPassword bool       `json:"hasPassword"`
-	Enabled     bool       `json:"enabled"`
-	ReadOnly    bool       `json:"readOnly,omitempty"`
-	LastScanAt  *time.Time `json:"lastScanAt,omitempty"`
-	TrackCount  int        `json:"trackCount"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	UpdatedAt   time.Time  `json:"updatedAt"`
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	Type            SourceType `json:"type"`
+	Path            string     `json:"path,omitempty"`     // Local directory path
+	URL             string     `json:"url,omitempty"`      // WebDAV base URL
+	Username        string     `json:"username,omitempty"` // WebDAV username
+	Password        string     `json:"password,omitempty"` // Never exposed unmasked in API responses
+	HasPassword     bool       `json:"hasPassword"`
+	Enabled         bool       `json:"enabled"`
+	ReadOnly        bool       `json:"readOnly,omitempty"`
+	AlbumMode       string     `json:"albumMode,omitempty"`       // "tags" (default) | "folder"
+	FilenamePattern string     `json:"filenamePattern,omitempty"` // "title-artist" (default) | "artist-title"
+	LastScanAt      *time.Time `json:"lastScanAt,omitempty"`
+	TrackCount      int        `json:"trackCount"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
 }
 
 // Masked returns a safe copy of Source with sensitive credentials redacted.

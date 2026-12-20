@@ -289,8 +289,8 @@ func TestScanLocalDirInferFromRoot(t *testing.T) {
 	}
 	for _, tr := range tracks {
 		if tr.Title == "Loose Track" {
-			if tr.Album != "Singles" || tr.Artist != "Unknown Artist" {
-				t.Errorf("root track inferred album/artist = %q/%q", tr.Album, tr.Artist)
+			if tr.Album != "" || tr.AlbumID != "" || tr.Artist != "Unknown Artist" {
+				t.Errorf("root track inferred album/albumID/artist = %q/%q/%q", tr.Album, tr.AlbumID, tr.Artist)
 			}
 		}
 		if tr.Title == "track" {
@@ -325,4 +325,109 @@ func TestID3MP4OffsetDetectsID3PrefixedMP4(t *testing.T) {
 	if _, ok := ID3MP4Offset(plain); ok {
 		t.Fatal("plain file should not be detected as ID3-prefixed MP4")
 	}
+}
+
+func TestParseFilenameWithPattern(t *testing.T) {
+	title, artist, tr := ParseFilenameWithPattern("逝去日子 - BEYOND", "title-artist")
+	if title != "逝去日子" || artist != "BEYOND" || tr != 0 {
+		t.Fatalf("title-artist got (%q, %q, %d)", title, artist, tr)
+	}
+	title, artist, tr = ParseFilenameWithPattern("03. Artist Name - Song Title", "artist-title")
+	if title != "Song Title" || artist != "Artist Name" || tr != 3 {
+		t.Fatalf("artist-title got (%q, %q, %d)", title, artist, tr)
+	}
+}
+
+func TestScanLocalDirFolderModeAndMetaBytes(t *testing.T) {
+	root := t.TempDir()
+	compDir := filepath.Join(root, "华语经典")
+	if err := os.MkdirAll(compDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Root loose track: should have empty album and albumID.
+	if err := os.WriteFile(filepath.Join(root, "好日子 - 宋祖英.flac"), []byte("notflac"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Build two FLAC files in the same folder with different embedded artists/albums.
+	flacA := makeTestFLAC(t, "逝去日子", "BEYOND", "原专辑A")
+	flacB := makeTestFLAC(t, "伤心太平洋", "任贤齐", "原专辑B")
+	if err := os.WriteFile(filepath.Join(compDir, "逝去日子 - BEYOND.flac"), flacA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(compDir, "伤心太平洋 - 任贤齐.flac"), flacB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// ParseAudioMetaFromBytes directly on FLAC bytes.
+	meta, ok := ParseAudioMetaFromBytes(".flac", flacA, int64(len(flacA)))
+	if !ok || meta.Title != "逝去日子" || meta.Artist != "BEYOND" || meta.Album != "原专辑A" {
+		t.Fatalf("ParseAudioMetaFromBytes FLAC = %+v, ok=%v", meta, ok)
+	}
+
+	tracks, err := ScanLocalDirWithOptions("src-comp", root, ScanOptions{
+		AlbumMode:       "folder",
+		FilenamePattern: "title-artist",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 3 {
+		t.Fatalf("len(tracks) = %d, want 3", len(tracks))
+	}
+	var rootTrack, trA, trB bool
+	var albumIDA, albumIDB string
+	for _, tr := range tracks {
+		switch tr.Title {
+		case "好日子":
+			rootTrack = true
+			if tr.Artist != "宋祖英" || tr.Album != "" || tr.AlbumID != "" {
+				t.Errorf("root track = %+v", tr)
+			}
+		case "逝去日子":
+			trA = true
+			albumIDA = tr.AlbumID
+			if tr.Album != "华语经典" || tr.Artist != "BEYOND" {
+				t.Errorf("folder track A = %+v", tr)
+			}
+		case "伤心太平洋":
+			trB = true
+			albumIDB = tr.AlbumID
+			if tr.Album != "华语经典" || tr.Artist != "任贤齐" {
+				t.Errorf("folder track B = %+v", tr)
+			}
+		}
+	}
+	if !rootTrack || !trA || !trB {
+		t.Fatalf("missing tracks: root=%v a=%v b=%v", rootTrack, trA, trB)
+	}
+	if albumIDA == "" || albumIDA != albumIDB {
+		t.Fatalf("expected same folder albumID, got %q vs %q", albumIDA, albumIDB)
+	}
+}
+
+func makeTestFLAC(t *testing.T, title, artist, album string) []byte {
+	t.Helper()
+	var buf []byte
+	buf = append(buf, "fLaC"...)
+	// STREAMINFO (block type 0, len 34)
+	si := make([]byte, 34)
+	// sampleRate 44100 (0xAC44), totalSamples 441000 (10s)
+	si[10] = 0x0A
+	si[11] = 0xC4
+	si[12] = 0x40
+	binary.BigEndian.PutUint32(si[14:18], 441000)
+	buf = append(buf, 0x00, 0x00, 0x00, byte(len(si)))
+	buf = append(buf, si...)
+	// VORBIS_COMMENT (block type 4, isLast=true)
+	var vc []byte
+	vc = binary.LittleEndian.AppendUint32(vc, 4)
+	vc = append(vc, "test"...)
+	comments := []string{"TITLE=" + title, "ARTIST=" + artist, "ALBUM=" + album}
+	vc = binary.LittleEndian.AppendUint32(vc, uint32(len(comments)))
+	for _, c := range comments {
+		vc = binary.LittleEndian.AppendUint32(vc, uint32(len(c)))
+		vc = append(vc, c...)
+	}
+	buf = append(buf, 0x84, byte(len(vc)>>16), byte(len(vc)>>8), byte(len(vc)))
+	buf = append(buf, vc...)
+	return buf
 }

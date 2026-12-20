@@ -356,3 +356,128 @@ func TestInferFromWebDAVDir(t *testing.T) {
 		t.Errorf("root should be empty, got %q/%q", album, artist)
 	}
 }
+
+func TestWebDAVEnsureDirPutAndListSubDirs(t *testing.T) {
+	var methods []string
+	var putBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method+" "+r.URL.Path)
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, davMultistatus(
+				davDir("/dav/"),
+				davDir("/dav/Lossless/"),
+				davDir("/dav/.hidden/"),
+				davFile("/dav/song.flac", "10", "Mon, 01 Jan 2024 00:00:00 GMT"),
+			))
+		case "MKCOL":
+			if strings.Contains(r.URL.Path, "Existing") {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			putBody = string(b)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient()
+	src := model.Source{ID: "src-dav", Name: "DAV", Type: model.SourceWebDAV, URL: srv.URL + "/dav", Enabled: true}
+
+	dirs, err := cli.ListSubDirs(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 1 || dirs[0] != "Lossless" {
+		t.Fatalf("ListSubDirs = %v, want [Lossless]", dirs)
+	}
+	if err := cli.EnsureDir(context.Background(), src, []string{"Existing", "New Folder"}); err != nil {
+		t.Fatal(err)
+	}
+	targetURL, err := JoinURL(src.URL, "Existing", "New Folder", "歌名 - 歌手.flac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.PutFile(context.Background(), targetURL, src, strings.NewReader("audio-bytes"), 11, "audio/flac"); err != nil {
+		t.Fatal(err)
+	}
+	if putBody != "audio-bytes" {
+		t.Fatalf("putBody = %q, want audio-bytes", putBody)
+	}
+	if len(methods) < 4 {
+		t.Fatalf("unexpected methods: %v", methods)
+	}
+}
+
+func TestWebDAVScanRangeTitleArtistAndFolderMode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(http.StatusMultiStatus)
+			if strings.HasSuffix(r.URL.Path, "/dav/") {
+				_, _ = io.WriteString(w, davMultistatus(
+					davDir("/dav/"),
+					davFile("/dav/%E5%A5%BD%E6%97%A5%E5%AD%90%20-%20%E5%AE%8B%E7%A5%96%E8%8B%B1.flac", "100", "Mon, 01 Jan 2024 00:00:00 GMT"),
+					davDir("/dav/%E5%90%88%E9%9B%86/"),
+				))
+				return
+			}
+			_, _ = io.WriteString(w, davMultistatus(
+				davDir("/dav/%E5%90%88%E9%9B%86/"),
+				davFile("/dav/%E5%90%88%E9%9B%86/%E9%80%9D%E5%8E%BB%E6%97%A5%E5%AD%90%20-%20BEYOND.flac", "200", "Mon, 01 Jan 2024 00:00:00 GMT"),
+				davFile("/dav/%E5%90%88%E9%9B%86/%E4%BC%A4%E5%BF%83%E5%A4%AA%E5%B9%B3%E6%B4%8B%20-%20%E4%BB%BB%E8%B4%A4%E9%BD%90.flac", "200", "Mon, 01 Jan 2024 00:00:00 GMT"),
+			))
+		case http.MethodGet:
+			if r.Header.Get("Range") == "" {
+				t.Errorf("expected Range header for head metadata probe")
+			}
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "notflac")
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient()
+	src := model.Source{
+		ID:              "src-dav",
+		Name:            "DAV",
+		Type:            model.SourceWebDAV,
+		URL:             srv.URL + "/dav",
+		Enabled:         true,
+		AlbumMode:       model.AlbumModeFolder,
+		FilenamePattern: model.FilenameTitleArtist,
+	}
+	tracks, err := cli.Scan(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracks) != 3 {
+		t.Fatalf("len(tracks) = %d, want 3", len(tracks))
+	}
+	var compID string
+	for _, tr := range tracks {
+		switch tr.Title {
+		case "好日子":
+			if tr.Artist != "宋祖英" || tr.Album != "" || tr.AlbumID != "" {
+				t.Errorf("root track = %+v", tr)
+			}
+		case "逝去日子", "伤心太平洋":
+			if tr.Album != "合集" || tr.AlbumID == "" {
+				t.Errorf("folder track = %+v", tr)
+			}
+			if compID == "" {
+				compID = tr.AlbumID
+			} else if compID != tr.AlbumID {
+				t.Errorf("compilation albumID mismatch: %q vs %q", compID, tr.AlbumID)
+			}
+		default:
+			t.Errorf("unexpected track title/artist: %q / %q", tr.Title, tr.Artist)
+		}
+	}
+}

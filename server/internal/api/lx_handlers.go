@@ -18,6 +18,7 @@ import (
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
+	"openmusic/server/internal/webdav"
 )
 
 // handleLX is the REST surface for the optional LX custom-source host.
@@ -309,24 +310,24 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Resolve target local source
+	// 1. Resolve target local or WebDAV source
 	var targetSrc model.Source
 	var found bool
 	if strings.TrimSpace(body.SourceID) != "" {
 		src, err := s.Store.GetSource(strings.TrimSpace(body.SourceID))
 		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "target local source not found"})
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "target source not found"})
 			return
 		}
-		if src.Type != model.SourceLocal || !src.Enabled {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target source must be an enabled local directory"})
+		if (src.Type != model.SourceLocal && src.Type != model.SourceWebDAV) || !src.Enabled {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target source must be an enabled local directory or WebDAV source"})
 			return
 		}
 		targetSrc = src
 		found = true
 	} else {
 		for _, src := range s.Store.ListSources() {
-			if src.Type == model.SourceLocal && src.Enabled && isDirWritable(src.Path) {
+			if src.Enabled && ((src.Type == model.SourceLocal && isDirWritable(src.Path)) || (src.Type == model.SourceWebDAV && strings.TrimSpace(src.URL) != "")) {
 				targetSrc = src
 				found = true
 				break
@@ -334,10 +335,10 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !found {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "没有可用的可写本地曲库目录，请先在设置中配置可写目录或改用浏览器下载"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "没有可用的可写曲库目录或 WebDAV，请先在设置中配置或改用浏览器下载"})
 		return
 	}
-	if !isDirWritable(targetSrc.Path) {
+	if targetSrc.Type == model.SourceLocal && !isDirWritable(targetSrc.Path) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("目录「%s」为只读权限，无法直接写入，请挂载为读写或选择其他目录", targetSrc.Name)})
 		return
 	}
@@ -371,12 +372,7 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Compute safe target directory within absRoot
-	absRoot, err := filepath.Abs(targetSrc.Path)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid source root path"})
-		return
-	}
+	// 3. Compute safe relative directory segments
 	relParts := sanitizeSubDirParts(body.SubDir)
 	if body.OrganizeByArtistAlbum {
 		artistPart := sanitizePathSegment(body.Artist)
@@ -389,21 +385,8 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		relParts = append(relParts, artistPart, albumPart)
 	}
-	targetDir := absRoot
-	if len(relParts) > 0 {
-		targetDir = filepath.Join(append([]string{absRoot}, relParts...)...)
-	}
-	absTargetDir, err := filepath.Abs(targetDir)
-	if err != nil || (absTargetDir != absRoot && !strings.HasPrefix(absTargetDir, absRoot+string(os.PathSeparator))) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "非法子目录路径"})
-		return
-	}
-	if err := os.MkdirAll(absTargetDir, 0o755); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建目标目录失败: " + err.Error()})
-		return
-	}
 
-	// 4. Download audio stream to temp file and atomically rename
+	// 4. Download audio stream to temp file
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -432,15 +415,217 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		ext = ".flac"
 	}
 
+	filenamePattern := model.NormalizeFilenamePattern(targetSrc.FilenamePattern)
+	albumMode := model.NormalizeAlbumMode(targetSrc.AlbumMode)
 	baseName := ""
 	if strings.TrimSpace(body.Artist) != "" && strings.TrimSpace(body.Title) != "" {
-		baseName = sanitizePathSegment(body.Artist + " - " + body.Title)
+		if filenamePattern == model.FilenameArtistTitle {
+			baseName = sanitizePathSegment(body.Artist + " - " + body.Title)
+		} else {
+			baseName = sanitizePathSegment(body.Title + " - " + body.Artist)
+		}
 	} else if strings.TrimSpace(body.Title) != "" {
 		baseName = sanitizePathSegment(body.Title)
 	} else if strings.TrimSpace(suggestedName) != "" {
 		baseName = sanitizePathSegment(strings.TrimSuffix(suggestedName, filepath.Ext(suggestedName)))
 	} else {
 		baseName = fmt.Sprintf("track-%d", time.Now().Unix())
+	}
+
+	saveLyrics := true
+	if body.SaveLyrics != nil {
+		saveLyrics = *body.SaveLyrics
+	}
+
+	// Branch: WebDAV write via MKCOL + PUT
+	if targetSrc.Type == model.SourceWebDAV {
+		tmpFile, err := os.CreateTemp("", ".auralis-dav-dl-*.tmp")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建临时文件失败: " + err.Error()})
+			return
+		}
+		tmpPath := tmpFile.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		written, copyErr := io.Copy(tmpFile, resp.Body)
+		closeErr := tmpFile.Close()
+		if copyErr != nil || closeErr != nil || written == 0 {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "下载上游音频失败或文件为空"})
+			return
+		}
+		if err := s.WebDAV.EnsureDir(r.Context(), targetSrc, relParts); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "创建 WebDAV 目录失败: " + err.Error()})
+			return
+		}
+		audioParts := append(append([]string{}, relParts...), baseName+ext)
+		targetURL, err := webdav.JoinURL(targetSrc.URL, audioParts...)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "构造 WebDAV 文件地址失败: " + err.Error()})
+			return
+		}
+		audioCT := contentTypeForExt(ext)
+		upFile, err := os.Open(tmpPath)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取临时音频文件失败: " + err.Error()})
+			return
+		}
+		putErr := s.WebDAV.PutFile(r.Context(), targetURL, targetSrc, upFile, written, audioCT)
+		_ = upFile.Close()
+		if putErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "上传音频到 WebDAV 失败: " + putErr.Error()})
+			return
+		}
+
+		// Parse embedded tags from local temp file before building indexed track
+		title := strings.TrimSpace(body.Title)
+		artist := strings.TrimSpace(body.Artist)
+		album := strings.TrimSpace(body.Album)
+		folderAlbum := ""
+		relDirSlash := strings.Join(relParts, "/")
+		if len(relParts) > 0 {
+			folderAlbum = relParts[len(relParts)-1]
+		}
+		year, trackNum, discNum, duration, bitRate := 0, 0, 0, body.Duration, 0
+		genre := ""
+		embeddedCover := false
+		if meta, ok := scanner.ReadAudioMetadata(tmpPath); ok {
+			if meta.Title != "" {
+				title = meta.Title
+			}
+			if meta.Artist != "" {
+				artist = meta.Artist
+			}
+			if albumMode != model.AlbumModeFolder && meta.Album != "" {
+				album = meta.Album
+			}
+			if meta.Year > 0 {
+				year = meta.Year
+			}
+			if meta.Genre != "" {
+				genre = meta.Genre
+			}
+			if meta.Track > 0 {
+				trackNum = meta.Track
+			}
+			if meta.Disc > 0 {
+				discNum = meta.Disc
+			}
+			if meta.Duration > 0 {
+				duration = meta.Duration
+			}
+			if meta.BitRate > 0 {
+				bitRate = meta.BitRate
+			}
+			embeddedCover = meta.HasEmbeddedArt
+		}
+		if albumMode == model.AlbumModeFolder {
+			album = folderAlbum
+		} else if album == "" && folderAlbum != "" {
+			album = folderAlbum
+		}
+		if title == "" {
+			title = baseName
+		}
+		if artist == "" {
+			artist = "Unknown Artist"
+		}
+		artistID := scanner.StableID("ar", strings.ToLower(artist))
+		albumID := ""
+		if album != "" {
+			if albumMode == model.AlbumModeFolder && relDirSlash != "" {
+				albumID = scanner.StableID("al", targetSrc.ID+"|"+relDirSlash)
+			} else {
+				albumID = scanner.StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(album))
+			}
+		}
+		now := time.Now()
+		tr := model.Track{
+			ID:            scanner.StableID("tr", targetSrc.ID+"|"+targetURL),
+			Title:         title,
+			Artist:        artist,
+			ArtistID:      artistID,
+			Album:         album,
+			AlbumID:       albumID,
+			Genre:         genre,
+			Year:          year,
+			TrackNumber:   trackNum,
+			DiscNumber:    discNum,
+			Duration:      duration,
+			Size:          written,
+			BitRate:       bitRate,
+			Suffix:        strings.TrimPrefix(ext, "."),
+			ContentType:   audioCT,
+			SourceID:      targetSrc.ID,
+			SourceType:    model.SourceWebDAV,
+			Location:      targetURL,
+			EmbeddedCover: embeddedCover,
+			HasCover:      embeddedCover,
+			CanonicalKey:  store.CanonicalTrackKey(artist, title),
+			AddedAt:       now,
+			ModifiedAt:    now,
+		}
+
+		lyricsSaved := false
+		lyricsRelPath := ""
+		if saveLyrics {
+			lrcRaw := ""
+			if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok && strings.TrimSpace(cached) != "" {
+				lrcRaw = cached
+			} else if s.Scraper != nil {
+				lrcCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+				if fetched, _, err := s.Scraper.Fetch(lrcCtx, tr); err == nil && strings.TrimSpace(fetched) != "" {
+					lrcRaw = fetched
+				}
+				cancel()
+			}
+			if strings.TrimSpace(lrcRaw) != "" {
+				lrcParts := append(append([]string{}, relParts...), baseName+".lrc")
+				if lrcURL, err := webdav.JoinURL(targetSrc.URL, lrcParts...); err == nil {
+					if err := s.WebDAV.PutFile(r.Context(), lrcURL, targetSrc, strings.NewReader(lrcRaw), int64(len(lrcRaw)), "text/plain; charset=utf-8"); err == nil {
+						lyricsSaved = true
+						tr.HasLyrics = true
+						tr.LyricsPath = lrcURL
+						lyricsRelPath = strings.Join(lrcParts, "/")
+					}
+				}
+			}
+		}
+
+		if err := s.Store.UpsertTrack(tr); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入曲库索引失败: " + err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"track":              tr,
+			"savedPath":          targetURL,
+			"relativePath":       strings.Join(audioParts, "/"),
+			"sourceId":           targetSrc.ID,
+			"sourceName":         targetSrc.Name,
+			"quality":            resolvedQuality,
+			"bytes":              written,
+			"lyricsSaved":        lyricsSaved,
+			"lyricsRelativePath": lyricsRelPath,
+		})
+		return
+	}
+
+	// Branch: Local filesystem write
+	absRoot, err := filepath.Abs(targetSrc.Path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid source root path"})
+		return
+	}
+	targetDir := absRoot
+	if len(relParts) > 0 {
+		targetDir = filepath.Join(append([]string{absRoot}, relParts...)...)
+	}
+	absTargetDir, err := filepath.Abs(targetDir)
+	if err != nil || (absTargetDir != absRoot && !strings.HasPrefix(absTargetDir, absRoot+string(os.PathSeparator))) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "非法子目录路径"})
+		return
+	}
+	if err := os.MkdirAll(absTargetDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建目标目录失败: " + err.Error()})
+		return
 	}
 	finalPath := filepath.Join(absTargetDir, baseName+ext)
 	absFinal, err := filepath.Abs(finalPath)
@@ -477,7 +662,10 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 	cleanupTmp = false
 
 	// 5. Incremental single-file scan and upsert into store
-	tr, scanErr := scanner.ScanLocalFile(targetSrc.ID, targetSrc.Path, absFinal)
+	tr, scanErr := scanner.ScanLocalFileWithOptions(targetSrc.ID, targetSrc.Path, absFinal, scanner.ScanOptions{
+		AlbumMode:       targetSrc.AlbumMode,
+		FilenamePattern: targetSrc.FilenamePattern,
+	})
 	if scanErr != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "文件已保存但入库扫描失败: " + scanErr.Error()})
 		return
@@ -492,7 +680,7 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		tr.Artist = strings.TrimSpace(body.Artist)
 		metaChanged = true
 	}
-	if strings.TrimSpace(body.Album) != "" && (tr.Album == "" || tr.Album == "Singles") {
+	if albumMode != model.AlbumModeFolder && strings.TrimSpace(body.Album) != "" && tr.Album == "" {
 		tr.Album = strings.TrimSpace(body.Album)
 		metaChanged = true
 	}
@@ -501,15 +689,13 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	if metaChanged {
 		tr.ArtistID = scanner.StableID("ar", strings.ToLower(tr.Artist))
-		tr.AlbumID = scanner.StableID("al", strings.ToLower(tr.Artist)+"|"+strings.ToLower(tr.Album))
+		if albumMode != model.AlbumModeFolder && tr.Album != "" {
+			tr.AlbumID = scanner.StableID("al", strings.ToLower(tr.Artist)+"|"+strings.ToLower(tr.Album))
+		}
 	}
 	tr.CanonicalKey = store.CanonicalTrackKey(tr.Artist, tr.Title)
 
 	// 6. Optionally fetch and write sidecar .lrc lyrics file alongside the saved audio file
-	saveLyrics := true
-	if body.SaveLyrics != nil {
-		saveLyrics = *body.SaveLyrics
-	}
 	lyricsSaved := false
 	lyricsRelPath := ""
 	if saveLyrics {
@@ -593,6 +779,27 @@ func sanitizeSubDirParts(subDir string) []string {
 		}
 	}
 	return out
+}
+
+func contentTypeForExt(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".flac":
+		return "audio/flac"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a", ".mp4":
+		return "audio/mp4"
+	case ".wav":
+		return "audio/wav"
+	case ".ogg":
+		return "audio/ogg"
+	case ".aac":
+		return "audio/aac"
+	case ".opus":
+		return "audio/opus"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 // nodeAvailable tells the settings UI whether the server can spawn the JS host.
