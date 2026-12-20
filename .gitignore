@@ -8,3 +8,8 @@ server/openmusic
 server/bin/
 client_flutter/build/
 client_flutter/.dart_tool/
+deploy/lazycat/dist/
+deploy/lazycat/profile*.json
+.tools/
+*.lpk
+*.lpk.sha256

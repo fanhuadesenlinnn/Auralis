@@ -1,0 +1,157 @@
+name: Build Server Image & Mirror to LazyCat
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Image version tag (leave empty to read server/internal/config/config.go)'
+        type: string
+        default: ''
+      mirror_lazycat:
+        description: 'Copy pushed GHCR image to LazyCat registry (requires LAZYCAT_* secrets)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: server-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: server/go.sum
+
+      - name: Run server tests
+        working-directory: server
+        run: go test -race -count=1 ./...
+
+      - name: Validate LazyCat packaging scripts
+        run: |
+          sh -n docker-entrypoint.sh
+          python3 -m py_compile deploy/lazycat/build-lpk.py
+
+      - name: Resolve version and GHCR image tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            version="${{ inputs.version }}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -n 's/.*Version:[[:space:]]*"\([^"]*\)".*/\1/p' server/internal/config/config.go | head -n1)"
+          fi
+          if [ -z "$version" ]; then
+            echo "Failed to resolve version" >&2
+            exit 1
+          fi
+          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${repo_lower}:$version" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push linux/amd64 image to GHCR
+        run: |
+          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          docker buildx build \
+            --platform linux/amd64 \
+            -t "${{ steps.meta.outputs.image }}" \
+            -t "ghcr.io/${repo_lower}:latest" \
+            --push .
+
+  mirror-lazycat:
+    needs: build-image
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_lazycat == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check LazyCat credentials
+        id: creds
+        env:
+          LAZYCAT_USERNAME: ${{ secrets.LAZYCAT_USERNAME }}
+          LAZYCAT_PASSWORD: ${{ secrets.LAZYCAT_PASSWORD }}
+        run: |
+          if [ -n "$LAZYCAT_USERNAME" ] && [ -n "$LAZYCAT_PASSWORD" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "LAZYCAT_USERNAME/LAZYCAT_PASSWORD secrets not configured; skipping LazyCat mirror."
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.creds.outputs.configured == 'true'
+        with:
+          node-version: '22'
+
+      - name: Install pinned LazyCat CLI
+        if: steps.creds.outputs.configured == 'true'
+        run: npm install --prefix .tools --no-audit --no-fund @lazycatcloud/lzc-cli@2.0.9
+
+      - name: Login to LazyCat developer account
+        if: steps.creds.outputs.configured == 'true'
+        env:
+          LAZYCAT_USERNAME: ${{ secrets.LAZYCAT_USERNAME }}
+          LAZYCAT_PASSWORD: ${{ secrets.LAZYCAT_PASSWORD }}
+        run: node deploy/lazycat/lazycat-store.mjs login
+
+      - name: Copy amd64 image to registry.lazycat.cloud
+        id: copy
+        if: steps.creds.outputs.configured == 'true'
+        env:
+          PUBLIC_IMAGE: ${{ needs.build-image.outputs.image }}
+          STORE_ARCH: amd64
+          OUT_DIR: deploy/lazycat/dist
+        run: node deploy/lazycat/lazycat-store.mjs copy-image
+
+      - name: Build generic LazyCat LPK artifact
+        if: steps.creds.outputs.configured == 'true'
+        env:
+          LZC_CLI_ROOT: ${{ github.workspace }}/.tools/node_modules/@lazycatcloud/lzc-cli
+          AURALIS_LZC_IMAGE: ${{ steps.copy.outputs.lazycat_image }}
+          AURALIS_LZC_VERSION: ${{ needs.build-image.outputs.version }}
+          AURALIS_PUBLIC_URL: https://auralis.example.com
+        run: python3 deploy/lazycat/build-lpk.py
+
+      - name: Upload LazyCat mirror metadata and LPK artifact
+        if: steps.creds.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: auralis-lazycat-v${{ needs.build-image.outputs.version }}-amd64
+          path: |
+            deploy/lazycat/dist/IMAGE-amd64.txt
+            deploy/lazycat/dist/image-amd64.json
+            deploy/lazycat/dist/*.lpk
+            deploy/lazycat/dist/*.lpk.sha256
+          if-no-files-found: error
