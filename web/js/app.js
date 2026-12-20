@@ -5562,6 +5562,8 @@ async function renderSettings(opts = {}) {
             <p class="panel-desc" style="margin:0">收藏、歌单与播放历史已与目录解耦，增删或更换媒体目录均不会丢失个人资料。</p>
           </div>
           <div class="media-dir-head-actions">
+            <button class="btn btn-secondary btn-sm" id="forceFullScanBtn" type="button" title="忽略增量缓存，重新解析全部音频标签">全量重扫</button>
+            <button class="btn btn-secondary btn-sm" id="enrichMissingBtn" type="button" title="联网查询 iTunes 补全缺失专辑的曲目">补全缺失专辑</button>
             <button class="btn btn-secondary btn-sm" id="openDuplicatesBtn" type="button">重复曲目检测</button>
             <a class="btn btn-secondary btn-sm" id="downloadBackupBtn" href="${api.backupUrl()}" download>${icon('backup', 14)} 下载曲库备份</a>
           </div>
@@ -5979,6 +5981,28 @@ async function renderSettings(opts = {}) {
     }
   }).catch(() => {});
 
+  $('forceFullScanBtn')?.addEventListener('click', () => triggerScan('', { force: true }));
+  $('enrichMissingBtn')?.addEventListener('click', async () => {
+    const btn = $('enrichMissingBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '正在匹配…'; }
+    try {
+      const res = await api.enrichMissing({ limit: 50 });
+      state.searchCache = null;
+      if (res.totalMissing === 0) {
+        showToast('当前曲库所有歌曲均已有专辑信息', 'success');
+      } else if (res.updated > 0) {
+        const extra = res.remaining > 0 ? `（还有 ${res.remaining} 首可再次点击继续）` : '';
+        showToast(`已联网补全 ${res.updated}/${res.checked} 首歌曲的专辑信息${extra}`, 'success');
+        renderSettings({ preserveScroll: true });
+      } else {
+        showToast(`已检查 ${res.checked} 首缺专辑曲目，暂未找到高置信度匹配`, 'info');
+      }
+    } catch (err) {
+      showToast(`补全失败: ${err.message}`, 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '补全缺失专辑'; }
+    }
+  });
   $('openDuplicatesBtn')?.addEventListener('click', openDuplicatesModal);
   els.viewContainer.querySelectorAll('[data-scan-src-id]').forEach((btn) => {
     btn.addEventListener('click', () => triggerScan(btn.dataset.scanSrcId));
@@ -6497,12 +6521,40 @@ function openEditTrackModal(track) {
         <input type="file" id="editTrackCoverFile" accept="image/jpeg,image/png,image/webp" />
       </div>
       <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="editTrackEnrichBtn" style="margin-right:auto">在线匹配元数据</button>
         <button type="button" class="btn btn-secondary" id="modalCancelBtn">取消</button>
         <button type="submit" class="btn btn-primary" id="editTrackSaveBtn">保存修改</button>
       </div>
     </form>
   `);
   $('modalCancelBtn')?.addEventListener('click', closeModal);
+  $('editTrackEnrichBtn')?.addEventListener('click', async () => {
+    const btn = $('editTrackEnrichBtn');
+    const form = $('editTrackForm');
+    if (!form) return;
+    const title = String(form.elements.title?.value || '').trim();
+    const artist = String(form.elements.artist?.value || '').trim();
+    if (btn) { btn.disabled = true; btn.textContent = '匹配中…'; }
+    try {
+      const res = await api.enrichTrack(track.id, { title, artist, apply: false });
+      const best = res?.best;
+      if (!best) {
+        showToast('未在线找到匹配的专辑信息', 'info');
+      } else {
+        if (best.album && !form.elements.album.value.trim()) form.elements.album.value = best.album;
+        if (best.albumArtist && !form.elements.albumArtist.value.trim()) form.elements.albumArtist.value = best.albumArtist;
+        if (best.genre && !form.elements.genre.value.trim()) form.elements.genre.value = best.genre;
+        if (best.year && !form.elements.year.value.trim()) form.elements.year.value = String(best.year);
+        if (best.trackNumber && !form.elements.trackNumber.value.trim()) form.elements.trackNumber.value = String(best.trackNumber);
+        if (best.discNumber && !form.elements.discNumber.value.trim()) form.elements.discNumber.value = String(best.discNumber);
+        showToast(`已填入匹配结果：${best.album || best.title}（置信度 ${Math.round((best.confidence || 0) * 100)}%），请确认后保存`, 'success');
+      }
+    } catch (err) {
+      showToast(`在线匹配失败: ${err.message}`, 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '在线匹配元数据'; }
+    }
+  });
   $('editTrackForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const saveBtn = $('editTrackSaveBtn');
@@ -7044,13 +7096,14 @@ function startScanStatusPolling({ notifyOnFinish = true } = {}) {
   state.scanPollTimer = setInterval(check, 1000);
 }
 
-async function triggerScan(sourceId = '') {
-  if (els.scanStatusText) els.scanStatusText.textContent = '正在启动扫描…';
+async function triggerScan(sourceId = '', opts = {}) {
+  const force = Boolean(opts && opts.force);
+  if (els.scanStatusText) els.scanStatusText.textContent = force ? '正在启动全量重扫…' : '正在启动扫描…';
   els.scanStatusPill?.classList.remove('hidden');
   try {
     const res = sourceId
-      ? await api.scanSource(sourceId, true)
-      : await api.scanLibrary(true);
+      ? await api.scanSource(sourceId, true, force)
+      : await api.scanLibrary(true, force);
     if (res && res.running) {
       updateScanPillUI(res);
       startScanStatusPolling({ notifyOnFinish: true });

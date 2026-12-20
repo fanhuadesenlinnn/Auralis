@@ -156,6 +156,10 @@ func ScanLocalDirIncremental(
 		}
 	}
 
+	if model.NormalizeAlbumMode(opts.AlbumMode) != model.AlbumModeFolder {
+		ConsolidateCompilationAlbums(tracks)
+	}
+
 	sort.Slice(tracks, func(i, j int) bool {
 		if tracks[i].Album != tracks[j].Album {
 			return tracks[i].Album < tracks[j].Album

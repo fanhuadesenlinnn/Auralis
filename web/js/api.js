@@ -29,8 +29,13 @@ export const api = {
   authLogin: (username, password) =>
     request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   authLogout: () => request('/api/auth/logout', { method: 'POST' }),
-  scanLibrary: (asyncScan = false) =>
-    request(`/api/library/scan${asyncScan ? '?async=1' : ''}`, { method: 'POST' }),
+  scanLibrary: (asyncScan = false, force = false) => {
+    const qs = new URLSearchParams();
+    if (asyncScan) qs.set('async', '1');
+    if (force) qs.set('force', '1');
+    const q = qs.toString();
+    return request(`/api/library/scan${q ? `?${q}` : ''}`, { method: 'POST' });
+  },
   tracks: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
     return request(`/api/tracks${qs ? `?${qs}` : ''}`);
@@ -56,6 +61,10 @@ export const api = {
   },
   updateTrack: (id, patch = {}) =>
     request(`/api/tracks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  enrichTrack: (id, payload = {}) =>
+    request(`/api/tracks/${encodeURIComponent(id)}/enrich`, { method: 'POST', body: JSON.stringify(payload) }),
+  enrichMissing: (payload = {}) =>
+    request('/api/library/enrich-missing', { method: 'POST', body: JSON.stringify(payload) }),
   uploadTrackCover: async (id, file) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -138,8 +147,13 @@ export const api = {
     request(`/api/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testSource: (id) =>
     request(`/api/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
-  scanSource: (id, asyncScan = false) =>
-    request(`/api/sources/${encodeURIComponent(id)}/scan${asyncScan ? '?async=1' : ''}`, { method: 'POST' }),
+  scanSource: (id, asyncScan = false, force = false) => {
+    const qs = new URLSearchParams();
+    if (asyncScan) qs.set('async', '1');
+    if (force) qs.set('force', '1');
+    const q = qs.toString();
+    return request(`/api/sources/${encodeURIComponent(id)}/scan${q ? `?${q}` : ''}`, { method: 'POST' });
+  },
   scanStatus: () => request('/api/library/scan/status'),
   duplicates: () => request('/api/library/duplicates'),
   stats: (range = 'all') => request(`/api/stats?range=${encodeURIComponent(range || 'all')}`),

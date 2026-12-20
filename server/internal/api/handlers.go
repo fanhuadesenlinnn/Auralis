@@ -36,6 +36,7 @@ import (
 	"openmusic/server/internal/connect"
 	"openmusic/server/internal/lxsource"
 	"openmusic/server/internal/lyrics"
+	"openmusic/server/internal/metadata"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
@@ -75,6 +76,7 @@ type Server struct {
 	Store          store.Store
 	WebDAV         *webdav.Client
 	Scraper        lyrics.Scraper
+	Enricher       *metadata.Enricher
 	Hub            *connect.Hub
 	LX             *lxsource.Manager
 	Sessions       *auth.SessionManager
@@ -111,6 +113,7 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		Store:          st,
 		WebDAV:         dav,
 		Scraper:        scr,
+		Enricher:       metadata.NewEnricher(),
 		Hub:            hub,
 		LX:             lxsource.NewManager(cfg.DataDir),
 		Sessions:       auth.NewSessionManager(cfg.DataDir, cfg.AuthSecret, ttl),
@@ -417,6 +420,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
 	mux.HandleFunc("/api/library/scan/status", s.protect(s.handleScanStatus))
 	mux.HandleFunc("/api/library/duplicates", s.protect(s.handleDuplicates))
+	mux.HandleFunc("/api/library/enrich-missing", s.requireAdmin(s.handleEnrichMissing))
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
 	mux.HandleFunc("/api/backup/export", s.requireAdmin(s.handleBackupExport))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
@@ -608,7 +612,13 @@ func (s *Server) buildExistingTrackMap(sourceID string) map[string]model.Track {
 	return existing
 }
 
-func (s *Server) scanSingleSource(ctx context.Context, src model.Source) error {
+const scanLogicVersion = "v2"
+
+func sourceScanSignature(src model.Source) string {
+	return model.NormalizeAlbumMode(src.AlbumMode) + "|" + model.NormalizeFilenamePattern(src.FilenamePattern) + "|" + scanLogicVersion
+}
+
+func (s *Server) scanSingleSource(ctx context.Context, src model.Source, forceFull bool) error {
 	s.scanMu.Lock()
 	s.scanState.SourceID = src.ID
 	s.scanState.SourceName = src.Name
@@ -617,7 +627,14 @@ func (s *Server) scanSingleSource(ctx context.Context, src model.Source) error {
 	s.scanState.Total = 0
 	s.scanMu.Unlock()
 
-	existing := s.buildExistingTrackMap(src.ID)
+	sigKey := "scan_sig:" + src.ID
+	wantSig := sourceScanSignature(src)
+	var existing map[string]model.Track
+	if !forceFull {
+		if prevSig, ok := s.Store.GetMeta(sigKey); ok && prevSig == wantSig {
+			existing = s.buildExistingTrackMap(src.ID)
+		}
+	}
 	onProgress := func(done, total int, phase string) {
 		s.scanMu.Lock()
 		s.scanState.Done = done
@@ -643,6 +660,7 @@ func (s *Server) scanSingleSource(ctx context.Context, src model.Source) error {
 		if err := s.Store.SyncSourceTracks(src.ID, tracks); err != nil {
 			return fmt.Errorf("%s: save failed: %v", src.Name, err)
 		}
+		_ = s.Store.SetMeta(sigKey, wantSig)
 	case model.SourceWebDAV:
 		tracks, err := s.WebDAV.ScanIncremental(ctx, src, existing, onProgress)
 		if err != nil {
@@ -654,6 +672,7 @@ func (s *Server) scanSingleSource(ctx context.Context, src model.Source) error {
 		if err := s.Store.SyncSourceTracks(src.ID, tracks); err != nil {
 			return fmt.Errorf("%s: save failed: %v", src.Name, err)
 		}
+		_ = s.Store.SetMeta(sigKey, wantSig)
 	}
 	return nil
 }
@@ -704,6 +723,11 @@ func (s *Server) finishScan(start time.Time, errs []string) model.ScanResult {
 
 // ScanAll scans all enabled local and WebDAV sources incrementally.
 func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
+	return s.ScanAllWithForce(ctx, false)
+}
+
+// ScanAllWithForce scans all enabled sources, optionally bypassing incremental cache.
+func (s *Server) ScanAllWithForce(ctx context.Context, forceFull bool) (model.ScanResult, error) {
 	s.scanMu.Lock()
 	if s.scanning {
 		s.scanMu.Unlock()
@@ -712,17 +736,17 @@ func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
 	start := s.beginScanLocked("", "")
 	s.scanMu.Unlock()
 
-	return s.runScanAll(ctx, start), nil
+	return s.runScanAll(ctx, start, forceFull), nil
 }
 
-func (s *Server) runScanAll(ctx context.Context, start time.Time) model.ScanResult {
+func (s *Server) runScanAll(ctx context.Context, start time.Time, forceFull bool) model.ScanResult {
 	sources := s.Store.ListSources()
 	var errs []string
 	for _, src := range sources {
 		if !src.Enabled {
 			continue
 		}
-		if err := s.scanSingleSource(ctx, src); err != nil {
+		if err := s.scanSingleSource(ctx, src, forceFull); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -731,6 +755,11 @@ func (s *Server) runScanAll(ctx context.Context, start time.Time) model.ScanResu
 
 // ScanSource scans a single local or WebDAV source incrementally.
 func (s *Server) ScanSource(ctx context.Context, sourceID string) (model.ScanResult, error) {
+	return s.ScanSourceWithForce(ctx, sourceID, false)
+}
+
+// ScanSourceWithForce scans a single source, optionally bypassing incremental cache.
+func (s *Server) ScanSourceWithForce(ctx context.Context, sourceID string, forceFull bool) (model.ScanResult, error) {
 	src, err := s.Store.GetSource(sourceID)
 	if err != nil {
 		return model.ScanResult{}, err
@@ -743,18 +772,18 @@ func (s *Server) ScanSource(ctx context.Context, sourceID string) (model.ScanRes
 	start := s.beginScanLocked(src.ID, src.Name)
 	s.scanMu.Unlock()
 
-	return s.runScanSource(ctx, src, start), nil
+	return s.runScanSource(ctx, src, start, forceFull), nil
 }
 
-func (s *Server) runScanSource(ctx context.Context, src model.Source, start time.Time) model.ScanResult {
+func (s *Server) runScanSource(ctx context.Context, src model.Source, start time.Time, forceFull bool) model.ScanResult {
 	var errs []string
-	if err := s.scanSingleSource(ctx, src); err != nil {
+	if err := s.scanSingleSource(ctx, src, forceFull); err != nil {
 		errs = append(errs, err.Error())
 	}
 	return s.finishScan(start, errs)
 }
 
-func (s *Server) startAsyncScanAll() (ScanState, error) {
+func (s *Server) startAsyncScanAll(forceFull bool) (ScanState, error) {
 	s.scanMu.Lock()
 	if s.scanning {
 		s.scanMu.Unlock()
@@ -767,12 +796,12 @@ func (s *Server) startAsyncScanAll() (ScanState, error) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		s.runScanAll(ctx, start)
+		s.runScanAll(ctx, start, forceFull)
 	}()
 	return state, nil
 }
 
-func (s *Server) startAsyncScanSource(sourceID string) (ScanState, error) {
+func (s *Server) startAsyncScanSource(sourceID string, forceFull bool) (ScanState, error) {
 	src, err := s.Store.GetSource(sourceID)
 	if err != nil {
 		return ScanState{}, err
@@ -789,7 +818,7 @@ func (s *Server) startAsyncScanSource(sourceID string) (ScanState, error) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		s.runScanSource(ctx, src, start)
+		s.runScanSource(ctx, src, start, forceFull)
 	}()
 	return state, nil
 }
@@ -1603,8 +1632,10 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	asyncParam := strings.TrimSpace(r.URL.Query().Get("async"))
+	forceParam := strings.TrimSpace(r.URL.Query().Get("force"))
+	forceFull := forceParam == "1" || strings.EqualFold(forceParam, "true")
 	if asyncParam == "1" || strings.EqualFold(asyncParam, "true") {
-		state, err := s.startAsyncScanAll()
+		state, err := s.startAsyncScanAll(forceFull)
 		if err != nil {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
@@ -1612,7 +1643,7 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, state)
 		return
 	}
-	res, err := s.ScanAll(r.Context())
+	res, err := s.ScanAllWithForce(r.Context(), forceFull)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
@@ -2104,6 +2135,11 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 		}
 		s.invalidateCoverCache(id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "enrich" {
+		s.handleTrackEnrich(w, r, id)
 		return
 	}
 
@@ -2919,8 +2955,10 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		asyncParam := strings.TrimSpace(r.URL.Query().Get("async"))
+		forceParam := strings.TrimSpace(r.URL.Query().Get("force"))
+		forceFull := forceParam == "1" || strings.EqualFold(forceParam, "true")
 		if asyncParam == "1" || strings.EqualFold(asyncParam, "true") {
-			state, err := s.startAsyncScanSource(id)
+			state, err := s.startAsyncScanSource(id, forceFull)
 			if err != nil {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 				return
@@ -2928,7 +2966,7 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusAccepted, state)
 			return
 		}
-		res, err := s.ScanSource(r.Context(), id)
+		res, err := s.ScanSourceWithForce(r.Context(), id, forceFull)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})

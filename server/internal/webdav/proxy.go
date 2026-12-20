@@ -460,6 +460,10 @@ func (c *Client) ScanIncremental(
 		wg.Wait()
 	}
 
+	if albumMode != model.AlbumModeFolder {
+		scanner.ConsolidateCompilationAlbums(tracks)
+	}
+
 	sort.Slice(tracks, func(i, j int) bool {
 		if tracks[i].Album != tracks[j].Album {
 			return tracks[i].Album < tracks[j].Album
