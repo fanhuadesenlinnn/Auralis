@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v15';
+const SHELL_CACHE = 'auralis-shell-v17';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [
@@ -12,6 +12,7 @@ const SHELL_ASSETS = [
   '/js/connect.js',
   '/js/lrc.js',
   '/js/offline.js',
+  '/js/quality.js',
   '/js/player.js',
   '/js/app.js',
   '/js/lx.js',

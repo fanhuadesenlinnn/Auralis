@@ -68,124 +68,13 @@ func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
 		if strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
-
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		ct, ok := audioExts[ext]
-		if !ok {
-			return nil
-		}
-		if ext == ".mp3" {
-			if _, isMP4 := ID3MP4Offset(p); isMP4 {
-				ext = ".m4a"
-				ct = audioExts[".m4a"]
-			}
-		}
-
 		fi, err := d.Info()
 		if err != nil {
 			return nil
 		}
-
-		rel, err := filepath.Rel(absRoot, p)
-		if err != nil {
-			rel = d.Name()
+		if tr, ok := scanLocalFileWithCache(sourceID, absRoot, p, fi, coverCache, now); ok {
+			tracks = append(tracks, tr)
 		}
-
-		dir := filepath.Dir(p)
-		stem := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
-		title, artist, trackNum := ParseFilename(stem)
-		album, dirArtist := inferFromPath(absRoot, dir)
-		if artist == "" {
-			artist = dirArtist
-		}
-
-		year := 0
-		genre := ""
-		discNum := 0
-		duration := 0
-		bitRate := 0
-		rgTrack := 0.0
-		rgAlbum := 0.0
-		embeddedCover := false
-		if meta, ok := ReadAudioMetadata(p); ok {
-			if meta.Title != "" {
-				title = meta.Title
-			}
-			if meta.Artist != "" {
-				artist = meta.Artist
-			}
-			if meta.Album != "" {
-				album = meta.Album
-			}
-			if meta.Year > 0 {
-				year = meta.Year
-			}
-			if meta.Genre != "" {
-				genre = meta.Genre
-			}
-			if meta.Track > 0 {
-				trackNum = meta.Track
-			}
-			if meta.Disc > 0 {
-				discNum = meta.Disc
-			}
-			if meta.Duration > 0 {
-				duration = meta.Duration
-			}
-			if meta.BitRate > 0 {
-				bitRate = meta.BitRate
-			}
-			rgTrack = meta.ReplayGainTrack
-			rgAlbum = meta.ReplayGainAlbum
-			embeddedCover = meta.HasEmbeddedArt
-		}
-
-		if title == "" {
-			title = stem
-		}
-		if artist == "" {
-			artist = "Unknown Artist"
-		}
-		if album == "" {
-			album = "Singles"
-		}
-
-		coverPath := findSidecarCover(dir, stem, coverCache)
-		lyricsPath := findSidecarLyrics(dir, stem)
-
-		artistID := StableID("ar", strings.ToLower(artist))
-		albumID := StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(album))
-		trackID := StableID("tr", sourceID+"|"+filepath.ToSlash(rel))
-
-		tracks = append(tracks, model.Track{
-			ID:              trackID,
-			Title:           title,
-			Artist:          artist,
-			ArtistID:        artistID,
-			Album:           album,
-			AlbumID:         albumID,
-			Genre:           genre,
-			Year:            year,
-			TrackNumber:     trackNum,
-			DiscNumber:      discNum,
-			Duration:        duration,
-			Size:            fi.Size(),
-			BitRate:         bitRate,
-			Suffix:          strings.TrimPrefix(ext, "."),
-			ContentType:     ct,
-			SourceID:        sourceID,
-			SourceType:      model.SourceLocal,
-			Location:        p,
-			CoverPath:       coverPath,
-			EmbeddedCover:   embeddedCover,
-			HasCover:        coverPath != "" || embeddedCover,
-			LyricsPath:      lyricsPath,
-			HasLyrics:       lyricsPath != "",
-			ReplayGainTrack: rgTrack,
-			ReplayGainAlbum: rgAlbum,
-			AddedAt:         now,
-			ModifiedAt:      fi.ModTime(),
-		})
 		return nil
 	})
 	if err != nil {
@@ -202,6 +91,146 @@ func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
 		return tracks[i].Title < tracks[j].Title
 	})
 	return tracks, nil
+}
+
+// ScanLocalFile indexes a single local audio file inside rootDir for incremental library updates.
+func ScanLocalFile(sourceID, rootDir, filePath string) (model.Track, error) {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return model.Track{}, err
+	}
+	absFile, err := filepath.Abs(filePath)
+	if err != nil {
+		return model.Track{}, err
+	}
+	fi, err := os.Stat(absFile)
+	if err != nil {
+		return model.Track{}, err
+	}
+	if fi.IsDir() {
+		return model.Track{}, os.ErrInvalid
+	}
+	tr, ok := scanLocalFileWithCache(sourceID, absRoot, absFile, fi, make(map[string]string), time.Now())
+	if !ok {
+		return model.Track{}, os.ErrInvalid
+	}
+	return tr, nil
+}
+
+func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCache map[string]string, now time.Time) (model.Track, bool) {
+	name := filepath.Base(p)
+	ext := strings.ToLower(filepath.Ext(name))
+	ct, ok := audioExts[ext]
+	if !ok {
+		return model.Track{}, false
+	}
+	if ext == ".mp3" {
+		if _, isMP4 := ID3MP4Offset(p); isMP4 {
+			ext = ".m4a"
+			ct = audioExts[".m4a"]
+		}
+	}
+
+	rel, err := filepath.Rel(absRoot, p)
+	if err != nil {
+		rel = name
+	}
+
+	dir := filepath.Dir(p)
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	title, artist, trackNum := ParseFilename(stem)
+	album, dirArtist := inferFromPath(absRoot, dir)
+	if artist == "" {
+		artist = dirArtist
+	}
+
+	year := 0
+	genre := ""
+	discNum := 0
+	duration := 0
+	bitRate := 0
+	rgTrack := 0.0
+	rgAlbum := 0.0
+	embeddedCover := false
+	if meta, ok := ReadAudioMetadata(p); ok {
+		if meta.Title != "" {
+			title = meta.Title
+		}
+		if meta.Artist != "" {
+			artist = meta.Artist
+		}
+		if meta.Album != "" {
+			album = meta.Album
+		}
+		if meta.Year > 0 {
+			year = meta.Year
+		}
+		if meta.Genre != "" {
+			genre = meta.Genre
+		}
+		if meta.Track > 0 {
+			trackNum = meta.Track
+		}
+		if meta.Disc > 0 {
+			discNum = meta.Disc
+		}
+		if meta.Duration > 0 {
+			duration = meta.Duration
+		}
+		if meta.BitRate > 0 {
+			bitRate = meta.BitRate
+		}
+		rgTrack = meta.ReplayGainTrack
+		rgAlbum = meta.ReplayGainAlbum
+		embeddedCover = meta.HasEmbeddedArt
+	}
+
+	if title == "" {
+		title = stem
+	}
+	if artist == "" {
+		artist = "Unknown Artist"
+	}
+	if album == "" {
+		album = "Singles"
+	}
+
+	coverPath := findSidecarCover(dir, stem, coverCache)
+	lyricsPath := findSidecarLyrics(dir, stem)
+
+	artistID := StableID("ar", strings.ToLower(artist))
+	albumID := StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(album))
+	trackID := StableID("tr", sourceID+"|"+filepath.ToSlash(rel))
+
+	return model.Track{
+		ID:              trackID,
+		Title:           title,
+		Artist:          artist,
+		ArtistID:        artistID,
+		Album:           album,
+		AlbumID:         albumID,
+		Genre:           genre,
+		Year:            year,
+		TrackNumber:     trackNum,
+		DiscNumber:      discNum,
+		Duration:        duration,
+		Size:            fi.Size(),
+		BitRate:         bitRate,
+		Suffix:          strings.TrimPrefix(ext, "."),
+		ContentType:     ct,
+		SourceID:        sourceID,
+		SourceType:      model.SourceLocal,
+		Location:        p,
+		CoverPath:       coverPath,
+		EmbeddedCover:   embeddedCover,
+		HasCover:        coverPath != "" || embeddedCover,
+		LyricsPath:      lyricsPath,
+		HasLyrics:       lyricsPath != "",
+		ReplayGainTrack: rgTrack,
+		ReplayGainAlbum: rgAlbum,
+		AddedAt:         now,
+		ModifiedAt:      fi.ModTime(),
+	}, true
 }
 
 // ParseLRC parses raw LRC text into sorted timestamped lines.

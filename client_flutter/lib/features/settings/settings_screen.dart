@@ -80,8 +80,8 @@ class SettingsScreen extends StatelessWidget {
                     onChanged: config.setDarkMode,
                   ),
                   ListTile(
-                    title: const Text('在线播放音质 / 实时转码'),
-                    subtitle: const Text('切换后将在当前播放进度立即生效；弱网推荐 Opus 128k'),
+                    title: const Text('全局音质偏好'),
+                    subtitle: const Text('所有音源与离线缓存统一生效；切换后当前播放立即重载'),
                     trailing: DropdownButton<String>(
                       value: config.streamQuality,
                       underline: const SizedBox.shrink(),
@@ -92,25 +92,7 @@ class SettingsScreen extends StatelessWidget {
                         await onQualityChanged?.call();
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('在线播放音质已更新并立即生效')),
-                          );
-                        }
-                      },
-                    ),
-                  ),
-                  ListTile(
-                    title: const Text('离线缓存与下载音质'),
-                    subtitle: const Text('独立于在线播放音质，平衡本地存储占用与听感'),
-                    trailing: DropdownButton<String>(
-                      value: config.downloadQuality,
-                      underline: const SizedBox.shrink(),
-                      items: _qualityItems,
-                      onChanged: (v) async {
-                        if (v == null) return;
-                        await config.setDownloadQuality(v);
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('离线缓存与下载音质已更新')),
+                            const SnackBar(content: Text('全局音质偏好已更新并立即生效')),
                           );
                         }
                       },

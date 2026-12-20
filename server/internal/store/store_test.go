@@ -92,13 +92,38 @@ func TestJSONStorePersistenceAndMasking(t *testing.T) {
 		t.Fatalf("expected 1 playlist track after reload, err=%v len=%d", err, len(tracks))
 	}
 
-	// Verify ListPlaylists matches GetPlaylist when tracks are removed.
+	// Verify playlist entry survives source removal as an unavailable snapshot (CoverID cleared)
+	// and automatically rebinds when another source adds a matching canonical track.
 	if err := st2.ReplaceSourceTracks(src.ID, nil); err != nil {
 		t.Fatalf("ReplaceSourceTracks empty: %v", err)
 	}
 	pls := st2.ListPlaylists()
-	if len(pls) != 1 || pls[0].TrackCount != 0 || pls[0].CoverID != "" {
-		t.Fatalf("expected stale track to be excluded from ListPlaylists, got %+v", pls)
+	if len(pls) != 1 || pls[0].TrackCount != 1 || pls[0].CoverID != "" {
+		t.Fatalf("expected snapshot track to be preserved with empty CoverID, got %+v", pls)
+	}
+	_, offlineTracks, err := st2.GetPlaylist(pl.ID)
+	if err != nil || len(offlineTracks) != 1 || !offlineTracks[0].Unavailable {
+		t.Fatalf("expected unavailable snapshot track, err=%v tracks=%+v", err, offlineTracks)
+	}
+	if err := st2.UpsertTrack(model.Track{
+		ID:          "tr-new-local",
+		Title:       "Midnight",
+		Artist:      "Artist A",
+		ArtistID:    "ar-2",
+		Album:       "Album X",
+		AlbumID:     "al-2",
+		Suffix:      "flac",
+		ContentType: "audio/flac",
+		SourceID:    "src-local",
+		SourceType:  model.SourceLocal,
+		AddedAt:     now,
+		ModifiedAt:  now,
+	}); err != nil {
+		t.Fatalf("UpsertTrack rebind: %v", err)
+	}
+	_, reboundTracks, err := st2.GetPlaylist(pl.ID)
+	if err != nil || len(reboundTracks) != 1 || reboundTracks[0].Unavailable || reboundTracks[0].ID != "tr-new-local" {
+		t.Fatalf("expected playlist track to auto-rebind to tr-new-local, err=%v tracks=%+v", err, reboundTracks)
 	}
 }
 

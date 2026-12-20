@@ -201,3 +201,38 @@
 | Go / Dart / JS 词法括号平衡校验 | 字符串与注释感知词法扫描全部 17 个修改代码文件 | **通过**（17/17 文件 0 失配） |
 | 跨文件调用契约复核 | 检查 `downloadUrl` / `setDownloadQuality` / `reloadCurrentQuality` / `willUseCache` / `buildDownloadFilename` / `lxStreamHTTPClient` / `download.view` 全部调用点 | **通过**（签名与导入全部对齐） |
 | Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |
+
+### 第五轮追加收敛：全局统一音质模型 & 在线下载降级确认（100% 覆盖）
+
+- **收敛要点**：
+  1. 新增 `web/js/quality.js` 作为全端统一音质模型（`母带 / Hi-Res`、`无损品质`、`极高 320k`、`省流 128k`），本地、WebDAV、LX 在线音源与离线缓存共用同一套偏好，底层自动映射，移除设置页与 LX 搜索页割裂的独立音质下拉框。
+  2. 本地 / WebDAV 曲目下载直接导出原文件（`api.downloadUrl(id, 'original')`），不再在设置页或菜单中展示冗余的「本地下载音质」配置；Flutter `AppConfig` 与 `SettingsScreen` 同步收敛为单一全局音质偏好。
+  3. 在线多码率音源下载前对比期望音质与实际解析音质（`isLxQualityDowngraded`）：若低于预期且策略为询问（默认），通过 `confirmDownloadDowngradeModal` 弹窗询问用户是否改为下载实际可用音质，支持「本次会话不再提示」与设置页「期望下载音质不可用时」策略切换。
+  4. `web/sw.js` 纳入 `/js/quality.js` 并递增至 `auralis-shell-v16`。
+
+---
+
+## 第六轮全仓整改回执：首页统计迁移、下载直存私有本地库与音源无关资料库（2026-12-19）
+
+### 整改清单（100% 覆盖）
+
+| 编号 | 维度 | 涉及文件 | 整改内容 | 状态 |
+| --- | --- | --- | --- | :---: |
+| L6-A1 | 页面信息架构 | `web/js/app.js`, `web/styles.css` | 移除 `renderHome()` 中的 `.stats-grid`（曲目总数/专辑数量/艺人数量/音源连接），集中迁入 `renderSettings()` 顶部「曲库与音源概览」卡片并附带快捷扫描按钮。 | 已修复 |
+| L6-B1 | 单文件增量扫描 | `server/internal/scanner/scanner.go`, `server/internal/store/store.go`, `server/internal/store/sqlite_store.go` | 抽离 `scanner.ScanLocalFile(sourceID, rootDir, filePath)` 与 `scanLocalFileWithCache`，扩展 `Store.UpsertTrack(track)`（同时支持 SQLite 与 JSONStore），支持下载落盘后即时单文件增量入库。 | 已修复 |
+| L6-B2 | 下载目标与安全落盘 | `server/internal/api/handlers.go`, `server/internal/api/lx_handlers.go` | 新增 `GET /api/download-targets`（检测本地目录可写/`readOnly` 及一级子目录）与 `POST /api/lx/save-to-library`（严格 `absRoot` 前缀防路径穿越、临时文件原子重命名、可选子目录及 `艺人/专辑` 归档、即时扫描与元数据补全入库）。 | 已修复 |
+| L6-B3 | 前端下载目的地与本地目录管理 | `web/js/api.js`, `web/js/quality.js`, `web/js/app.js`, `web/js/lx.js`, `web/styles.css` | 持久化 `openmusic_download_destination`（`library` / `browser`、`sourceId`、`subDir`、`organizeByArtistAlbum`）；设置页新增「在线下载保存位置」卡片（标注可写/只读、子目录快捷芯片、实时路径预览）及「添加本地目录音源」表单；无可用可写目录时自动优雅回退浏览器下载。 | 已修复 |
+| L6-C1 | 音源无关曲目规范键与快照模型 | `server/internal/model/models.go`, `server/internal/store/canonical.go` | 新增 `SourceOnline`、`Track.CanonicalKey`、`Track.Unavailable`、`Track.CoverURL`、`TrackSnapshot` 与 `Playlist.TrackSnapshots`；实现 `CanonicalTrackKey`（归一化 `artist\|title`）、`PickBestTrack`（优先无损/高码率/近时长）与 `SyntheticTrackFromSnapshot`。 | 已修复 |
+| L6-C2 | 双存储引擎三层动态解析 | `server/internal/store/store.go`, `server/internal/store/sqlite_store.go` | SQLite 增量 `ALTER TABLE` 迁移（为 `tracks`/`playlist_tracks`/`starred_tracks`/`play_history` 增补快照与规范键列并自动回填）；`JSONStore` 与 `SQLiteStore` 统一实现三层动态解析（精确 `track_id` → 规范键最优音质重绑 → 离线占位 `Unavailable: true`）与跨源安全取消收藏/移出歌单。 | 已修复 |
+| L6-C3 | 在线曲目收藏/歌单/历史与离线态 UI | `server/internal/api/handlers.go`, `web/js/api.js`, `web/js/lx.js`, `web/js/player.js`, `web/js/app.js`, `web/styles.css`, `web/sw.js` | `star`/`scrobble`/`playlist tracks` 接口支持附带 `TrackSnapshot`；LX 搜索结果行新增 `♡` 收藏与 `＋歌单` 按钮；播放器上报支持在线曲目快照；曲目表与右键菜单清晰标识「音源离线」状态、拦截无效播放并提供一键「重寻」；Flutter OpenSubsonic `fromSubsonic` 模型已核验兼容；`web/sw.js` 升级至 `auralis-shell-v17`。 | 已修复 |
+
+### 第六轮增量回归门禁与零残留扫描结果
+
+| 验证项 | 检查方式 | 结果 |
+| --- | --- | :---: |
+| Web JS / SW 语法全量校验 | `/opt/homebrew/bin/node --check web/js/*.js web/sw.js` | **通过**（0 错误） |
+| CSS `<12px` 字号零残留扫描 | 全量正则扫描 `web/styles.css` | **通过**（0 处残留） |
+| Web JS 调试日志 / 原生弹窗扫描 | 全量扫描 `web/js/*.js` | **通过**（0 处残留） |
+| Go / Dart 词法括号平衡校验 | 字符串与注释感知词法扫描（36 个 Go 文件 + 11 个 Dart 文件） | **通过**（47/47 文件 0 失配） |
+| 跨文件符号与契约联动复核 | 验证 `UpsertTrack` / `ScanLocalFile` / `handleDownloadTargets` / `handleLXSaveToLibrary` / `StarTrackSnapshot` / `AddTrackSnapshotToPlaylist` / `RecordPlaySnapshot` / `resolveSnapshotLocked` / `downloadLxTrack` / `renderHome` 去噪 | **通过**（全部对齐） |
+| Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |

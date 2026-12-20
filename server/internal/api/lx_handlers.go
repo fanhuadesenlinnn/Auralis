@@ -2,13 +2,20 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
+	"openmusic/server/internal/store"
 )
 
 // handleLX is the REST surface for the optional LX custom-source host.
@@ -107,6 +114,8 @@ func (s *Server) handleLX(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 	case "stream":
 		s.handleLXStream(w, r)
+	case "save-to-library":
+		s.handleLXSaveToLibrary(w, r)
 	default:
 		// /api/lx/sources/{id}[/{action}]
 		if strings.HasPrefix(path, "sources/") {
@@ -256,6 +265,271 @@ func extFromContentType(ct string) string {
 
 func methodNotAllowed(w http.ResponseWriter) {
 	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+}
+
+func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		Token                 string `json:"token"`
+		StreamToken           string `json:"streamToken"`
+		Quality               string `json:"quality"`
+		SourceID              string `json:"sourceId"`
+		SubDir                string `json:"subDir"`
+		OrganizeByArtistAlbum bool   `json:"organizeByArtistAlbum"`
+		Title                 string `json:"title"`
+		Artist                string `json:"artist"`
+		Album                 string `json:"album"`
+		Duration              int    `json:"duration"`
+		Cover                 string `json:"cover"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(body.Token) == "" && strings.TrimSpace(body.StreamToken) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "token or streamToken is required"})
+		return
+	}
+
+	// 1. Resolve target local source
+	var targetSrc model.Source
+	var found bool
+	if strings.TrimSpace(body.SourceID) != "" {
+		src, err := s.Store.GetSource(strings.TrimSpace(body.SourceID))
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "target local source not found"})
+			return
+		}
+		if src.Type != model.SourceLocal || !src.Enabled {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target source must be an enabled local directory"})
+			return
+		}
+		targetSrc = src
+		found = true
+	} else {
+		for _, src := range s.Store.ListSources() {
+			if src.Type == model.SourceLocal && src.Enabled && isDirWritable(src.Path) {
+				targetSrc = src
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "没有可用的可写本地曲库目录，请先在设置中配置可写目录或改用浏览器下载"})
+		return
+	}
+	if !isDirWritable(targetSrc.Path) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("目录「%s」为只读权限，无法直接写入，请挂载为读写或选择其他目录", targetSrc.Name)})
+		return
+	}
+
+	// 2. Resolve upstream audio URL
+	var rawURL, suggestedName, resolvedQuality string
+	if st := strings.TrimSpace(body.StreamToken); st != "" {
+		if u, name, ok := s.LX.GetTicket(st); ok {
+			rawURL = u
+			suggestedName = name
+			resolvedQuality = body.Quality
+		}
+	}
+	if rawURL == "" && strings.TrimSpace(body.Token) != "" {
+		if u, name, ok := s.LX.GetTicket(strings.TrimSpace(body.Token)); ok {
+			rawURL = u
+			suggestedName = name
+			resolvedQuality = body.Quality
+		} else {
+			res, err := s.LX.ResolveToken(r.Context(), strings.TrimSpace(body.Token), strings.TrimSpace(body.Quality))
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "解析在线音源失败: " + err.Error()})
+				return
+			}
+			rawURL = res.URL
+			resolvedQuality = res.Quality
+		}
+	}
+	if rawURL == "" {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "未获取到有效音频下载地址"})
+		return
+	}
+
+	// 3. Compute safe target directory within absRoot
+	absRoot, err := filepath.Abs(targetSrc.Path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid source root path"})
+		return
+	}
+	relParts := sanitizeSubDirParts(body.SubDir)
+	if body.OrganizeByArtistAlbum {
+		artistPart := sanitizePathSegment(body.Artist)
+		if artistPart == "" {
+			artistPart = "Unknown Artist"
+		}
+		albumPart := sanitizePathSegment(body.Album)
+		if albumPart == "" {
+			albumPart = "Singles"
+		}
+		relParts = append(relParts, artistPart, albumPart)
+	}
+	targetDir := absRoot
+	if len(relParts) > 0 {
+		targetDir = filepath.Join(append([]string{absRoot}, relParts...)...)
+	}
+	absTargetDir, err := filepath.Abs(targetDir)
+	if err != nil || (absTargetDir != absRoot && !strings.HasPrefix(absTargetDir, absRoot+string(os.PathSeparator))) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "非法子目录路径"})
+		return
+	}
+	if err := os.MkdirAll(absTargetDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建目标目录失败: " + err.Error()})
+		return
+	}
+
+	// 4. Download audio stream to temp file and atomically rename
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX library saver)")
+	resp, err := lxStreamHTTPClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "下载上游音频失败: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)})
+		return
+	}
+
+	ext := extFromContentType(resp.Header.Get("Content-Type"))
+	if uParsed, err := url.Parse(rawURL); err == nil {
+		urlExt := strings.ToLower(filepath.Ext(uParsed.Path))
+		if hasAudioExt("a" + urlExt) {
+			ext = urlExt
+		}
+	}
+	if strings.Contains(strings.ToLower(resolvedQuality), "flac") {
+		ext = ".flac"
+	}
+
+	baseName := ""
+	if strings.TrimSpace(body.Artist) != "" && strings.TrimSpace(body.Title) != "" {
+		baseName = sanitizePathSegment(body.Artist + " - " + body.Title)
+	} else if strings.TrimSpace(body.Title) != "" {
+		baseName = sanitizePathSegment(body.Title)
+	} else if strings.TrimSpace(suggestedName) != "" {
+		baseName = sanitizePathSegment(strings.TrimSuffix(suggestedName, filepath.Ext(suggestedName)))
+	} else {
+		baseName = fmt.Sprintf("track-%d", time.Now().Unix())
+	}
+	finalPath := filepath.Join(absTargetDir, baseName+ext)
+	absFinal, err := filepath.Abs(finalPath)
+	if err != nil || !strings.HasPrefix(absFinal, absRoot+string(os.PathSeparator)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "非法目标文件路径"})
+		return
+	}
+
+	tmpFile, err := os.CreateTemp(absTargetDir, ".auralis-dl-*.tmp")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建临时文件失败: " + err.Error()})
+		return
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	written, copyErr := io.Copy(tmpFile, resp.Body)
+	closeErr := tmpFile.Close()
+	if copyErr != nil || closeErr != nil || written == 0 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "写入音频文件失败或文件为空"})
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		// Non-fatal on some filesystems
+	}
+	if err := os.Rename(tmpPath, absFinal); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存文件到目标目录失败: " + err.Error()})
+		return
+	}
+	cleanupTmp = false
+
+	// 5. Incremental single-file scan and upsert into store
+	tr, scanErr := scanner.ScanLocalFile(targetSrc.ID, targetSrc.Path, absFinal)
+	if scanErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "文件已保存但入库扫描失败: " + scanErr.Error()})
+		return
+	}
+	// Enrich missing metadata from LX hit info
+	metaChanged := false
+	if strings.TrimSpace(body.Title) != "" && (tr.Title == "" || tr.Title == baseName) {
+		tr.Title = strings.TrimSpace(body.Title)
+		metaChanged = true
+	}
+	if strings.TrimSpace(body.Artist) != "" && (tr.Artist == "" || tr.Artist == "Unknown Artist") {
+		tr.Artist = strings.TrimSpace(body.Artist)
+		metaChanged = true
+	}
+	if strings.TrimSpace(body.Album) != "" && (tr.Album == "" || tr.Album == "Singles") {
+		tr.Album = strings.TrimSpace(body.Album)
+		metaChanged = true
+	}
+	if tr.Duration == 0 && body.Duration > 0 {
+		tr.Duration = body.Duration
+	}
+	if metaChanged {
+		tr.ArtistID = scanner.StableID("ar", strings.ToLower(tr.Artist))
+		tr.AlbumID = scanner.StableID("al", strings.ToLower(tr.Artist)+"|"+strings.ToLower(tr.Album))
+	}
+	tr.CanonicalKey = store.CanonicalTrackKey(tr.Artist, tr.Title)
+	if err := s.Store.UpsertTrack(tr); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入曲库索引失败: " + err.Error()})
+		return
+	}
+	relPath, _ := filepath.Rel(absRoot, absFinal)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"track":        tr,
+		"savedPath":    absFinal,
+		"relativePath": filepath.ToSlash(relPath),
+		"sourceId":     targetSrc.ID,
+		"sourceName":   targetSrc.Name,
+		"quality":      resolvedQuality,
+		"bytes":        written,
+	})
+}
+
+func sanitizePathSegment(s string) string {
+	s = strings.TrimSpace(s)
+	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_", "\r", "", "\n", "")
+	s = strings.TrimSpace(replacer.Replace(s))
+	s = strings.Trim(s, ".")
+	return strings.TrimSpace(s)
+}
+
+func sanitizeSubDirParts(subDir string) []string {
+	raw := strings.ReplaceAll(strings.TrimSpace(subDir), "\\", "/")
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, "/") {
+		p := strings.TrimSpace(part)
+		if p == "" || p == "." || p == ".." {
+			continue
+		}
+		p = sanitizePathSegment(p)
+		if p != "" && p != "." && p != ".." {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // nodeAvailable tells the settings UI whether the server can spawn the JS host.

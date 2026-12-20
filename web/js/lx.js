@@ -1,6 +1,17 @@
 // Optional LX Music custom-source UI helpers for Auralis.
-// Only shows the online search section when the feature is enabled in Settings.
+// Uses the unified global audio quality preferences from quality.js.
 import { api } from './api.js';
+import {
+  isLxQualityDowngraded,
+  LX_QUALITY_ORDER,
+  lxQualityLabel,
+  pickClosestLxQuality,
+  shortUnifiedQuality,
+  shouldAutoAcceptDowngrade,
+  toLxQuality,
+} from './quality.js';
+
+export { lxQualityLabel };
 
 export const LX_EXAMPLES = [
   'https://raw.githubusercontent.com/pdone/lx-music-source/main/fish/latest.js',
@@ -8,43 +19,6 @@ export const LX_EXAMPLES = [
 ];
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
-export const LX_QUALITY_ORDER = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'];
-
-export function lxQualityLabel(q) {
-  return ({ '128k': '标准 128k', '320k': '极高 320k', flac: '无损 FLAC', flac24bit: '母带 24bit', hires: 'Hi-Res', atmos: '杜比全景声', master: '臻品母带' }[String(q || '').toLowerCase()] || q || '默认');
-}
-
-export function getLxPlayQuality() {
-  return localStorage.getItem('openmusic_lx_quality') || '320k';
-}
-
-export function setLxPlayQuality(q) {
-  if (q) localStorage.setItem('openmusic_lx_quality', q);
-}
-
-export function getLxDownloadQuality() {
-  return localStorage.getItem('openmusic_lx_download_quality') || 'flac';
-}
-
-export function setLxDownloadQuality(q) {
-  if (q) localStorage.setItem('openmusic_lx_download_quality', q);
-}
-
-function pickClosestLxQuality(quals, preferred) {
-  if (!quals.length) return preferred || '320k';
-  if (quals.includes(preferred)) return preferred;
-  const prefIdx = LX_QUALITY_ORDER.indexOf(preferred);
-  if (prefIdx >= 0) {
-    for (let i = prefIdx - 1; i >= 0; i--) {
-      if (quals.includes(LX_QUALITY_ORDER[i])) return LX_QUALITY_ORDER[i];
-    }
-    for (let i = prefIdx + 1; i < LX_QUALITY_ORDER.length; i++) {
-      if (quals.includes(LX_QUALITY_ORDER[i])) return LX_QUALITY_ORDER[i];
-    }
-  }
-  return quals[0];
-}
 
 /** Build the compact LX card shown inside Settings > 音源与设置. */
 export function buildLxSettingsHtml(st) {
@@ -154,8 +128,9 @@ function parseIntervalMs(text) {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
-export function lxHitToTrack(hit, resolved) {
-  const q = resolved.quality || '128k';
+export function lxHitToTrack(hit, resolved = {}) {
+  const r = resolved || {};
+  const q = r.quality || '128k';
   const lossless = /flac/i.test(q) || /hi|atmos|master/i.test(q);
   return {
     id: `lx:${hit.token}`,
@@ -166,7 +141,7 @@ export function lxHitToTrack(hit, resolved) {
     suffix: lossless ? 'flac' : 'mp3', contentType: lossless ? 'audio/flac' : 'audio/mpeg',
     hasCover: Boolean(hit.cover), cover: hit.cover || '',
     sourceType: 'lx', sourceId: hit.scriptId, sourceName: hit.scriptName || 'LX',
-    lxToken: hit.token, lxQuality: q, lxStreamUrl: resolved.streamUrl,
+    lxToken: hit.token, lxQuality: q, lxStreamUrl: r.streamUrl || '',
   };
 }
 
@@ -190,19 +165,17 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   if (!container) return;
   document.getElementById('lxResultsSection')?.remove();
   const sec = document.createElement('section'); sec.className = 'section-block lx-results-section'; sec.id = 'lxResultsSection';
-  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源 · LX</h2><span class="lx-results-sub">来自 LX 自定义源的在线结果，不写入本地曲库</span></div><div class="lx-quality-controls"><div class="lx-quality-wrap"><label for="lxQualitySelect">播放音质</label><select id="lxQualitySelect"></select></div><div class="lx-quality-wrap"><label for="lxDownloadQualitySelect">下载音质</label><select id="lxDownloadQualitySelect"></select></div></div></div><div class="lx-results-body"><div class="lx-loading">正在查询 LX 在线音源…</div></div>`;
+  const playUnifiedQ = () => (opts.getPlayQuality ? opts.getPlayQuality() : 'original');
+  const dlUnifiedQ = () => (opts.getDownloadQuality ? opts.getDownloadQuality() : playUnifiedQ());
+  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源 · LX</h2><span class="lx-results-sub">跟随全局统一音质偏好 · 支持收藏、加入歌单或直接下载入库</span></div><button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button></div><div class="lx-results-body"><div class="lx-loading">正在查询 LX 在线音源…</div></div>`;
   container.appendChild(sec);
   const body = sec.querySelector('.lx-results-body');
-  const sel = sec.querySelector('#lxQualitySelect');
-  const dlSel = sec.querySelector('#lxDownloadQualitySelect');
   const quals = [...new Set(searchable.flatMap((x) => x.so.qualitys || []))];
   quals.sort((a, b) => { const ia = LX_QUALITY_ORDER.indexOf(a), ib = LX_QUALITY_ORDER.indexOf(b); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib); });
-  const savedPlayQ = pickClosestLxQuality(quals, getLxPlayQuality());
-  const savedDlQ = pickClosestLxQuality(quals, getLxDownloadQuality());
-  sel.innerHTML = quals.map((x) => `<option value="${esc(x)}" ${x === savedPlayQ ? 'selected' : ''}>${esc(lxQualityLabel(x))}</option>`).join('');
-  dlSel.innerHTML = quals.map((x) => `<option value="${esc(x)}" ${x === savedDlQ ? 'selected' : ''}>${esc(lxQualityLabel(x))}</option>`).join('');
-  sel.addEventListener('change', () => setLxPlayQuality(sel.value));
-  dlSel.addEventListener('change', () => setLxDownloadQuality(dlSel.value));
+  sec.querySelector('#lxUnifiedQualityBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    opts.onOpenQuality?.();
+  });
 
   let res;
   try {
@@ -236,12 +209,16 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   const moreBtn = body.querySelector('#lxLoadMoreBtn');
 
   const getVisible = () => allRows.filter((h) => (activeSource === 'all' || h.source === activeSource) && (activeAlbum === '*' || (h.albumName || '未知专辑') === activeAlbum));
-  const rowsHtml = (items) => items.map((h) => `<div class="lx-result-row" data-lx-token="${esc(h.token)}">
+  const rowsHtml = (items) => items.map((h) => {
+    const trackId = `lx:${h.token}`;
+    const isStarred = opts.isStarred ? opts.isStarred(trackId, h) : false;
+    return `<div class="lx-result-row" data-lx-token="${esc(h.token)}">
       <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : '♪'}</div>
       <div class="lx-result-main"><div class="lx-result-name">${esc(h.name)}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
       <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(h.interval || '—')}</span>
-      <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-next="${esc(h.token)}" title="插播下一首">下一首</button><button type="button" class="btn btn-secondary btn-sm" data-lx-enqueue="${esc(h.token)}" title="加入播放队列">队列</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button></div>
-    </div>`).join('');
+      <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-next="${esc(h.token)}" title="插播下一首">下一首</button><button type="button" class="btn btn-secondary btn-sm" data-lx-enqueue="${esc(h.token)}" title="加入播放队列">队列</button><button type="button" class="btn btn-secondary btn-sm ${isStarred ? 'active' : ''}" data-lx-star="${esc(h.token)}" data-star-id="${esc(trackId)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}">${isStarred ? '♥' : '♡'}</button><button type="button" class="btn btn-secondary btn-sm" data-lx-addpl="${esc(h.token)}" title="添加到播放列表">＋歌单</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button></div>
+    </div>`;
+  }).join('');
 
   function paint() {
     const visible = getVisible();
@@ -275,7 +252,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   });
 
   async function resolveHit(token, button, quality) {
-    const targetQ = quality || sel.value;
+    const targetQ = quality || pickClosestLxQuality(quals, toLxQuality(playUnifiedQ()));
     const prev = button.innerHTML; button.disabled = true; button.textContent = '解析中…';
     try { const r = await api.lxResolve(token, targetQ); return r; }
     catch (err) { opts.toast?.(`LX 解析失败: ${err.message}`, 'error'); return null; }
@@ -284,29 +261,54 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   function bindRows() {
     listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxPlay); if (!hit) return;
-      const r = await resolveHit(hit.token, btn, sel.value); if (!r) return;
-      if (r.quality && r.quality !== sel.value) opts.toast?.(`所选播放音质不可用，已回退为 ${lxQualityLabel(r.quality)}`, 'info');
+      const wantedQ = toLxQuality(playUnifiedQ());
+      const r = await resolveHit(hit.token, btn, wantedQ); if (!r) return;
+      if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 播放`, 'info');
       opts.onPlay?.(hit, r);
     }));
     listEl.querySelectorAll('[data-lx-next]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxNext); if (!hit) return;
-      const r = await resolveHit(hit.token, btn, sel.value); if (!r) return;
-      if (r.quality && r.quality !== sel.value) opts.toast?.(`所选播放音质不可用，已回退为 ${lxQualityLabel(r.quality)}`, 'info');
+      const wantedQ = toLxQuality(playUnifiedQ());
+      const r = await resolveHit(hit.token, btn, wantedQ); if (!r) return;
+      if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 加入下一首`, 'info');
       opts.onPlayNext?.(hit, r);
     }));
     listEl.querySelectorAll('[data-lx-enqueue]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxEnqueue); if (!hit) return;
-      const r = await resolveHit(hit.token, btn, sel.value); if (!r) return;
-      if (r.quality && r.quality !== sel.value) opts.toast?.(`所选播放音质不可用，已回退为 ${lxQualityLabel(r.quality)}`, 'info');
+      const wantedQ = toLxQuality(playUnifiedQ());
+      const r = await resolveHit(hit.token, btn, wantedQ); if (!r) return;
+      if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 加入队列`, 'info');
       opts.onEnqueue?.(hit, r);
+    }));
+    listEl.querySelectorAll('[data-lx-star]').forEach((btn) => btn.addEventListener('click', async () => {
+      const hit = allRows.find((h) => h.token === btn.dataset.lxStar); if (!hit) return;
+      await opts.onStar?.(hit, btn);
+    }));
+    listEl.querySelectorAll('[data-lx-addpl]').forEach((btn) => btn.addEventListener('click', () => {
+      const hit = allRows.find((h) => h.token === btn.dataset.lxAddpl); if (!hit) return;
+      opts.onAddToPlaylist?.(hit);
     }));
     listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxDownload); if (!hit) return;
-      const wantedDlQ = dlSel.value || getLxDownloadQuality();
+      const wantedDlQ = toLxQuality(dlUnifiedQ());
       const r = await resolveHit(hit.token, btn, wantedDlQ); if (!r) return;
-      if (r.quality && r.quality !== wantedDlQ) opts.toast?.(`所选下载音质不可用，已回退为 ${lxQualityLabel(r.quality)}`, 'info');
+      const actualQ = r.quality || wantedDlQ;
+      if (isLxQualityDowngraded(wantedDlQ, actualQ) && !shouldAutoAcceptDowngrade() && opts.confirmDowngrade) {
+        const ok = await opts.confirmDowngrade({
+          title: hit.name || '该歌曲',
+          requestedLabel: lxQualityLabel(wantedDlQ),
+          actualLabel: lxQualityLabel(actualQ),
+        });
+        if (!ok) return;
+      } else if (isLxQualityDowngraded(wantedDlQ, actualQ)) {
+        opts.toast?.(`当前音源无 ${lxQualityLabel(wantedDlQ)}，已自动降级下载 ${lxQualityLabel(actualQ)}`, 'info');
+      }
+      if (opts.onDownload) {
+        await opts.onDownload(hit, r, actualQ, btn);
+        return;
+      }
       const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
-      opts.toast?.(`已开始下载（${lxQualityLabel(r.quality || wantedDlQ)}）`, 'success');
+      opts.toast?.(`已开始下载（${lxQualityLabel(actualQ)}）`, 'success');
     }));
   }
   paint();

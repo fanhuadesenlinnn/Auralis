@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { normalizeQualityId } from './quality.js';
 
 /**
  * Audio playback controller with:
@@ -20,9 +21,9 @@ export class Player {
     this.volume = 0.85;
     this.muted = false;
 
-    // Phase 3 settings persisted in localStorage
-    this.quality = localStorage.getItem('openmusic_quality') || 'original';
-    this.downloadQuality = localStorage.getItem('openmusic_download_quality') || 'original';
+    // Phase 3 settings persisted in localStorage (unified across Local, WebDAV & Online)
+    this.quality = normalizeQualityId(localStorage.getItem('openmusic_quality') || 'original');
+    this.downloadQuality = normalizeQualityId(localStorage.getItem('openmusic_download_quality') || this.quality);
     this.gapless = localStorage.getItem('openmusic_gapless') !== 'false';
     this.crossfadeSec = Number(localStorage.getItem('openmusic_crossfade') || 0);
     this.replayGainMode = localStorage.getItem('openmusic_replaygain') || 'track'; // 'off' | 'track' | 'album'
@@ -77,7 +78,7 @@ export class Player {
   }
 
   setQuality(q, { reloadCurrent = true } = {}) {
-    const next = q || 'original';
+    const next = normalizeQualityId(q || 'original');
     const changed = next !== this.quality;
     this.quality = next;
     localStorage.setItem('openmusic_quality', this.quality);
@@ -94,8 +95,9 @@ export class Player {
   }
 
   setDownloadQuality(q) {
-    this.downloadQuality = q || 'original';
+    this.downloadQuality = normalizeQualityId(q || 'original');
     localStorage.setItem('openmusic_download_quality', this.downloadQuality);
+    this.cb.onQualityChange?.(this.quality, this.currentTrack());
   }
 
   async reloadCurrentQuality() {
@@ -377,11 +379,18 @@ export class Player {
     const track = this.currentTrack();
     if (!track) return;
 
-    // Scrobble once after 30s or 50% of track
+    // Scrobble once after 30s or 50% of track (supports both local/WebDAV and online tracks via snapshot)
     if (this.scrobbledTrackId !== track.id && Number.isFinite(dur) && dur > 5) {
       if (cur >= 30 || cur >= dur * 0.5) {
         this.scrobbledTrackId = track.id;
-        if (track.sourceType !== 'lx') api.scrobble(track.id).catch(() => {});
+        api.scrobble(track.id, {
+          title: track.title || '',
+          artist: track.artist || '',
+          album: track.album || '',
+          duration: Math.round(track.duration || dur || 0),
+          cover: track.cover || '',
+          sourceType: track.sourceType || '',
+        }).catch(() => {});
       }
     }
 

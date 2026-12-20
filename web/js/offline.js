@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { toLocalStreamQuality } from './quality.js';
 
 const OFFLINE_CACHE_NAME = 'openmusic-offline-v1';
 const META_KEY = 'openmusic_offline_tracks_v1';
@@ -12,14 +13,15 @@ const QUALITY_RANK = {
 };
 
 function estimateDownloadBytes(track, quality) {
-  if (!quality || quality === 'original') {
+  const localQ = toLocalStreamQuality(quality);
+  if (!localQ || localQ === 'original') {
     return track.size || 0;
   }
   const dur = Number(track.duration) || 0;
   if (dur > 0) {
-    const bytesPerSec = quality === 'opus-128' ? 16 * 1024
-      : quality === 'mp3-192' ? 24 * 1024
-      : quality === 'mp3-320' ? 40 * 1024
+    const bytesPerSec = localQ === 'opus-128' ? 16 * 1024
+      : localQ === 'mp3-192' ? 24 * 1024
+      : localQ === 'mp3-320' ? 40 * 1024
       : 32 * 1024;
     return Math.round(dur * bytesPerSec);
   }
@@ -79,8 +81,8 @@ export class OfflineCacheManager {
     const entry = this.meta[trackId];
     if (!entry || !this.isSupported()) return false;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
-    const cachedRank = QUALITY_RANK[entry.quality || 'original'] || 4;
-    const reqRank = QUALITY_RANK[quality || 'original'] || 4;
+    const cachedRank = QUALITY_RANK[toLocalStreamQuality(entry.quality || 'original')] || 4;
+    const reqRank = QUALITY_RANK[toLocalStreamQuality(quality || 'original')] || 4;
     return cachedRank >= reqRank;
   }
 
@@ -91,7 +93,7 @@ export class OfflineCacheManager {
   async cacheTrack(track, quality = 'original') {
     if (!this.isSupported()) throw new Error('当前浏览器不支持 Cache Storage 离线缓存');
     if (this.downloading.has(track.id)) return;
-    const q = quality || 'original';
+    const q = toLocalStreamQuality(quality || 'original');
     const quotaBytes = this.getQuotaMB() * 1024 * 1024;
     const existingSize = this.meta[track.id]?.size || 0;
     const estBytes = estimateDownloadBytes(track, q);
@@ -154,7 +156,7 @@ export class OfflineCacheManager {
         // Fallback to network
       }
     }
-    return api.streamUrl(track.id, quality);
+    return api.streamUrl(track.id, toLocalStreamQuality(quality));
   }
 
   async removeTrack(trackId) {

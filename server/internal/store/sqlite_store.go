@@ -175,7 +175,76 @@ CREATE TABLE IF NOT EXISTS users (
 	// Attempt to create FTS5 virtual table for fast full-text search.
 	_, err := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(track_id UNINDEXED, title, artist, album, genre);`)
 	s.hasFTS5 = (err == nil)
+
+	// Safe additive migrations for source-agnostic user library snapshots.
+	migrations := []string{
+		`ALTER TABLE tracks ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS idx_tracks_canonical ON tracks(canonical_key)`,
+		`ALTER TABLE playlist_tracks ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE playlist_tracks ADD COLUMN title TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE playlist_tracks ADD COLUMN artist TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE playlist_tracks ADD COLUMN album TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE playlist_tracks ADD COLUMN duration INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE playlist_tracks ADD COLUMN cover_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE starred ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE starred ADD COLUMN title TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE starred ADD COLUMN artist TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE starred ADD COLUMN album TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE starred ADD COLUMN duration INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE starred ADD COLUMN cover_url TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE play_history ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE play_history ADD COLUMN title TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE play_history ADD COLUMN artist TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE play_history ADD COLUMN album TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE play_history ADD COLUMN duration INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE play_history ADD COLUMN cover_url TEXT NOT NULL DEFAULT ''`,
+	}
+	for _, stmt := range migrations {
+		_, _ = s.db.Exec(stmt)
+	}
+	s.backfillCanonicalKeys()
 	return nil
+}
+
+func (s *SQLiteStore) backfillCanonicalKeys() {
+	rows, err := s.db.Query(`SELECT id, artist, title FROM tracks WHERE canonical_key = ''`)
+	if err == nil {
+		type pair struct{ id, key string }
+		var updates []pair
+		for rows.Next() {
+			var id, artist, title string
+			if rows.Scan(&id, &artist, &title) == nil {
+				if k := CanonicalTrackKey(artist, title); k != "" {
+					updates = append(updates, pair{id: id, key: k})
+				}
+			}
+		}
+		_ = rows.Close()
+		for _, u := range updates {
+			_, _ = s.db.Exec(`UPDATE tracks SET canonical_key = ? WHERE id = ?`, u.key, u.id)
+		}
+	}
+	_, _ = s.db.Exec(`UPDATE playlist_tracks SET
+		canonical_key = COALESCE((SELECT t.canonical_key FROM tracks t WHERE t.id = playlist_tracks.track_id), canonical_key),
+		title = COALESCE((SELECT t.title FROM tracks t WHERE t.id = playlist_tracks.track_id), title),
+		artist = COALESCE((SELECT t.artist FROM tracks t WHERE t.id = playlist_tracks.track_id), artist),
+		album = COALESCE((SELECT t.album FROM tracks t WHERE t.id = playlist_tracks.track_id), album),
+		duration = COALESCE((SELECT t.duration FROM tracks t WHERE t.id = playlist_tracks.track_id), duration)
+		WHERE canonical_key = '' AND title = ''`)
+	_, _ = s.db.Exec(`UPDATE starred SET
+		canonical_key = COALESCE((SELECT t.canonical_key FROM tracks t WHERE t.id = starred.track_id), canonical_key),
+		title = COALESCE((SELECT t.title FROM tracks t WHERE t.id = starred.track_id), title),
+		artist = COALESCE((SELECT t.artist FROM tracks t WHERE t.id = starred.track_id), artist),
+		album = COALESCE((SELECT t.album FROM tracks t WHERE t.id = starred.track_id), album),
+		duration = COALESCE((SELECT t.duration FROM tracks t WHERE t.id = starred.track_id), duration)
+		WHERE canonical_key = '' AND title = ''`)
+	_, _ = s.db.Exec(`UPDATE play_history SET
+		canonical_key = COALESCE((SELECT t.canonical_key FROM tracks t WHERE t.id = play_history.track_id), canonical_key),
+		title = COALESCE((SELECT t.title FROM tracks t WHERE t.id = play_history.track_id), title),
+		artist = COALESCE((SELECT t.artist FROM tracks t WHERE t.id = play_history.track_id), artist),
+		album = COALESCE((SELECT t.album FROM tracks t WHERE t.id = play_history.track_id), album),
+		duration = COALESCE((SELECT t.duration FROM tracks t WHERE t.id = play_history.track_id), duration)
+		WHERE canonical_key = '' AND title = ''`)
 }
 
 // autoMigrateFromJSON imports legacy JSONStore data once if SQLite has 0 sources and 0 tracks
@@ -221,19 +290,34 @@ func (s *SQLiteStore) autoMigrateFromJSON() error {
 			return err
 		}
 		for _, tid := range pl.TrackIDs {
-			_, _ = s.AddTrackToPlaylist(created.ID, tid)
+			if snap, ok := pl.TrackSnapshots[tid]; ok && snap.Title != "" {
+				_, _ = s.AddTrackSnapshotToPlaylist(created.ID, snap)
+			} else {
+				_, _ = s.AddTrackToPlaylist(created.ID, tid)
+			}
 		}
 	}
 	for _, u := range legacy.ListUsers() {
 		_, _ = s.SaveUser(u)
 	}
 	for u, m := range legacy.starred {
-		for tid := range m {
-			_ = s.StarTrack(u, tid)
+		for tid, entry := range m {
+			if entry.Snapshot.Title != "" {
+				_ = s.StarTrackSnapshot(u, entry.Snapshot)
+			} else {
+				_ = s.StarTrack(u, tid)
+			}
 		}
 	}
 	for _, ev := range legacy.history {
-		_ = s.RecordPlay(ev.Username, ev.TrackID, ev.PlayedAt)
+		if ev.Title != "" {
+			_ = s.RecordPlaySnapshot(ev.Username, model.TrackSnapshot{
+				TrackID: ev.TrackID, CanonicalKey: ev.CanonicalKey, Title: ev.Title,
+				Artist: ev.Artist, Album: ev.Album, Duration: ev.Duration, CoverURL: ev.CoverURL,
+			}, ev.PlayedAt)
+		} else {
+			_ = s.RecordPlay(ev.Username, ev.TrackID, ev.PlayedAt)
+		}
 	}
 	return nil
 }
@@ -394,8 +478,8 @@ INSERT OR REPLACE INTO tracks (
 	id, title, artist, artist_id, album, album_id, genre, year, track_number, disc_number,
 	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
 	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
-	replay_gain_track, replay_gain_album, added_at, modified_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -410,13 +494,16 @@ INSERT OR REPLACE INTO tracks (
 	}
 
 	for _, tr := range tracks {
+		if tr.CanonicalKey == "" {
+			tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+		}
 		if _, err := stmt.Exec(
 			tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.Album, tr.AlbumID, tr.Genre,
 			tr.Year, tr.TrackNumber, tr.DiscNumber, tr.Duration, tr.Size, tr.BitRate,
 			tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
 			tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
 			tr.LyricsPath, boolToInt(tr.HasLyrics), tr.ReplayGainTrack, tr.ReplayGainAlbum,
-			formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
+			tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
 		); err != nil {
 			return err
 		}
@@ -428,6 +515,78 @@ INSERT OR REPLACE INTO tracks (
 	now := formatTime(time.Now())
 	_, _ = tx.Exec(`UPDATE sources SET last_scan_at = ?, track_count = ?, updated_at = ? WHERE id = ?`, now, len(tracks), now, sourceID)
 	return tx.Commit()
+}
+
+func (s *SQLiteStore) UpsertTrack(tr model.Track) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tr.CanonicalKey == "" {
+		tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
+INSERT OR REPLACE INTO tracks (
+	id, title, artist, artist_id, album, album_id, genre, year, track_number, disc_number,
+	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
+	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
+	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.Album, tr.AlbumID, tr.Genre,
+		tr.Year, tr.TrackNumber, tr.DiscNumber, tr.Duration, tr.Size, tr.BitRate,
+		tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
+		tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
+		tr.LyricsPath, boolToInt(tr.HasLyrics), tr.ReplayGainTrack, tr.ReplayGainAlbum,
+		tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
+	); err != nil {
+		return err
+	}
+	if s.hasFTS5 {
+		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id = ?`, tr.ID)
+		_, _ = tx.Exec(`INSERT INTO tracks_fts (track_id, title, artist, album, genre) VALUES (?, ?, ?, ?, ?)`,
+			tr.ID, tr.Title, tr.Artist, tr.Album, tr.Genre)
+	}
+	var count int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM tracks WHERE source_id = ?`, tr.SourceID).Scan(&count)
+	now := formatTime(time.Now())
+	_, _ = tx.Exec(`UPDATE sources SET track_count = ?, updated_at = ? WHERE id = ?`, count, now, tr.SourceID)
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) resolveSnapshotLocked(snap model.TrackSnapshot) (model.Track, bool) {
+	if snap.TrackID != "" {
+		row := s.db.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", snap.TrackID)
+		if tr, err := scanTrackRow(row); err == nil {
+			return tr, true
+		}
+	}
+	key := snap.CanonicalKey
+	if key == "" {
+		key = CanonicalTrackKey(snap.Artist, snap.Title)
+	}
+	if key != "" {
+		rows, err := s.db.Query("SELECT "+trackSelectCols+" FROM tracks t WHERE t.canonical_key = ?", key)
+		if err == nil {
+			var cands []model.Track
+			for rows.Next() {
+				if tr, scanErr := scanTrack(rows); scanErr == nil {
+					cands = append(cands, tr)
+				}
+			}
+			_ = rows.Close()
+			if best, ok := PickBestTrack(cands, snap.Duration); ok {
+				return best, true
+			}
+		}
+	}
+	if snap.Title != "" {
+		return SyntheticTrackFromSnapshot(snap), true
+	}
+	return model.Track{}, false
 }
 
 func (s *SQLiteStore) buildTrackWhere(q model.TrackQuery) (string, []any) {
@@ -493,7 +652,7 @@ func buildFTSPrefixQuery(q string) string {
 	return strings.Join(parts, " ")
 }
 
-const trackSelectCols = `t.id, t.title, t.artist, t.artist_id, t.album, t.album_id, t.genre, t.year, t.track_number, t.disc_number, t.duration, t.size, t.bit_rate, t.suffix, t.content_type, t.source_id, t.source_type, t.location, t.cover_path, t.embedded_cover, t.has_cover, t.lyrics_path, t.has_lyrics, t.replay_gain_track, t.replay_gain_album, t.added_at, t.modified_at`
+const trackSelectCols = `t.id, t.title, t.artist, t.artist_id, t.album, t.album_id, t.genre, t.year, t.track_number, t.disc_number, t.duration, t.size, t.bit_rate, t.suffix, t.content_type, t.source_id, t.source_type, t.location, t.cover_path, t.embedded_cover, t.has_cover, t.lyrics_path, t.has_lyrics, t.replay_gain_track, t.replay_gain_album, t.canonical_key, t.added_at, t.modified_at`
 
 func (s *SQLiteStore) ListTracks(q model.TrackQuery) []model.Track {
 	s.mu.RLock()
@@ -743,28 +902,50 @@ func (s *SQLiteStore) ListPlaylists() []model.Playlist {
 
 	out := make([]model.Playlist, 0, len(playlists))
 	for _, pl := range playlists {
-		pl.TrackIDs = s.playlistTrackIDsLocked(pl.ID)
-		pl.TrackCount = len(pl.TrackIDs)
-		if len(pl.TrackIDs) > 0 {
-			pl.CoverID = pl.TrackIDs[0]
+		tracks := s.playlistTracksLocked(pl.ID)
+		ids := make([]string, 0, len(tracks))
+		pl.CoverID = ""
+		for _, tr := range tracks {
+			ids = append(ids, tr.ID)
+			if pl.CoverID == "" && !tr.Unavailable {
+				pl.CoverID = tr.ID
+			}
 		}
+		pl.TrackIDs = ids
+		pl.TrackCount = len(tracks)
 		out = append(out, pl)
 	}
 	return out
 }
 
-func (s *SQLiteStore) playlistTrackIDsLocked(playlistID string) []string {
-	rows, err := s.db.Query(`SELECT pt.track_id FROM playlist_tracks pt INNER JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ? ORDER BY pt.position ASC`, playlistID)
+func (s *SQLiteStore) playlistTracksLocked(playlistID string) []model.Track {
+	rows, err := s.db.Query(`SELECT track_id, canonical_key, title, artist, album, duration, cover_url FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC`, playlistID)
 	if err != nil {
-		return []string{}
+		return []model.Track{}
 	}
-	defer rows.Close()
-	out := []string{}
+	var snaps []model.TrackSnapshot
 	for rows.Next() {
-		var tid string
-		if rows.Scan(&tid) == nil {
-			out = append(out, tid)
+		var snap model.TrackSnapshot
+		if rows.Scan(&snap.TrackID, &snap.CanonicalKey, &snap.Title, &snap.Artist, &snap.Album, &snap.Duration, &snap.CoverURL) == nil {
+			snaps = append(snaps, snap)
 		}
+	}
+	_ = rows.Close()
+
+	out := make([]model.Track, 0, len(snaps))
+	for _, snap := range snaps {
+		if tr, ok := s.resolveSnapshotLocked(snap); ok {
+			out = append(out, tr)
+		}
+	}
+	return out
+}
+
+func (s *SQLiteStore) playlistTrackIDsLocked(playlistID string) []string {
+	tracks := s.playlistTracksLocked(playlistID)
+	out := make([]string, 0, len(tracks))
+	for _, tr := range tracks {
+		out = append(out, tr.ID)
 	}
 	return out
 }
@@ -785,25 +966,17 @@ func (s *SQLiteStore) GetPlaylist(id string) (model.Playlist, []model.Track, err
 	pl.CreatedAt = parseTime(createdAt)
 	pl.UpdatedAt = parseTime(updatedAt)
 
-	rows, err := s.db.Query(`SELECT `+trackSelectCols+` FROM playlist_tracks pt INNER JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ? ORDER BY pt.position ASC`, id)
-	if err != nil {
-		return model.Playlist{}, nil, err
-	}
-	defer rows.Close()
-	var tracks []model.Track
-	var ids []string
-	for rows.Next() {
-		tr, err := scanTrack(rows)
-		if err == nil {
-			tracks = append(tracks, tr)
-			ids = append(ids, tr.ID)
+	tracks := s.playlistTracksLocked(id)
+	ids := make([]string, 0, len(tracks))
+	pl.CoverID = ""
+	for _, tr := range tracks {
+		ids = append(ids, tr.ID)
+		if pl.CoverID == "" && !tr.Unavailable {
+			pl.CoverID = tr.ID
 		}
 	}
 	pl.TrackIDs = ids
 	pl.TrackCount = len(tracks)
-	if len(tracks) > 0 {
-		pl.CoverID = tracks[0].ID
-	}
 	return pl, tracks, nil
 }
 
@@ -847,17 +1020,23 @@ func (s *SQLiteStore) UpdatePlaylist(id, name, description string) (model.Playli
 	if err != nil {
 		return model.Playlist{}, err
 	}
-	ids := s.playlistTrackIDsLocked(id)
+	tracks := s.playlistTracksLocked(id)
+	ids := make([]string, 0, len(tracks))
+	coverID := ""
+	for _, tr := range tracks {
+		ids = append(ids, tr.ID)
+		if coverID == "" && !tr.Unavailable {
+			coverID = tr.ID
+		}
+	}
 	pl := model.Playlist{
 		ID:          id,
 		Name:        curName,
 		Description: strings.TrimSpace(description),
 		TrackIDs:    ids,
 		TrackCount:  len(ids),
+		CoverID:     coverID,
 		UpdatedAt:   now,
-	}
-	if len(ids) > 0 {
-		pl.CoverID = ids[0]
 	}
 	return pl, nil
 }
@@ -877,21 +1056,53 @@ func (s *SQLiteStore) DeletePlaylist(id string) error {
 }
 
 func (s *SQLiteStore) AddTrackToPlaylist(playlistID, trackID string) (model.Playlist, error) {
+	tr, err := s.GetTrack(trackID)
+	if err != nil {
+		return model.Playlist{}, ErrNotFound
+	}
+	return s.AddTrackSnapshotToPlaylist(playlistID, SnapshotFromTrack(tr))
+}
+
+func (s *SQLiteStore) AddTrackSnapshotToPlaylist(playlistID string, snap model.TrackSnapshot) (model.Playlist, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var exists int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM playlists WHERE id = ?`, playlistID).Scan(&exists); err != nil || exists == 0 {
 		return model.Playlist{}, ErrNotFound
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tracks WHERE id = ?`, trackID).Scan(&exists); err != nil || exists == 0 {
+	if snap.TrackID != "" {
+		row := s.db.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", snap.TrackID)
+		if tr, err := scanTrackRow(row); err == nil {
+			snap = SnapshotFromTrack(tr)
+		} else {
+			snap = NormalizeSnapshot(snap)
+		}
+	} else {
+		snap = NormalizeSnapshot(snap)
+	}
+	if snap.TrackID == "" {
 		return model.Playlist{}, ErrNotFound
 	}
-	var maxPos sql.NullInt64
-	_ = s.db.QueryRow(`SELECT MAX(position) FROM playlist_tracks WHERE playlist_id = ?`, playlistID).Scan(&maxPos)
-	nextPos := int(maxPos.Int64) + 1
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)`, playlistID, trackID, nextPos)
-	if err != nil {
-		return model.Playlist{}, err
+	if snap.CanonicalKey != "" {
+		var dup int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ? AND canonical_key = ?`, playlistID, snap.CanonicalKey).Scan(&dup)
+		if dup == 0 {
+			var maxPos sql.NullInt64
+			_ = s.db.QueryRow(`SELECT MAX(position) FROM playlist_tracks WHERE playlist_id = ?`, playlistID).Scan(&maxPos)
+			nextPos := int(maxPos.Int64) + 1
+			if _, err := s.db.Exec(`INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, canonical_key, title, artist, album, duration, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				playlistID, snap.TrackID, nextPos, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL); err != nil {
+				return model.Playlist{}, err
+			}
+		}
+	} else {
+		var maxPos sql.NullInt64
+		_ = s.db.QueryRow(`SELECT MAX(position) FROM playlist_tracks WHERE playlist_id = ?`, playlistID).Scan(&maxPos)
+		nextPos := int(maxPos.Int64) + 1
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, canonical_key, title, artist, album, duration, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			playlistID, snap.TrackID, nextPos, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL); err != nil {
+			return model.Playlist{}, err
+		}
 	}
 	now := time.Now()
 	_, _ = s.db.Exec(`UPDATE playlists SET updated_at = ? WHERE id = ?`, formatTime(now), playlistID)
@@ -902,11 +1113,17 @@ func (s *SQLiteStore) AddTrackToPlaylist(playlistID, trackID string) (model.Play
 		Scan(&pl.ID, &pl.Name, &pl.Description, &pl.Owner, &createdAt, &updatedAt)
 	pl.CreatedAt = parseTime(createdAt)
 	pl.UpdatedAt = parseTime(updatedAt)
-	pl.TrackIDs = s.playlistTrackIDsLocked(playlistID)
-	pl.TrackCount = len(pl.TrackIDs)
-	if len(pl.TrackIDs) > 0 {
-		pl.CoverID = pl.TrackIDs[0]
+	tracks := s.playlistTracksLocked(playlistID)
+	ids := make([]string, 0, len(tracks))
+	pl.CoverID = ""
+	for _, tr := range tracks {
+		ids = append(ids, tr.ID)
+		if pl.CoverID == "" && !tr.Unavailable {
+			pl.CoverID = tr.ID
+		}
 	}
+	pl.TrackIDs = ids
+	pl.TrackCount = len(ids)
 	return pl, nil
 }
 
@@ -917,9 +1134,12 @@ func (s *SQLiteStore) RemoveTrackFromPlaylist(playlistID, trackID string) (model
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM playlists WHERE id = ?`, playlistID).Scan(&exists); err != nil || exists == 0 {
 		return model.Playlist{}, ErrNotFound
 	}
-	_, err := s.db.Exec(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, playlistID, trackID)
-	if err != nil {
-		return model.Playlist{}, err
+	var key string
+	_ = s.db.QueryRow(`SELECT canonical_key FROM tracks WHERE id = ?`, trackID).Scan(&key)
+	if key != "" {
+		_, _ = s.db.Exec(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND (track_id = ? OR canonical_key = ?)`, playlistID, trackID, key)
+	} else {
+		_, _ = s.db.Exec(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, playlistID, trackID)
 	}
 	now := time.Now()
 	_, _ = s.db.Exec(`UPDATE playlists SET updated_at = ? WHERE id = ?`, formatTime(now), playlistID)
@@ -930,56 +1150,116 @@ func (s *SQLiteStore) RemoveTrackFromPlaylist(playlistID, trackID string) (model
 		Scan(&pl.ID, &pl.Name, &pl.Description, &pl.Owner, &createdAt, &updatedAt)
 	pl.CreatedAt = parseTime(createdAt)
 	pl.UpdatedAt = parseTime(updatedAt)
-	pl.TrackIDs = s.playlistTrackIDsLocked(playlistID)
-	pl.TrackCount = len(pl.TrackIDs)
-	if len(pl.TrackIDs) > 0 {
-		pl.CoverID = pl.TrackIDs[0]
+	tracks := s.playlistTracksLocked(playlistID)
+	ids := make([]string, 0, len(tracks))
+	pl.CoverID = ""
+	for _, tr := range tracks {
+		ids = append(ids, tr.ID)
+		if pl.CoverID == "" && !tr.Unavailable {
+			pl.CoverID = tr.ID
+		}
 	}
+	pl.TrackIDs = ids
+	pl.TrackCount = len(ids)
 	return pl, nil
 }
 
 // --- Starring ---
 
 func (s *SQLiteStore) StarTrack(username, trackID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var exists int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tracks WHERE id = ?`, trackID).Scan(&exists); err != nil || exists == 0 {
+	tr, err := s.GetTrack(trackID)
+	if err != nil {
 		return ErrNotFound
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO starred (username, track_id, starred_at) VALUES (?, ?, ?)`,
-		normalizeUser(username), trackID, formatTime(time.Now()))
+	return s.StarTrackSnapshot(username, SnapshotFromTrack(tr))
+}
+
+func (s *SQLiteStore) StarTrackSnapshot(username string, snap model.TrackSnapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap.TrackID != "" {
+		row := s.db.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", snap.TrackID)
+		if tr, err := scanTrackRow(row); err == nil {
+			snap = SnapshotFromTrack(tr)
+		} else {
+			snap = NormalizeSnapshot(snap)
+		}
+	} else {
+		snap = NormalizeSnapshot(snap)
+	}
+	if snap.TrackID == "" {
+		return ErrNotFound
+	}
+	u := normalizeUser(username)
+	if snap.CanonicalKey != "" {
+		_, _ = s.db.Exec(`DELETE FROM starred WHERE username = ? AND canonical_key = ? AND track_id <> ?`, u, snap.CanonicalKey, snap.TrackID)
+	}
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO starred (username, track_id, starred_at, canonical_key, title, artist, album, duration, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u, snap.TrackID, formatTime(time.Now()), snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL)
 	return err
 }
 
 func (s *SQLiteStore) UnstarTrack(username, trackID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM starred WHERE username = ? AND track_id = ?`, normalizeUser(username), trackID)
+	u := normalizeUser(username)
+	var key string
+	_ = s.db.QueryRow(`SELECT canonical_key FROM tracks WHERE id = ?`, trackID).Scan(&key)
+	if key != "" {
+		_, err := s.db.Exec(`DELETE FROM starred WHERE username = ? AND (track_id = ? OR canonical_key = ?)`, u, trackID, key)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM starred WHERE username = ? AND track_id = ?`, u, trackID)
 	return err
 }
 
 func (s *SQLiteStore) IsTrackStarred(username, trackID string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	u := normalizeUser(username)
 	var count int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND track_id = ?`, normalizeUser(username), trackID).Scan(&count)
-	return count > 0
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND track_id = ?`, u, trackID).Scan(&count)
+	if count > 0 {
+		return true
+	}
+	var key string
+	_ = s.db.QueryRow(`SELECT canonical_key FROM tracks WHERE id = ?`, trackID).Scan(&key)
+	if key != "" {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND canonical_key = ?`, u, key).Scan(&count)
+		return count > 0
+	}
+	return false
 }
 
 func (s *SQLiteStore) ListStarredTracks(username string) []model.Track {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT `+trackSelectCols+`, st.starred_at FROM starred st INNER JOIN tracks t ON t.id = st.track_id WHERE st.username = ? ORDER BY st.starred_at DESC`, normalizeUser(username))
+	rows, err := s.db.Query(`SELECT track_id, starred_at, canonical_key, title, artist, album, duration, cover_url FROM starred WHERE username = ? ORDER BY starred_at DESC`, normalizeUser(username))
 	if err != nil {
 		return []model.Track{}
 	}
-	defer rows.Close()
-	var out []model.Track
+	type rowItem struct {
+		snap      model.TrackSnapshot
+		starredAt string
+	}
+	var items []rowItem
 	for rows.Next() {
-		tr, starredAt, err := scanTrackWithExtraString(rows)
-		if err == nil {
-			ts := parseTime(starredAt)
+		var it rowItem
+		if rows.Scan(&it.snap.TrackID, &it.starredAt, &it.snap.CanonicalKey, &it.snap.Title, &it.snap.Artist, &it.snap.Album, &it.snap.Duration, &it.snap.CoverURL) == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+
+	var out []model.Track
+	seen := make(map[string]bool)
+	for _, it := range items {
+		if tr, ok := s.resolveSnapshotLocked(it.snap); ok {
+			if seen[tr.ID] {
+				continue
+			}
+			seen[tr.ID] = true
+			ts := parseTime(it.starredAt)
 			tr.Starred = true
 			tr.StarredAt = &ts
 			out = append(out, tr)
@@ -991,17 +1271,34 @@ func (s *SQLiteStore) ListStarredTracks(username string) []model.Track {
 // --- Play History ---
 
 func (s *SQLiteStore) RecordPlay(username, trackID string, playedAt time.Time) error {
+	tr, err := s.GetTrack(trackID)
+	if err != nil {
+		return ErrNotFound
+	}
+	return s.RecordPlaySnapshot(username, SnapshotFromTrack(tr), playedAt)
+}
+
+func (s *SQLiteStore) RecordPlaySnapshot(username string, snap model.TrackSnapshot, playedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var exists int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tracks WHERE id = ?`, trackID).Scan(&exists); err != nil || exists == 0 {
+	if snap.TrackID != "" {
+		row := s.db.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", snap.TrackID)
+		if tr, err := scanTrackRow(row); err == nil {
+			snap = SnapshotFromTrack(tr)
+		} else {
+			snap = NormalizeSnapshot(snap)
+		}
+	} else {
+		snap = NormalizeSnapshot(snap)
+	}
+	if snap.TrackID == "" {
 		return ErrNotFound
 	}
 	if playedAt.IsZero() {
 		playedAt = time.Now()
 	}
-	_, err := s.db.Exec(`INSERT INTO play_history (id, track_id, username, played_at) VALUES (?, ?, ?, ?)`,
-		"ev-"+randID(6), trackID, normalizeUser(username), formatTime(playedAt))
+	_, err := s.db.Exec(`INSERT INTO play_history (id, track_id, username, played_at, canonical_key, title, artist, album, duration, cover_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ev-"+randID(6), snap.TrackID, normalizeUser(username), formatTime(playedAt), snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL)
 	return err
 }
 
@@ -1011,7 +1308,7 @@ func (s *SQLiteStore) ListPlayHistory(username string, limit int) []model.PlayEv
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id, track_id, username, played_at FROM play_history WHERE username = ? ORDER BY played_at DESC LIMIT ?`, normalizeUser(username), limit)
+	rows, err := s.db.Query(`SELECT id, track_id, username, played_at, canonical_key, title, artist, album, duration, cover_url FROM play_history WHERE username = ? ORDER BY played_at DESC LIMIT ?`, normalizeUser(username), limit)
 	if err != nil {
 		return []model.PlayEvent{}
 	}
@@ -1020,7 +1317,7 @@ func (s *SQLiteStore) ListPlayHistory(username string, limit int) []model.PlayEv
 	for rows.Next() {
 		var ev model.PlayEvent
 		var ts string
-		if rows.Scan(&ev.ID, &ev.TrackID, &ev.Username, &ts) == nil {
+		if rows.Scan(&ev.ID, &ev.TrackID, &ev.Username, &ts, &ev.CanonicalKey, &ev.Title, &ev.Artist, &ev.Album, &ev.Duration, &ev.CoverURL) == nil {
 			ev.PlayedAt = parseTime(ts)
 			out = append(out, ev)
 		}
@@ -1035,24 +1332,37 @@ func (s *SQLiteStore) ListRecentTracks(username string, limit int) []model.Track
 		limit = 25
 	}
 	rows, err := s.db.Query(`
-SELECT `+trackSelectCols+`, MAX(h.played_at) AS last_played, COUNT(h.id) AS play_count
-FROM play_history h
-INNER JOIN tracks t ON t.id = h.track_id
-WHERE h.username = ?
-GROUP BY h.track_id
+SELECT track_id, canonical_key, title, artist, album, duration, cover_url, MAX(played_at) AS last_played, COUNT(id) AS play_count
+FROM play_history
+WHERE username = ?
+GROUP BY CASE WHEN canonical_key <> '' THEN canonical_key ELSE track_id END
 ORDER BY last_played DESC
 LIMIT ?`, normalizeUser(username), limit)
 	if err != nil {
 		return []model.Track{}
 	}
-	defer rows.Close()
-	var out []model.Track
+	type histRow struct {
+		snap  model.TrackSnapshot
+		last  string
+		count int
+	}
+	var items []histRow
 	for rows.Next() {
-		tr, lastStr, count, err := scanTrackWithPlayStats(rows)
-		if err == nil {
-			ts := parseTime(lastStr)
+		var it histRow
+		if rows.Scan(&it.snap.TrackID, &it.snap.CanonicalKey, &it.snap.Title, &it.snap.Artist, &it.snap.Album, &it.snap.Duration, &it.snap.CoverURL, &it.last, &it.count) == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+
+	var out []model.Track
+	seen := make(map[string]bool)
+	for _, it := range items {
+		if tr, ok := s.resolveSnapshotLocked(it.snap); ok && !seen[tr.ID] {
+			seen[tr.ID] = true
+			ts := parseTime(it.last)
 			tr.LastPlayedAt = &ts
-			tr.PlayCount = count
+			tr.PlayCount = it.count
 			out = append(out, tr)
 		}
 	}
@@ -1066,24 +1376,37 @@ func (s *SQLiteStore) ListFrequentTracks(username string, limit int) []model.Tra
 		limit = 25
 	}
 	rows, err := s.db.Query(`
-SELECT `+trackSelectCols+`, MAX(h.played_at) AS last_played, COUNT(h.id) AS play_count
-FROM play_history h
-INNER JOIN tracks t ON t.id = h.track_id
-WHERE h.username = ?
-GROUP BY h.track_id
+SELECT track_id, canonical_key, title, artist, album, duration, cover_url, MAX(played_at) AS last_played, COUNT(id) AS play_count
+FROM play_history
+WHERE username = ?
+GROUP BY CASE WHEN canonical_key <> '' THEN canonical_key ELSE track_id END
 ORDER BY play_count DESC, last_played DESC
 LIMIT ?`, normalizeUser(username), limit)
 	if err != nil {
 		return []model.Track{}
 	}
-	defer rows.Close()
-	var out []model.Track
+	type histRow struct {
+		snap  model.TrackSnapshot
+		last  string
+		count int
+	}
+	var items []histRow
 	for rows.Next() {
-		tr, lastStr, count, err := scanTrackWithPlayStats(rows)
-		if err == nil {
-			ts := parseTime(lastStr)
+		var it histRow
+		if rows.Scan(&it.snap.TrackID, &it.snap.CanonicalKey, &it.snap.Title, &it.snap.Artist, &it.snap.Album, &it.snap.Duration, &it.snap.CoverURL, &it.last, &it.count) == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+
+	var out []model.Track
+	seen := make(map[string]bool)
+	for _, it := range items {
+		if tr, ok := s.resolveSnapshotLocked(it.snap); ok && !seen[tr.ID] {
+			seen[tr.ID] = true
+			ts := parseTime(it.last)
 			tr.LastPlayedAt = &ts
-			tr.PlayCount = count
+			tr.PlayCount = it.count
 			out = append(out, tr)
 		}
 	}
@@ -1233,7 +1556,7 @@ func scanTrack(r rowScanner) (model.Track, error) {
 		&tr.Year, &tr.TrackNumber, &tr.DiscNumber, &tr.Duration, &tr.Size, &tr.BitRate,
 		&tr.Suffix, &tr.ContentType, &tr.SourceID, &srcType, &tr.Location,
 		&tr.CoverPath, &embeddedCover, &hasCover, &tr.LyricsPath, &hasLyrics,
-		&tr.ReplayGainTrack, &tr.ReplayGainAlbum, &addedAt, &modifiedAt,
+		&tr.ReplayGainTrack, &tr.ReplayGainAlbum, &tr.CanonicalKey, &addedAt, &modifiedAt,
 	)
 	if err != nil {
 		return model.Track{}, err
@@ -1249,50 +1572,4 @@ func scanTrack(r rowScanner) (model.Track, error) {
 
 func scanTrackRow(r *sql.Row) (model.Track, error) {
 	return scanTrack(r)
-}
-
-func scanTrackWithExtraString(r rowScanner) (model.Track, string, error) {
-	var tr model.Track
-	var srcType, addedAt, modifiedAt, extra string
-	var embeddedCover, hasCover, hasLyrics int
-	err := r.Scan(
-		&tr.ID, &tr.Title, &tr.Artist, &tr.ArtistID, &tr.Album, &tr.AlbumID, &tr.Genre,
-		&tr.Year, &tr.TrackNumber, &tr.DiscNumber, &tr.Duration, &tr.Size, &tr.BitRate,
-		&tr.Suffix, &tr.ContentType, &tr.SourceID, &srcType, &tr.Location,
-		&tr.CoverPath, &embeddedCover, &hasCover, &tr.LyricsPath, &hasLyrics,
-		&tr.ReplayGainTrack, &tr.ReplayGainAlbum, &addedAt, &modifiedAt, &extra,
-	)
-	if err != nil {
-		return model.Track{}, "", err
-	}
-	tr.SourceType = model.SourceType(srcType)
-	tr.EmbeddedCover = embeddedCover != 0
-	tr.HasCover = hasCover != 0
-	tr.HasLyrics = hasLyrics != 0
-	tr.AddedAt = parseTime(addedAt)
-	tr.ModifiedAt = parseTime(modifiedAt)
-	return tr, extra, nil
-}
-
-func scanTrackWithPlayStats(r rowScanner) (model.Track, string, int, error) {
-	var tr model.Track
-	var srcType, addedAt, modifiedAt, lastPlayed string
-	var embeddedCover, hasCover, hasLyrics, playCount int
-	err := r.Scan(
-		&tr.ID, &tr.Title, &tr.Artist, &tr.ArtistID, &tr.Album, &tr.AlbumID, &tr.Genre,
-		&tr.Year, &tr.TrackNumber, &tr.DiscNumber, &tr.Duration, &tr.Size, &tr.BitRate,
-		&tr.Suffix, &tr.ContentType, &tr.SourceID, &srcType, &tr.Location,
-		&tr.CoverPath, &embeddedCover, &hasCover, &tr.LyricsPath, &hasLyrics,
-		&tr.ReplayGainTrack, &tr.ReplayGainAlbum, &addedAt, &modifiedAt, &lastPlayed, &playCount,
-	)
-	if err != nil {
-		return model.Track{}, "", 0, err
-	}
-	tr.SourceType = model.SourceType(srcType)
-	tr.EmbeddedCover = embeddedCover != 0
-	tr.HasCover = hasCover != 0
-	tr.HasLyrics = hasLyrics != 0
-	tr.AddedAt = parseTime(addedAt)
-	tr.ModifiedAt = parseTime(modifiedAt)
-	return tr, lastPlayed, playCount, nil
 }

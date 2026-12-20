@@ -31,6 +31,7 @@ type Store interface {
 
 	// Library
 	ReplaceSourceTracks(sourceID string, tracks []model.Track) error
+	UpsertTrack(tr model.Track) error
 	ListTracks(q model.TrackQuery) []model.Track
 	CountTracks(q model.TrackQuery) int
 	GetTrack(id string) (model.Track, error)
@@ -47,16 +48,19 @@ type Store interface {
 	UpdatePlaylist(id, name, description string) (model.Playlist, error)
 	DeletePlaylist(id string) error
 	AddTrackToPlaylist(playlistID, trackID string) (model.Playlist, error)
+	AddTrackSnapshotToPlaylist(playlistID string, snap model.TrackSnapshot) (model.Playlist, error)
 	RemoveTrackFromPlaylist(playlistID, trackID string) (model.Playlist, error)
 
 	// Starring / Favorites
 	StarTrack(username, trackID string) error
+	StarTrackSnapshot(username string, snap model.TrackSnapshot) error
 	UnstarTrack(username, trackID string) error
 	ListStarredTracks(username string) []model.Track
 	IsTrackStarred(username, trackID string) bool
 
 	// Play History / Scrobbling
 	RecordPlay(username, trackID string, playedAt time.Time) error
+	RecordPlaySnapshot(username string, snap model.TrackSnapshot, playedAt time.Time) error
 	ListRecentTracks(username string, limit int) []model.Track
 	ListFrequentTracks(username string, limit int) []model.Track
 	ListPlayHistory(username string, limit int) []model.PlayEvent
@@ -86,9 +90,15 @@ type starredFile struct {
 }
 
 type starredRecord struct {
-	Username  string    `json:"username"`
-	TrackID   string    `json:"trackId"`
-	StarredAt time.Time `json:"starredAt"`
+	Username  string              `json:"username"`
+	TrackID   string              `json:"trackId"`
+	StarredAt time.Time           `json:"starredAt"`
+	Snapshot  model.TrackSnapshot `json:"snapshot,omitempty"`
+}
+
+type starredEntry struct {
+	StarredAt time.Time
+	Snapshot  model.TrackSnapshot
 }
 
 type historyFile struct {
@@ -106,7 +116,7 @@ type JSONStore struct {
 	sources   map[string]model.Source
 	tracks    map[string]model.Track
 	playlists map[string]model.Playlist
-	starred   map[string]map[string]time.Time // username -> trackID -> starredAt
+	starred   map[string]map[string]starredEntry // username -> trackID -> starredEntry
 	history   []model.PlayEvent
 	users     map[string]model.User
 }
@@ -121,7 +131,7 @@ func NewJSONStore(dataDir string) (*JSONStore, error) {
 		sources:   make(map[string]model.Source),
 		tracks:    make(map[string]model.Track),
 		playlists: make(map[string]model.Playlist),
-		starred:   make(map[string]map[string]time.Time),
+		starred:   make(map[string]map[string]starredEntry),
 		users:     make(map[string]model.User),
 	}
 	if err := s.load(); err != nil {
@@ -150,6 +160,9 @@ func (s *JSONStore) load() error {
 		}
 	} else {
 		for _, tr := range lf.Tracks {
+			if tr.CanonicalKey == "" {
+				tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+			}
 			s.tracks[tr.ID] = tr
 		}
 	}
@@ -160,6 +173,16 @@ func (s *JSONStore) load() error {
 		}
 	} else {
 		for _, pl := range pf.Playlists {
+			if pl.TrackSnapshots == nil {
+				pl.TrackSnapshots = make(map[string]model.TrackSnapshot)
+			}
+			for _, tid := range pl.TrackIDs {
+				if _, hasSnap := pl.TrackSnapshots[tid]; !hasSnap {
+					if tr, ok := s.tracks[tid]; ok {
+						pl.TrackSnapshots[tid] = SnapshotFromTrack(tr)
+					}
+				}
+			}
 			s.playlists[pl.ID] = pl
 		}
 	}
@@ -172,9 +195,19 @@ func (s *JSONStore) load() error {
 		for _, rec := range stf.Items {
 			u := normalizeUser(rec.Username)
 			if s.starred[u] == nil {
-				s.starred[u] = make(map[string]time.Time)
+				s.starred[u] = make(map[string]starredEntry)
 			}
-			s.starred[u][rec.TrackID] = rec.StarredAt
+			snap := rec.Snapshot
+			if snap.TrackID == "" {
+				snap.TrackID = rec.TrackID
+			}
+			if snap.Title == "" {
+				if tr, ok := s.tracks[rec.TrackID]; ok {
+					snap = SnapshotFromTrack(tr)
+				}
+			}
+			snap = NormalizeSnapshot(snap)
+			s.starred[u][rec.TrackID] = starredEntry{StarredAt: rec.StarredAt, Snapshot: snap}
 		}
 	}
 	var hf historyFile
@@ -237,8 +270,8 @@ func (s *JSONStore) savePlaylistsLocked() error {
 func (s *JSONStore) saveStarredLocked() error {
 	var items []starredRecord
 	for u, m := range s.starred {
-		for tid, ts := range m {
-			items = append(items, starredRecord{Username: u, TrackID: tid, StarredAt: ts})
+		for tid, entry := range m {
+			items = append(items, starredRecord{Username: u, TrackID: tid, StarredAt: entry.StarredAt, Snapshot: entry.Snapshot})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -356,6 +389,9 @@ func (s *JSONStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) e
 		}
 	}
 	for _, tr := range tracks {
+		if tr.CanonicalKey == "" {
+			tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+		}
 		s.tracks[tr.ID] = tr
 	}
 	if src, ok := s.sources[sourceID]; ok {
@@ -369,6 +405,63 @@ func (s *JSONStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) e
 		}
 	}
 	return s.saveLibraryLocked()
+}
+
+func (s *JSONStore) UpsertTrack(tr model.Track) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tr.CanonicalKey == "" {
+		tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+	}
+	s.tracks[tr.ID] = tr
+	if src, ok := s.sources[tr.SourceID]; ok {
+		count := 0
+		for _, item := range s.tracks {
+			if item.SourceID == tr.SourceID {
+				count++
+			}
+		}
+		now := time.Now()
+		src.TrackCount = count
+		src.UpdatedAt = now
+		s.sources[tr.SourceID] = src
+		if err := s.saveSourcesLocked(); err != nil {
+			return err
+		}
+	}
+	return s.saveLibraryLocked()
+}
+
+func (s *JSONStore) resolveSnapshotLocked(trackID string, snap model.TrackSnapshot) (model.Track, bool) {
+	if tr, ok := s.tracks[trackID]; ok {
+		return tr, true
+	}
+	key := snap.CanonicalKey
+	if key == "" {
+		key = CanonicalTrackKey(snap.Artist, snap.Title)
+	}
+	if key != "" {
+		var cands []model.Track
+		for _, tr := range s.tracks {
+			k := tr.CanonicalKey
+			if k == "" {
+				k = CanonicalTrackKey(tr.Artist, tr.Title)
+			}
+			if k == key {
+				cands = append(cands, tr)
+			}
+		}
+		if best, ok := PickBestTrack(cands, snap.Duration); ok {
+			return best, true
+		}
+	}
+	if snap.Title != "" {
+		if snap.TrackID == "" {
+			snap.TrackID = trackID
+		}
+		return SyntheticTrackFromSnapshot(snap), true
+	}
+	return model.Track{}, false
 }
 
 func (s *JSONStore) ListTracks(q model.TrackQuery) []model.Track {
@@ -635,9 +728,10 @@ func (s *JSONStore) ListPlaylists() []model.Playlist {
 		validCount := 0
 		coverID := ""
 		for _, tid := range pl.TrackIDs {
-			if _, exists := s.tracks[tid]; exists {
-				if coverID == "" {
-					coverID = tid
+			snap := pl.TrackSnapshots[tid]
+			if tr, exists := s.resolveSnapshotLocked(tid, snap); exists {
+				if coverID == "" && !tr.Unavailable {
+					coverID = tr.ID
 				}
 				validCount++
 			}
@@ -664,14 +758,22 @@ func (s *JSONStore) GetPlaylist(id string) (model.Playlist, []model.Track, error
 		return model.Playlist{}, nil, ErrNotFound
 	}
 	tracks := make([]model.Track, 0, len(pl.TrackIDs))
+	resolvedIDs := make([]string, 0, len(pl.TrackIDs))
 	for _, tid := range pl.TrackIDs {
-		if tr, exists := s.tracks[tid]; exists {
+		snap := pl.TrackSnapshots[tid]
+		if tr, exists := s.resolveSnapshotLocked(tid, snap); exists {
 			tracks = append(tracks, tr)
+			resolvedIDs = append(resolvedIDs, tr.ID)
 		}
 	}
+	pl.TrackIDs = resolvedIDs
 	pl.TrackCount = len(tracks)
-	if len(tracks) > 0 {
-		pl.CoverID = tracks[0].ID
+	pl.CoverID = ""
+	for _, tr := range tracks {
+		if !tr.Unavailable {
+			pl.CoverID = tr.ID
+			break
+		}
 	}
 	return pl, tracks, nil
 }
@@ -681,12 +783,13 @@ func (s *JSONStore) CreatePlaylist(name, description string) (model.Playlist, er
 	defer s.mu.Unlock()
 	now := time.Now()
 	pl := model.Playlist{
-		ID:          "pl-" + randID(6),
-		Name:        strings.TrimSpace(name),
-		Description: strings.TrimSpace(description),
-		TrackIDs:    []string{},
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		ID:             "pl-" + randID(6),
+		Name:           strings.TrimSpace(name),
+		Description:    strings.TrimSpace(description),
+		TrackIDs:       []string{},
+		TrackSnapshots: map[string]model.TrackSnapshot{},
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	s.playlists[pl.ID] = pl
 	if err := s.savePlaylistsLocked(); err != nil {
@@ -726,25 +829,55 @@ func (s *JSONStore) DeletePlaylist(id string) error {
 }
 
 func (s *JSONStore) AddTrackToPlaylist(playlistID, trackID string) (model.Playlist, error) {
+	s.mu.RLock()
+	tr, exists := s.tracks[trackID]
+	s.mu.RUnlock()
+	if !exists {
+		return model.Playlist{}, ErrNotFound
+	}
+	return s.AddTrackSnapshotToPlaylist(playlistID, SnapshotFromTrack(tr))
+}
+
+func (s *JSONStore) AddTrackSnapshotToPlaylist(playlistID string, snap model.TrackSnapshot) (model.Playlist, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pl, ok := s.playlists[playlistID]
 	if !ok {
 		return model.Playlist{}, ErrNotFound
 	}
-	if _, exists := s.tracks[trackID]; !exists {
+	if tr, exists := s.tracks[snap.TrackID]; exists {
+		snap = SnapshotFromTrack(tr)
+	} else {
+		snap = NormalizeSnapshot(snap)
+	}
+	if snap.TrackID == "" {
 		return model.Playlist{}, ErrNotFound
 	}
+	if pl.TrackSnapshots == nil {
+		pl.TrackSnapshots = make(map[string]model.TrackSnapshot)
+	}
 	for _, existing := range pl.TrackIDs {
-		if existing == trackID {
+		if existing == snap.TrackID {
+			pl.TrackSnapshots[existing] = snap
 			pl.TrackCount = len(pl.TrackIDs)
+			s.playlists[playlistID] = pl
+			_ = s.savePlaylistsLocked()
 			return pl, nil
 		}
+		if snap.CanonicalKey != "" {
+			if exSnap, ok := pl.TrackSnapshots[existing]; ok && exSnap.CanonicalKey == snap.CanonicalKey {
+				pl.TrackCount = len(pl.TrackIDs)
+				return pl, nil
+			}
+		}
 	}
-	pl.TrackIDs = append(pl.TrackIDs, trackID)
+	pl.TrackIDs = append(pl.TrackIDs, snap.TrackID)
+	pl.TrackSnapshots[snap.TrackID] = snap
 	pl.TrackCount = len(pl.TrackIDs)
 	if pl.CoverID == "" {
-		pl.CoverID = trackID
+		if tr, ok := s.resolveSnapshotLocked(snap.TrackID, snap); ok && !tr.Unavailable {
+			pl.CoverID = tr.ID
+		}
 	}
 	pl.UpdatedAt = time.Now()
 	s.playlists[playlistID] = pl
@@ -761,18 +894,35 @@ func (s *JSONStore) RemoveTrackFromPlaylist(playlistID, trackID string) (model.P
 	if !ok {
 		return model.Playlist{}, ErrNotFound
 	}
+	targetKey := ""
+	if tr, exists := s.tracks[trackID]; exists {
+		targetKey = tr.CanonicalKey
+		if targetKey == "" {
+			targetKey = CanonicalTrackKey(tr.Artist, tr.Title)
+		}
+	}
 	filtered := make([]string, 0, len(pl.TrackIDs))
 	for _, existing := range pl.TrackIDs {
-		if existing != trackID {
-			filtered = append(filtered, existing)
+		if existing == trackID {
+			delete(pl.TrackSnapshots, existing)
+			continue
 		}
+		if targetKey != "" {
+			if snap, has := pl.TrackSnapshots[existing]; has && snap.CanonicalKey == targetKey {
+				delete(pl.TrackSnapshots, existing)
+				continue
+			}
+		}
+		filtered = append(filtered, existing)
 	}
 	pl.TrackIDs = filtered
 	pl.TrackCount = len(filtered)
-	if len(filtered) > 0 {
-		pl.CoverID = filtered[0]
-	} else {
-		pl.CoverID = ""
+	pl.CoverID = ""
+	for _, tid := range filtered {
+		if tr, ok := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); ok && !tr.Unavailable {
+			pl.CoverID = tr.ID
+			break
+		}
 	}
 	pl.UpdatedAt = time.Now()
 	s.playlists[playlistID] = pl
@@ -785,16 +935,38 @@ func (s *JSONStore) RemoveTrackFromPlaylist(playlistID, trackID string) (model.P
 // --- Starring / Favorites ---
 
 func (s *JSONStore) StarTrack(username, trackID string) error {
+	s.mu.RLock()
+	tr, exists := s.tracks[trackID]
+	s.mu.RUnlock()
+	if !exists {
+		return ErrNotFound
+	}
+	return s.StarTrackSnapshot(username, SnapshotFromTrack(tr))
+}
+
+func (s *JSONStore) StarTrackSnapshot(username string, snap model.TrackSnapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.tracks[trackID]; !exists {
+	if tr, exists := s.tracks[snap.TrackID]; exists {
+		snap = SnapshotFromTrack(tr)
+	} else {
+		snap = NormalizeSnapshot(snap)
+	}
+	if snap.TrackID == "" {
 		return ErrNotFound
 	}
 	u := normalizeUser(username)
 	if s.starred[u] == nil {
-		s.starred[u] = make(map[string]time.Time)
+		s.starred[u] = make(map[string]starredEntry)
 	}
-	s.starred[u][trackID] = time.Now()
+	if snap.CanonicalKey != "" {
+		for tid, entry := range s.starred[u] {
+			if tid != snap.TrackID && entry.Snapshot.CanonicalKey == snap.CanonicalKey {
+				delete(s.starred[u], tid)
+			}
+		}
+	}
+	s.starred[u][snap.TrackID] = starredEntry{StarredAt: time.Now(), Snapshot: snap}
 	return s.saveStarredLocked()
 }
 
@@ -804,6 +976,19 @@ func (s *JSONStore) UnstarTrack(username, trackID string) error {
 	u := normalizeUser(username)
 	if m := s.starred[u]; m != nil {
 		delete(m, trackID)
+		if tr, exists := s.tracks[trackID]; exists {
+			key := tr.CanonicalKey
+			if key == "" {
+				key = CanonicalTrackKey(tr.Artist, tr.Title)
+			}
+			if key != "" {
+				for tid, entry := range m {
+					if entry.Snapshot.CanonicalKey == key {
+						delete(m, tid)
+					}
+				}
+			}
+		}
 	}
 	return s.saveStarredLocked()
 }
@@ -812,9 +997,25 @@ func (s *JSONStore) IsTrackStarred(username, trackID string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	u := normalizeUser(username)
-	if m := s.starred[u]; m != nil {
-		_, ok := m[trackID]
-		return ok
+	m := s.starred[u]
+	if len(m) == 0 {
+		return false
+	}
+	if _, ok := m[trackID]; ok {
+		return true
+	}
+	if tr, exists := s.tracks[trackID]; exists {
+		key := tr.CanonicalKey
+		if key == "" {
+			key = CanonicalTrackKey(tr.Artist, tr.Title)
+		}
+		if key != "" {
+			for _, entry := range m {
+				if entry.Snapshot.CanonicalKey == key {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -832,12 +1033,17 @@ func (s *JSONStore) ListStarredTracks(username string) []model.Track {
 		ts time.Time
 	}
 	var pairs []pair
-	for tid, ts := range m {
-		if tr, ok := s.tracks[tid]; ok {
-			t := ts
+	seen := make(map[string]bool)
+	for tid, entry := range m {
+		if tr, ok := s.resolveSnapshotLocked(tid, entry.Snapshot); ok {
+			if seen[tr.ID] {
+				continue
+			}
+			seen[tr.ID] = true
+			t := entry.StarredAt
 			tr.Starred = true
 			tr.StarredAt = &t
-			pairs = append(pairs, pair{tr: tr, ts: ts})
+			pairs = append(pairs, pair{tr: tr, ts: entry.StarredAt})
 		}
 	}
 	sort.Slice(pairs, func(i, j int) bool {
@@ -853,19 +1059,40 @@ func (s *JSONStore) ListStarredTracks(username string) []model.Track {
 // --- Play History / Scrobbling ---
 
 func (s *JSONStore) RecordPlay(username, trackID string, playedAt time.Time) error {
+	s.mu.RLock()
+	tr, exists := s.tracks[trackID]
+	s.mu.RUnlock()
+	if !exists {
+		return ErrNotFound
+	}
+	return s.RecordPlaySnapshot(username, SnapshotFromTrack(tr), playedAt)
+}
+
+func (s *JSONStore) RecordPlaySnapshot(username string, snap model.TrackSnapshot, playedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.tracks[trackID]; !exists {
+	if tr, exists := s.tracks[snap.TrackID]; exists {
+		snap = SnapshotFromTrack(tr)
+	} else {
+		snap = NormalizeSnapshot(snap)
+	}
+	if snap.TrackID == "" {
 		return ErrNotFound
 	}
 	if playedAt.IsZero() {
 		playedAt = time.Now()
 	}
 	ev := model.PlayEvent{
-		ID:       "ev-" + randID(6),
-		TrackID:  trackID,
-		Username: normalizeUser(username),
-		PlayedAt: playedAt,
+		ID:           "ev-" + randID(6),
+		TrackID:      snap.TrackID,
+		CanonicalKey: snap.CanonicalKey,
+		Title:        snap.Title,
+		Artist:       snap.Artist,
+		Album:        snap.Album,
+		Duration:     snap.Duration,
+		CoverURL:     snap.CoverURL,
+		Username:     normalizeUser(username),
+		PlayedAt:     playedAt,
 	}
 	s.history = append(s.history, ev)
 	// Keep at most 10,000 recent events in JSON mode
@@ -902,22 +1129,41 @@ func (s *JSONStore) ListRecentTracks(username string, limit int) []model.Track {
 	counts := make(map[string]int)
 	for _, ev := range s.history {
 		if ev.Username == u {
-			counts[ev.TrackID]++
+			key := ev.CanonicalKey
+			if key == "" {
+				key = ev.TrackID
+			}
+			counts[key]++
 		}
 	}
 	var out []model.Track
 	for i := len(s.history) - 1; i >= 0 && len(out) < limit; i-- {
 		ev := s.history[i]
-		if ev.Username != u || seen[ev.TrackID] {
+		if ev.Username != u {
 			continue
 		}
-		if tr, ok := s.tracks[ev.TrackID]; ok {
-			seen[ev.TrackID] = true
-			t := ev.PlayedAt
-			tr.LastPlayedAt = &t
-			tr.PlayCount = counts[ev.TrackID]
-			out = append(out, tr)
+		snap := model.TrackSnapshot{
+			TrackID:      ev.TrackID,
+			CanonicalKey: ev.CanonicalKey,
+			Title:        ev.Title,
+			Artist:       ev.Artist,
+			Album:        ev.Album,
+			Duration:     ev.Duration,
+			CoverURL:     ev.CoverURL,
 		}
+		tr, ok := s.resolveSnapshotLocked(ev.TrackID, snap)
+		if !ok || seen[tr.ID] {
+			continue
+		}
+		seen[tr.ID] = true
+		t := ev.PlayedAt
+		tr.LastPlayedAt = &t
+		key := ev.CanonicalKey
+		if key == "" {
+			key = ev.TrackID
+		}
+		tr.PlayCount = counts[key]
+		out = append(out, tr)
 	}
 	return out
 }
@@ -932,25 +1178,42 @@ func (s *JSONStore) ListFrequentTracks(username string, limit int) []model.Track
 	type stat struct {
 		count int
 		last  time.Time
+		ev    model.PlayEvent
 	}
 	stats := make(map[string]*stat)
 	for _, ev := range s.history {
 		if ev.Username != u {
 			continue
 		}
-		st, ok := stats[ev.TrackID]
+		key := ev.CanonicalKey
+		if key == "" {
+			key = ev.TrackID
+		}
+		st, ok := stats[key]
 		if !ok {
-			st = &stat{}
-			stats[ev.TrackID] = st
+			st = &stat{ev: ev}
+			stats[key] = st
 		}
 		st.count++
 		if ev.PlayedAt.After(st.last) {
 			st.last = ev.PlayedAt
+			st.ev = ev
 		}
 	}
 	var out []model.Track
-	for tid, st := range stats {
-		if tr, ok := s.tracks[tid]; ok {
+	seen := make(map[string]bool)
+	for _, st := range stats {
+		snap := model.TrackSnapshot{
+			TrackID:      st.ev.TrackID,
+			CanonicalKey: st.ev.CanonicalKey,
+			Title:        st.ev.Title,
+			Artist:       st.ev.Artist,
+			Album:        st.ev.Album,
+			Duration:     st.ev.Duration,
+			CoverURL:     st.ev.CoverURL,
+		}
+		if tr, ok := s.resolveSnapshotLocked(st.ev.TrackID, snap); ok && !seen[tr.ID] {
+			seen[tr.ID] = true
 			t := st.last
 			tr.PlayCount = st.count
 			tr.LastPlayedAt = &t

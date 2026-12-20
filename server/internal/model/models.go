@@ -8,6 +8,7 @@ type SourceType string
 const (
 	SourceLocal  SourceType = "local"
 	SourceWebDAV SourceType = "webdav"
+	SourceOnline SourceType = "online"
 )
 
 // UserRole defines RBAC permissions for multi-user access.
@@ -84,18 +85,34 @@ type Track struct {
 	SourceType      SourceType `json:"sourceType"`
 	Location        string     `json:"location"` // Local absolute path or WebDAV URL
 	CoverPath       string     `json:"-"`        // Internal local path or WebDAV URL
+	CoverURL        string     `json:"cover,omitempty"`
 	EmbeddedCover   bool       `json:"embeddedCover,omitempty"`
 	HasCover        bool       `json:"hasCover"`
 	LyricsPath      string     `json:"-"` // Internal local path or WebDAV URL
 	HasLyrics       bool       `json:"hasLyrics"`
 	ReplayGainTrack float64    `json:"replayGainTrack,omitempty"` // dB
 	ReplayGainAlbum float64    `json:"replayGainAlbum,omitempty"` // dB
+	CanonicalKey    string     `json:"canonicalKey,omitempty"`
+	Unavailable     bool       `json:"unavailable,omitempty"`
 	Starred         bool       `json:"starred,omitempty"`
 	StarredAt       *time.Time `json:"starredAt,omitempty"`
 	PlayCount       int        `json:"playCount,omitempty"`
 	LastPlayedAt    *time.Time `json:"lastPlayedAt,omitempty"`
 	AddedAt         time.Time  `json:"addedAt"`
 	ModifiedAt      time.Time  `json:"modifiedAt"`
+}
+
+// TrackSnapshot preserves source-agnostic track identity & metadata so user
+// favorites, playlists, and play history survive source changes or removals.
+type TrackSnapshot struct {
+	TrackID      string `json:"trackId"`
+	CanonicalKey string `json:"canonicalKey,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Artist       string `json:"artist,omitempty"`
+	Album        string `json:"album,omitempty"`
+	Duration     int    `json:"duration,omitempty"`
+	CoverURL     string `json:"cover,omitempty"`
+	SourceType   string `json:"sourceType,omitempty"`
 }
 
 // Album aggregates tracks sharing an AlbumID.
@@ -125,23 +142,30 @@ type Artist struct {
 
 // Playlist stores user-curated ordered track IDs.
 type Playlist struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description,omitempty"`
-	Owner       string    `json:"owner,omitempty"`
-	TrackIDs    []string  `json:"trackIds"`
-	TrackCount  int       `json:"trackCount"`
-	CoverID     string    `json:"coverId,omitempty"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	ID             string                   `json:"id"`
+	Name           string                   `json:"name"`
+	Description    string                   `json:"description,omitempty"`
+	Owner          string                   `json:"owner,omitempty"`
+	TrackIDs       []string                 `json:"trackIds"`
+	TrackSnapshots map[string]TrackSnapshot `json:"trackSnapshots,omitempty"`
+	TrackCount     int                      `json:"trackCount"`
+	CoverID        string                   `json:"coverId,omitempty"`
+	CreatedAt      time.Time                `json:"createdAt"`
+	UpdatedAt      time.Time                `json:"updatedAt"`
 }
 
 // PlayEvent records a track playback/scrobble event.
 type PlayEvent struct {
-	ID       string    `json:"id"`
-	TrackID  string    `json:"trackId"`
-	Username string    `json:"username"`
-	PlayedAt time.Time `json:"playedAt"`
+	ID           string    `json:"id"`
+	TrackID      string    `json:"trackId"`
+	CanonicalKey string    `json:"canonicalKey,omitempty"`
+	Title        string    `json:"title,omitempty"`
+	Artist       string    `json:"artist,omitempty"`
+	Album        string    `json:"album,omitempty"`
+	Duration     int       `json:"duration,omitempty"`
+	CoverURL     string    `json:"cover,omitempty"`
+	Username     string    `json:"username"`
+	PlayedAt     time.Time `json:"playedAt"`
 }
 
 // SmartPlaylist represents a dynamically generated playlist (e.g., Most Played, Recently Played).

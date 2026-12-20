@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,6 +138,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/playlists/", s.protect(s.handlePlaylistByID))
 	mux.HandleFunc("/api/sources", s.protect(s.handleSources))
 	mux.HandleFunc("/api/sources/", s.protect(s.handleSourceByID))
+	mux.HandleFunc("/api/download-targets", s.protect(s.handleDownloadTargets))
 	mux.HandleFunc("/api/users", s.requireAdmin(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.requireAdmin(s.handleUserByName))
 	mux.HandleFunc("/api/stream/", s.protect(s.handleStream))
@@ -537,11 +539,27 @@ func (s *Server) annotateStarred(username string, tracks []model.Track) []model.
 		return tracks
 	}
 	starSet := make(map[string]bool, len(starred))
+	canonSet := make(map[string]bool, len(starred))
 	for _, st := range starred {
 		starSet[st.ID] = true
+		ck := st.CanonicalKey
+		if ck == "" {
+			ck = store.CanonicalTrackKey(st.Artist, st.Title)
+		}
+		if ck != "" {
+			canonSet[ck] = true
+		}
 	}
 	for i := range tracks {
 		if starSet[tracks[i].ID] {
+			tracks[i].Starred = true
+			continue
+		}
+		ck := tracks[i].CanonicalKey
+		if ck == "" {
+			ck = store.CanonicalTrackKey(tracks[i].Artist, tracks[i].Title)
+		}
+		if ck != "" && canonSet[ck] {
 			tracks[i].Starred = true
 		}
 	}
@@ -599,8 +617,15 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
 			if err := s.Store.StarTrack(user, id); err != nil {
-				writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
-				return
+				snap, ok := decodeTrackSnapshot(r, id)
+				if !ok {
+					writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+					return
+				}
+				if err2 := s.Store.StarTrackSnapshot(user, snap); err2 != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err2.Error()})
+					return
+				}
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"trackId": id, "starred": true})
 		case http.MethodDelete:
@@ -618,9 +643,17 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if err := s.Store.RecordPlay(user, id, time.Now()); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
-			return
+		now := time.Now()
+		if err := s.Store.RecordPlay(user, id, now); err != nil {
+			snap, ok := decodeTrackSnapshot(r, id)
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+				return
+			}
+			if err2 := s.Store.RecordPlaySnapshot(user, snap, now); err2 != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err2.Error()})
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"trackId": id, "recorded": true})
 		return
@@ -828,13 +861,39 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			TrackID string `json:"trackId"`
+			TrackID    string `json:"trackId"`
+			Title      string `json:"title"`
+			Artist     string `json:"artist"`
+			Album      string `json:"album"`
+			Duration   int    `json:"duration"`
+			Cover      string `json:"cover"`
+			SourceType string `json:"sourceType"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.TrackID == "" {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.TrackID) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "trackId is required"})
 			return
 		}
-		pl, err := s.Store.AddTrackToPlaylist(id, body.TrackID)
+		var pl model.Playlist
+		var err error
+		if _, getErr := s.Store.GetTrack(body.TrackID); getErr == nil {
+			pl, err = s.Store.AddTrackToPlaylist(id, body.TrackID)
+		} else if strings.TrimSpace(body.Title) != "" {
+			st := model.SourceType(strings.TrimSpace(body.SourceType))
+			if st == "" {
+				st = model.SourceOnline
+			}
+			pl, err = s.Store.AddTrackSnapshotToPlaylist(id, model.TrackSnapshot{
+				TrackID:    strings.TrimSpace(body.TrackID),
+				Title:      strings.TrimSpace(body.Title),
+				Artist:     strings.TrimSpace(body.Artist),
+				Album:      strings.TrimSpace(body.Album),
+				Duration:   body.Duration,
+				CoverURL:   strings.TrimSpace(body.Cover),
+				SourceType: string(st),
+			})
+		} else {
+			pl, err = s.Store.AddTrackToPlaylist(id, body.TrackID)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
@@ -1233,6 +1292,96 @@ func (s *Server) handleConnectDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"devices": s.Hub.ListDevices()})
+}
+
+type downloadTargetInfo struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Path     string   `json:"path"`
+	Writable bool     `json:"writable"`
+	ReadOnly bool     `json:"readOnly"`
+	SubDirs  []string `json:"subDirs"`
+}
+
+func (s *Server) handleDownloadTargets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sources := s.Store.ListSources()
+	targets := make([]downloadTargetInfo, 0)
+	for _, src := range sources {
+		if src.Type != model.SourceLocal || !src.Enabled || strings.TrimSpace(src.Path) == "" {
+			continue
+		}
+		writable := isDirWritable(src.Path)
+		subDirs := make([]string, 0)
+		if entries, err := os.ReadDir(src.Path); err == nil {
+			for _, e := range entries {
+				if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+					subDirs = append(subDirs, e.Name())
+				}
+			}
+			sort.Strings(subDirs)
+		}
+		targets = append(targets, downloadTargetInfo{
+			ID:       src.ID,
+			Name:     src.Name,
+			Path:     src.Path,
+			Writable: writable,
+			ReadOnly: !writable,
+			SubDirs:  subDirs,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
+}
+
+func isDirWritable(dir string) bool {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".auralis-write-test-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func decodeTrackSnapshot(r *http.Request, id string) (model.TrackSnapshot, bool) {
+	if r.Body == nil {
+		return model.TrackSnapshot{}, false
+	}
+	var body struct {
+		Title      string `json:"title"`
+		Artist     string `json:"artist"`
+		Album      string `json:"album"`
+		Duration   int    `json:"duration"`
+		Cover      string `json:"cover"`
+		SourceType string `json:"sourceType"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		return model.TrackSnapshot{}, false
+	}
+	if strings.TrimSpace(body.Title) == "" {
+		return model.TrackSnapshot{}, false
+	}
+	st := model.SourceType(strings.TrimSpace(body.SourceType))
+	if st == "" {
+		st = model.SourceOnline
+	}
+	return model.TrackSnapshot{
+		TrackID:    id,
+		Title:      strings.TrimSpace(body.Title),
+		Artist:     strings.TrimSpace(body.Artist),
+		Album:      strings.TrimSpace(body.Album),
+		Duration:   body.Duration,
+		CoverURL:   strings.TrimSpace(body.Cover),
+		SourceType: string(st),
+	}, true
 }
 
 func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {

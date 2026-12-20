@@ -20,7 +20,6 @@ class AppConfig extends ChangeNotifier {
   static const _kUsername = 'openmusic_username';
   static const _kPassword = 'openmusic_password';
   static const _kQuality = 'openmusic_stream_quality';
-  static const _kDownloadQuality = 'openmusic_download_quality';
   static const _kDarkMode = 'openmusic_dark_mode';
   static const _kAccentStyle = 'openmusic_accent_style';
   static const _kCacheQuotaMB = 'openmusic_cache_quota_mb';
@@ -31,14 +30,12 @@ class AppConfig extends ChangeNotifier {
     password: '',
   );
   String _streamQuality = 'raw'; // raw | mp3-320 | mp3-192 | opus-128
-  String _downloadQuality = 'raw'; // raw | mp3-320 | mp3-192 | opus-128
   bool _darkMode = true;
   String _accentStyle = 'apple'; // apple | spotify
   int _cacheQuotaMB = 500;
 
   ServerCredentials get credentials => _credentials;
   String get streamQuality => _streamQuality;
-  String get downloadQuality => _downloadQuality;
   bool get darkMode => _darkMode;
   String get accentStyle => _accentStyle;
   int get cacheQuotaMB => _cacheQuotaMB;
@@ -51,7 +48,6 @@ class AppConfig extends ChangeNotifier {
       password: prefs.getString(_kPassword) ?? '',
     );
     _streamQuality = prefs.getString(_kQuality) ?? 'raw';
-    _downloadQuality = prefs.getString(_kDownloadQuality) ?? _streamQuality;
     _darkMode = prefs.getBool(_kDarkMode) ?? true;
     _accentStyle = prefs.getString(_kAccentStyle) ?? 'apple';
     _cacheQuotaMB = prefs.getInt(_kCacheQuotaMB) ?? 500;
@@ -85,13 +81,6 @@ class AppConfig extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kQuality, q);
     _streamQuality = q;
-    notifyListeners();
-  }
-
-  Future<void> setDownloadQuality(String q) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kDownloadQuality, q);
-    _downloadQuality = q;
     notifyListeners();
   }
 

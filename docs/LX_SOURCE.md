@@ -36,7 +36,9 @@ Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿�
 - `POST /api/lx/sources/{id}/reload | /toggle`，`DELETE /api/lx/sources/{id}`
 - `GET  /api/lx/search?q=周杰伦&limit=20` → `{results:[{token,name,singer,albumName,interval,source,sourceName,scriptId,scriptName,cover}],total,errors?}`
 - `POST /api/lx/resolve` `{token,quality}` → `{url,streamUrl,quality,scriptId,source}`；`streamUrl=/api/lx/stream?token=...`（音质回退按所选档位平滑向下逐级降级，再视需要尝试更高可用档位）
-- `GET  /api/lx/stream?token=...` → 服务端代理远端音频（独立 `ResponseHeaderTimeout: 30s`、无总时长截断，透传 `Range`），加 `&download=1` 触发附件下载并按实际音质 / `Content-Type` 自动补齐音频扩展名；前端 LX 搜索区与设置页独立记忆「播放音质」与「下载音质」
+- `GET  /api/lx/stream?token=...` → 服务端代理远端音频（独立 `ResponseHeaderTimeout: 30s`、无总时长截断，透传 `Range`），加 `&download=1` 触发附件下载并按实际音质 / `Content-Type` 自动补齐音频扩展名；前端跟随全局统一音质偏好（`web/js/quality.js`），在线下载若实际可用音质低于预期默认弹窗询问用户是否降级下载
+- `POST /api/lx/save-to-library` → `{token, streamToken, quality, sourceId, subDir, organizeByArtistAlbum, title, artist, album, duration, cover}`，将在线音频直接原子落盘至所选可写本地音乐库目录（带严格目录前缀穿越校验），并立即调用单文件扫描器增量入库返回 `201 Created` `{track, savedPath, relativePath, sourceId, sourceName, quality, bytes}`
+- `GET  /api/download-targets` → 返回已配置的本地音源目录及其 `writable` / `readOnly` 状态与一级子目录列表，供前端「在线下载保存位置」选择
 
 ## 搜索与专辑（与 LX Music 搜索对齐）
 
@@ -44,7 +46,7 @@ Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿�
 - **搜索不依赖脚本的 `search` action**：按 lx-music-desktop 的 `src/renderer/utils/musicSdk/*/musicSearch.js` 移植了 5 个内置搜索源（kw/kg/tx/wy/mg）到 `server/internal/lxsource/builtin_search.mjs`，和 LX 的「全部」搜索一样五个源并发、每源每页 30 条、按来源 tab 切换、可「加载更多」
 - 实测 `Q=周杰伦` 第 1 页：**189 条**（酷我 30 / 酷狗 41 / QQ 30 / 网易 30 / 咪咕 58），总约 **5209 条**；旧版只用了 suyin 非标准 search action（实际只返回 4 条）
 - 播放时再用 LX custom source 的 `musicUrl` action 解析：按 source 选择 enabled 且声明该 source 的脚本（suyin kw/tx/wy/mg；fish kw/kg/tx/wy/mg），依次尝试所有脚本/音质
-- 在线结果不写本地库；「专辑分组」是按 `albumName` 的 chips 聚合，不是完整 album API
+- 在线结果支持直接收藏、加入歌单与播放历史记录（持久化轻量曲目快照，与音源解耦），并可按设置一键保存到私有本地音乐库自动增量入库；「专辑分组」是按 `albumName` 的 chips 聚合，不是完整 album API
 - 搜索源 tabs 对应 LX 的 source tabs（全部 / 酷我 / 酷狗 / QQ / 网易 / 咪咕）
 - 「全部」tab 结果按 LX 的 `similar()` 字符串相似度排序（`server/internal/lxsource/manager.go` 的 `lxSimilar`）；按 source tab 时保留该源自身顺序
 

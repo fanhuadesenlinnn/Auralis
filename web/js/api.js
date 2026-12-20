@@ -34,9 +34,17 @@ export const api = {
   },
   track: (id) => request(`/api/tracks/${encodeURIComponent(id)}`),
   starred: () => request('/api/starred'),
-  starTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'POST' }),
+  starTrack: (id, snapshot = null) =>
+    request(`/api/tracks/${encodeURIComponent(id)}/star`, {
+      method: 'POST',
+      ...(snapshot ? { body: JSON.stringify(snapshot) } : {}),
+    }),
   unstarTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'DELETE' }),
-  scrobble: (id) => request(`/api/tracks/${encodeURIComponent(id)}/scrobble`, { method: 'POST' }),
+  scrobble: (id, snapshot = null) =>
+    request(`/api/tracks/${encodeURIComponent(id)}/scrobble`, {
+      method: 'POST',
+      ...(snapshot ? { body: JSON.stringify(snapshot) } : {}),
+    }),
   smartPlaylists: () => request('/api/smart-playlists'),
   albums: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
@@ -54,16 +62,17 @@ export const api = {
     request('/api/playlists', { method: 'POST', body: JSON.stringify(payload) }),
   deletePlaylist: (id) =>
     request(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  addTrackToPlaylist: (playlistId, trackId) =>
+  addTrackToPlaylist: (playlistId, trackId, snapshot = null) =>
     request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks`, {
       method: 'POST',
-      body: JSON.stringify({ trackId }),
+      body: JSON.stringify({ trackId, ...(snapshot || {}) }),
     }),
   removeTrackFromPlaylist: (playlistId, trackId) =>
     request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`, {
       method: 'DELETE',
     }),
   sources: () => request('/api/sources'),
+  downloadTargets: () => request('/api/download-targets'),
   createSource: (payload) =>
     request('/api/sources', { method: 'POST', body: JSON.stringify(payload) }),
   deleteSource: (id) =>
@@ -116,4 +125,5 @@ export const api = {
     return request(`/api/lx/search?${qs}`, signal ? { signal } : {});
   },
   lxResolve: (token, quality) => request('/api/lx/resolve', { method: 'POST', body: JSON.stringify({ token, quality }) }),
+  lxSaveToLibrary: (payload) => request('/api/lx/save-to-library', { method: 'POST', body: JSON.stringify(payload) }),
 };
