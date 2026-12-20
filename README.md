@@ -1,63 +1,91 @@
-# Auralis (`v1.0.0`)
+# Auralis
 
-一个现代极简风格的自托管、跨平台个人音乐服务器与全端播放器。支持 **本地音乐目录 + 标准 WebDAV（适配 Alist / OpenList）+ 纯 Go SQLite FTS5 + FFmpeg 实时转码 + OpenSubsonic 完整扩展 + 多端 WebSocket Connect + Flutter 跨平台客户端**，单容器即可部署运行。
+自托管的个人音乐服务器，Go 后端单容器运行，带内置 Web 播放器、PWA 离线播放、Windows / macOS 桌面客户端，以及完整的 OpenSubsonic 接口兼容。
 
----
+适合把 NAS 或服务器上的本地曲库、Alist / OpenList WebDAV 音乐统一管起来，在电脑、手机和平板上随时听。
 
-## 核心特性
+## 主要功能
 
-- **可选 LX 音乐源**：在「音源与设置」导入 LX Music 自定义源 JS 脚本，可在搜索页出现「在线音源 · LX」区并按源声明选音质播放/下载（`docs/LX_SOURCE.md`）。
-- **多音源统一管理**：扫描本地音乐目录（`.mp3` / `.flac` / `.m4a` / `.wav` / `.ogg` / `.aac` / `.opus`）及标准 WebDAV 音源（Alist、OpenList、Nextcloud 等）。
-- **双引擎存储（SQLite FTS5 / JSON）**：默认采用纯 Go `modernc.org/sqlite`（WAL 模式 + `CGO_ENABLED=0` 零 C 依赖 + FTS5 全文检索），首次启动自动迁移旧 JSON 数据，也可通过 `STORE_DRIVER=json` 切换。
-- **内嵌标签、内嵌封面与歌词刮削**：纯 Go 解析 MP3（ID3v2.3/2.4 `APIC`/`TXXX` ReplayGain）、FLAC（`STREAMINFO`/`VORBIS_COMMENT`/`PICTURE`）与 MP4/M4A（`mvhd`/`ilst`/`covr`）；本地无 `.lrc` 时支持通过可插拔刮削器（默认 LrcLib）自动获取并缓存歌词。
-- **HTTP Range 直通与 FFmpeg 实时转码**：原音质直出支持 `206 Partial Content` 分片拖拽；弱网下支持 `/api/stream/{id}?format=opus|mp3&maxBitRate=128|192|320` 与 `/rest/stream.view` 实时转码。
-- **桌面级 Now Playing 视图**：桌面端默认常驻右侧「正在播放 / 歌词 / 队列」三标签栏，含艺人卡片、下一首预览与空态引导；首次打开提供 4 步欢迎导览（`docs/EXPERIENCE_UPGRADE.md`）。
-- **高阶播放体验与 Connect 多端协同**：Web 端内置双 `<audio>` 无缝切歌（Gapless）、`0–8s` 淡入淡出（Crossfade）、Web Audio API ReplayGain 响度均衡、离线缓存配额管理（Cache Storage + Service Worker）以及基于 `/api/ws/connect` 的多设备发现与播放接管。
-- **智能歌单与多用户 RBAC**：自动记录播放历史（兼容 `scrobble.view`），生成「今日推荐」「最近常听」「最近播放」「我的收藏」四大智能歌单；支持 `admin` / `listener` 角色权限隔离。
-- **OpenSubsonic 全功能兼容与 Flutter 客户端**：提供完整 `/rest/` 扩展端点，既可接入 Feishin、Symfonium、Substreamer、Amperfy，也内置跨平台 Flutter 客户端源码（`client_flutter/`）。
+- **多音源统一扫库**：支持本地目录（MP3 / FLAC / M4A / WAV / OGG / AAC / OPUS）和标准 WebDAV（Alist、OpenList、Nextcloud 等），纯 Go 解析内嵌标签与封面。
+- **在线歌词与落盘**：支持同目录 `.lrc` 歌词读取，缺少时可自动通过 LrcLib 刮削缓存；下载歌曲到本地曲库时支持同步保存同名 `.lrc` 文件。
+- **可选 LX 自定义音源**：可在设置中按需导入 LX Music 规则脚本，支持在线搜索、按音质试听与下载，详见 [`docs/LX_SOURCE.md`](docs/LX_SOURCE.md)。
+- **实时转码与流畅播放**：原文件支持 HTTP Range 直出，弱网下可通过 FFmpeg 实时转码（Opus / MP3）；Web 端内置无缝切歌（Gapless）、淡入淡出、ReplayGain 响度均衡及多端 WebSocket 播放接管。
+- **PWA 离线缓存**：可将常听曲目（含音频、封面、歌词）缓存到浏览器本地，断网或服务端不可达时自动切换至离线曲库继续播放。
+- **账户与权限隔离**：默认开启登录鉴权（HttpOnly Cookie 会话），支持管理员与普通听众两种角色；同时完整兼容 OpenSubsonic `/rest/` 协议，可直接接入 Feishin、Symfonium、Amperfy、Substreamer 等客户端。
+- **轻量单容器存储**：默认使用纯 Go SQLite（WAL + FTS5 全文检索），零外部数据库依赖，启动即用。
 
----
+## 快速部署（Docker Compose）
 
-## 安全提示（部署前请阅读）
+所有配置、数据库和曲库目录都集中在 `docker-compose.yml` 同一目录下，方便备份和整目录迁移：
 
-- 默认管理员账号为 `admin / openmusic`，**公网部署前务必**在 `.env` 中修改 `ADMIN_USER` 与 `ADMIN_PASSWORD`（启动日志会给出提醒）。
-- `API_AUTH_ENABLED` 默认 `false`，即 REST API 对本地网络开放；多人使用或公网访问请设为 `true`（启用 HTTP Basic Auth，且 `admin` 角色权限用于管理操作），并收紧 `ALLOWED_ORIGINS`（默认 `*`）。
-- 建议将服务置于 Caddy / Nginx 等反向代理并启用 HTTPS；`/media` 等挂载目录建议只读挂载。
-- 详细威胁模型与建议见 `docs/ARCHITECTURE.md` 第 7 节。
+```text
+.
+├── docker-compose.yml
+├── .env          # 你的部署配置（从 .env.example 复制）
+├── data/         # SQLite 数据库、会话密钥、缓存与脚本数据
+└── music/        # 本地音乐目录
+```
 
----
-
-## 快速开始
-
-### 1. 使用 Docker Compose 部署（推荐）
+启动步骤：
 
 ```bash
 cp .env.example .env
-# 视情况修改 .env 中的端口、存储驱动或管理员密码
+# 至少修改 .env 里的 ADMIN_PASSWORD；如果仅在局域网 IP 直接访问，把 BIND_HOST 改成 0.0.0.0
 mkdir -p music data
 
-# 把本地音乐放入 ./music 目录后启动
+# 把音乐文件放进 ./music 后启动
 docker compose up -d --build
 ```
 
-启动完成后访问：
+默认只监听 `127.0.0.1:8080` 且开启登录验证（`API_AUTH_ENABLED=true`）。启动后打开对应地址，用 `.env` 中设置的管理员账号登录即可。
 
-- **Web 播放器**：`http://localhost:8080`
-- **健康检查**：`http://localhost:8080/api/health`
-- **OpenSubsonic 服务地址**：`http://localhost:8080`（客户端会自动请求 `/rest/*.view`）
+- 健康检查：`/api/health`
+- OpenSubsonic 地址：直接填你的服务根地址（客户端会自动请求 `/rest/*.view`）
 
-### 2. 服务端本地开发与测试（需要 Go 1.22+）
+### 公网域名与 HTTPS
+
+公网访问建议前置 Caddy 或 Nginx 做反向代理并启用 HTTPS，仓库已提供现成配置模板 [`deploy/Caddyfile.example`](deploy/Caddyfile.example)。
+
+上线前建议检查 `.env` 中的这几项：
+
+```env
+BIND_HOST=127.0.0.1
+ADMIN_USER=admin
+ADMIN_PASSWORD=换成高强度密码
+PUBLIC_URL=https://music.example.com
+ALLOWED_ORIGINS=https://music.example.com
+API_AUTH_ENABLED=true
+```
+
+> 首次启动后如果修改了 `.env` 中的 `ADMIN_PASSWORD`，重启容器会自动同步到数据库，并使旧设备的登录 Cookie 失效。
+
+## 客户端使用
+
+- **浏览器 / PWA**：直接访问服务端地址即可使用；在 Chrome / Edge / Safari 中选择「安装应用」或「添加到主屏幕」，即可作为独立窗口运行并支持离线缓存播放。
+- **Windows / macOS 桌面应用**：`client_desktop/` 基于 Tauri v2 封装，首次打开输入你的服务端地址即可连接，支持菜单栏快速切换服务端地址。
+  - 推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）时，GitHub Actions 会自动编译 macOS `.dmg` 与 Windows `.msi` / `.exe` 并生成 Draft Release。
+  - 也可以在 GitHub Actions 页面手动触发 `Build Desktop Installers` 直接下载构建产物。
+- **移动端与其他客户端**：可通过 OpenSubsonic 接入任意第三方客户端，或基于仓库内的 `client_flutter/` 自行构建。
+
+## 本地开发
+
+后端（需要 Go 1.22+）：
 
 ```bash
 cd server
-go mod tidy
-go test -race -v ./...
-# 可选：运行 50,000 首曲库 FTS5 检索压测
-go test -bench=BenchmarkSQLiteStoreSearch50k -benchmem ./internal/store
+go test -race ./...
 go run ./cmd/openmusic
 ```
 
-### 3. Flutter 跨平台客户端开发与测试（需要 Flutter 3.22+）
+桌面端（需要 Node.js 20+ 与 Rust）：
+
+```bash
+cd client_desktop
+npm install
+npm run dev
+```
+
+Flutter 客户端（需要 Flutter 3.22+）：
 
 ```bash
 cd client_flutter
@@ -66,63 +94,18 @@ flutter test
 flutter run
 ```
 
----
-
-## OpenSubsonic 已实现端点
-
-支持 Token + Salt（MD5）与 Plaintext 鉴权，`f=json|xml` 双格式响应：
-
-- 基础与浏览：`ping`, `getLicense`, `getMusicFolders`, `getArtists`, `getArtist`, `getAlbumList2`, `getAlbum`, `getSong`, `search3`, `getOpenSubsonicExtensions`
-- 流媒体与封面：`stream`（支持 `format` 与 `maxBitRate` 转码）, `getCoverArt`（同目录封面 -> 内嵌封面 -> SVG 兜底）
-- 收藏与歌单：`star`, `unstar`, `getStarred2`, `getPlaylists`, `getPlaylist`, `createPlaylist`, `updatePlaylist`, `deletePlaylist`
-- 歌词与统计：`getLyrics`, `getLyricsBySongId`, `scrobble`
-
----
-
 ## 目录结构
 
 ```text
-openmusic/
-├── Dockerfile                  # 多阶段构建（Go 编译 + Alpine + ffmpeg）
-├── docker-compose.yml          # 一键部署编排（v1.0.0）
-├── .env.example                # 全量环境变量示例
-├── README.md                   # 项目文档
-├── docs/
-│   ├── ARCHITECTURE.md         # Hub-and-Spoke 架构与 API 契约设计
-│   └── PLAN.md                 # Phase 1–4 演进路线图（全部完成）
-├── server/                     # 纯 Go 后端服务
-│   ├── go.mod
-│   ├── cmd/openmusic/main.go
-│   └── internal/
-│       ├── api/                # REST API、Range 流媒体、智能歌单、多用户 RBAC
-│       ├── auth/               # OpenSubsonic Token/Salt 与多用户 Basic Auth
-│       ├── config/             # 环境变量配置加载
-│       ├── connect/            # 纯 Go RFC 6455 WebSocket 多端协同 Hub
-│       ├── lyrics/             # 可插拔在线歌词刮削器（LrcLib + 本地缓存）
-│       ├── model/              # 核心领域模型
-│       ├── opensubsonic/       # OpenSubsonic /rest/ 全量兼容层（json/xml）
-│       ├── scanner/            # 本地目录扫描器、MP3/FLAC/MP4 标签与内嵌封面解析
-│       ├── store/              # Store 接口、SQLiteStore (FTS5) 与 JSONStore
-│       ├── transcode/          # FFmpeg 实时转码流水线
-│       └── webdav/             # WebDAV PROPFIND 扫描与 Range/流式代理
-├── web/                        # 无构建依赖的现代极简 Web UI
-│   ├── index.html
-│   ├── styles.css
-│   ├── manifest.json
-│   ├── sw.js
-│   └── js/
-│       ├── api.js              # REST API 客户端
-│       ├── connect.js          # WebSocket 多端连接客户端
-│       ├── offline.js          # Cache Storage 离线缓存与配额管理
-│       ├── lrc.js              # 同步歌词解析与高亮
-│       ├── player.js           # 双缓冲 Gapless / Crossfade / ReplayGain 播放器
-│       └── app.js              # 主应用视图与交互
-└── client_flutter/             # Flutter 跨平台客户端（iOS/Android/macOS/Windows/Linux）
-    ├── pubspec.yaml
-    ├── lib/
-    │   ├── main.dart
-    │   ├── shared/theme/auralis_theme.dart
-    │   ├── core/               # 模型、配置、OpenSubsonic 客户端、离线缓存服务
-    │   └── features/           # 登录、曲库/专辑/搜索/歌单、后台播放器、设置
-    └── test/subsonic_client_test.dart
+.
+├── Dockerfile                  # 多阶段镜像构建（Go + Alpine + FFmpeg + Node.js）
+├── docker-entrypoint.sh        # 容器权限初始化入口
+├── docker-compose.yml          # 单目录集中式 Compose 编排
+├── .env.example                # 环境变量配置模板
+├── deploy/                     # 反向代理示例（Caddyfile.example）
+├── server/                     # Go 后端（REST API / OpenSubsonic / WebDAV / 转码 / WS）
+├── web/                        # 原生 JS Web 播放器与 PWA Service Worker
+├── client_desktop/             # Tauri v2 桌面端外壳（Windows / macOS）
+├── client_flutter/             # Flutter 跨平台客户端源码
+└── docs/                       # 架构设计、LX 音源说明与记录文档
 ```

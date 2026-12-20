@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -18,6 +19,8 @@ type Config struct {
 	PublicURL            string
 	ScanOnStart          bool
 	APIAuthEnabled       bool
+	AuthSecret           string
+	SessionTTLHours      int
 	AllowedOrigins       string
 	FFmpegPath           string
 	LyricsScraperEnabled bool
@@ -41,6 +44,13 @@ func Load() Config {
 		driver = "sqlite"
 	}
 
+	ttlHours := 720
+	if raw := strings.TrimSpace(os.Getenv("SESSION_TTL_HOURS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			ttlHours = n
+		}
+	}
+
 	return Config{
 		Port:                 getEnv("PORT", "8080"),
 		MusicDirs:            dirs,
@@ -52,6 +62,8 @@ func Load() Config {
 		PublicURL:            strings.TrimRight(getEnv("PUBLIC_URL", "http://localhost:8080"), "/"),
 		ScanOnStart:          getBoolEnv("SCAN_ON_START", true),
 		APIAuthEnabled:       getBoolEnv("API_AUTH_ENABLED", false),
+		AuthSecret:           strings.TrimSpace(os.Getenv("AUTH_SECRET")),
+		SessionTTLHours:      ttlHours,
 		AllowedOrigins:       getEnv("ALLOWED_ORIGINS", "*"),
 		FFmpegPath:           getEnv("FFMPEG_PATH", "ffmpeg"),
 		LyricsScraperEnabled: getBoolEnv("LYRICS_SCRAPER_ENABLED", true),

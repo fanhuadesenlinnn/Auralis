@@ -162,6 +162,15 @@ const els = {
   menuThemeBtn: $('menuThemeBtn'),
   menuShortcutsBtn: $('menuShortcutsBtn'),
   menuOnboardingBtn: $('menuOnboardingBtn'),
+  menuUserInfo: $('menuUserInfo'),
+  menuLogoutSep: $('menuLogoutSep'),
+  menuLogoutBtn: $('menuLogoutBtn'),
+  authGate: $('authGate'),
+  authLoginForm: $('authLoginForm'),
+  authUsername: $('authUsername'),
+  authPassword: $('authPassword'),
+  authError: $('authError'),
+  authSubmitBtn: $('authSubmitBtn'),
   nowPlayingViewBtn: $('nowPlayingViewBtn'),
   offlineNavBadge: $('offlineNavBadge'),
   offlineBanner: $('offlineBanner'),
@@ -2807,8 +2816,20 @@ async function renderOfflineLibrary(opts = {}) {
 async function tryReconnectServer() {
   try {
     await api.health();
+    const authInfo = await api.authMe();
+    state.auth = {
+      enabled: Boolean(authInfo?.authEnabled),
+      authenticated: Boolean(authInfo?.authenticated),
+      user: authInfo?.user || null,
+    };
+    syncAuthUI();
     setOfflineMode(false);
-    await navigate('home', {}, { replaceState: true });
+    if (state.auth.enabled && !state.auth.authenticated) {
+      clearSessionUI();
+      showAuthGate('已恢复连接，请先登录');
+      return;
+    }
+    await loadAuthenticatedApp();
   } catch {
     setOfflineMode(true, { silent: true });
     showToast('服务端仍无法连接，请稍后再试', 'info');
@@ -5981,6 +6002,7 @@ function bindEvents() {
 
   window.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (els.authGate && !els.authGate.classList.contains('hidden')) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (state.cmdOpen) closeCmdPalette();
@@ -6113,6 +6135,84 @@ function bindEvents() {
   });
 }
 
+function syncAuthUI() {
+  const auth = state.auth || { enabled: false, authenticated: true, user: null };
+  const showAccount = Boolean(auth.enabled && auth.authenticated && auth.user);
+  if (els.menuUserInfo) {
+    els.menuUserInfo.classList.toggle('hidden', !showAccount);
+    if (showAccount) {
+      const roleLabel = auth.user.role === 'admin' ? '管理员' : '听众';
+      els.menuUserInfo.innerHTML = `<strong>${escapeHtml(auth.user.username)}</strong><span>${roleLabel}</span>`;
+    }
+  }
+  els.menuLogoutSep?.classList.toggle('hidden', !showAccount);
+  els.menuLogoutBtn?.classList.toggle('hidden', !showAccount);
+}
+
+function clearSessionUI() {
+  try { connect.disconnect(); } catch {}
+  try { player.audio.pause(); } catch {}
+  closeModal();
+  closeCmdPalette();
+  closeContextMenu();
+  closeQualityPopover();
+  closeSleepPopover();
+  if (state.stageOpen) closeStage();
+  state.playlists = [];
+  state.smartPlaylists = [];
+  state.starredIds.clear();
+  state.starredCanonicalKeys.clear();
+  state.searchCache = null;
+  state.selectedTrackIds.clear();
+  state.currentTrackList = [];
+  if (els.sidebarPlaylists) els.sidebarPlaylists.innerHTML = '';
+  if (els.viewContainer) els.viewContainer.innerHTML = '';
+}
+
+function showAuthGate(message = '') {
+  if (!els.authGate) return;
+  els.authGate.classList.remove('hidden');
+  if (els.authError) {
+    els.authError.textContent = message;
+    els.authError.classList.toggle('hidden', !message);
+  }
+  setTimeout(() => els.authUsername?.focus(), 40);
+}
+
+function hideAuthGate() {
+  els.authGate?.classList.add('hidden');
+  if (els.authError) {
+    els.authError.textContent = '';
+    els.authError.classList.add('hidden');
+  }
+  if (els.authPassword) els.authPassword.value = '';
+}
+
+async function loadAuthenticatedApp() {
+  if (!state.isOffline) connect.connect();
+  await Promise.all([
+    refreshSidebarPlaylists().catch(() => {}),
+    refreshStarredIds().catch(() => {}),
+  ]);
+  await restorePlaybackSession().catch(() => {});
+  const initial = parseRouteHash();
+  if (state.isOffline && initial.view === 'home' && offline.listCached().length > 0) {
+    await navigate('offline', {}, { fromHash: true });
+  } else {
+    await navigate(initial.view, initial.params, { fromHash: true });
+  }
+  let guideSeen = false;
+  try {
+    guideSeen = localStorage.getItem('openmusic-welcome-guide-seen') === '1';
+  } catch {
+    guideSeen = true;
+  }
+  if (!guideSeen && !state.isOffline && window.innerWidth >= 720) {
+    markWelcomeGuideSeen();
+    setTimeout(() => openWelcomeGuide(0), 420);
+  }
+}
+
 async function boot() {
   initTheme();
   initAccent();
@@ -6138,6 +6238,46 @@ async function boot() {
   els.offlineBannerLibBtn?.addEventListener('click', () => navigate('offline'));
   els.offlineBannerRetryBtn?.addEventListener('click', () => tryReconnectServer());
 
+  window.addEventListener('auralis-auth-required', () => {
+    clearSessionUI();
+    state.auth = { enabled: true, authenticated: false, user: null };
+    syncAuthUI();
+    showAuthGate('登录会话已过期，请重新登录');
+  });
+
+  els.authLoginForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = String(els.authUsername?.value || '').trim();
+    const password = String(els.authPassword?.value || '');
+    if (!username || !password) return;
+    if (els.authSubmitBtn) { els.authSubmitBtn.disabled = true; els.authSubmitBtn.textContent = '登录中…'; }
+    if (els.authError) els.authError.classList.add('hidden');
+    try {
+      const res = await api.authLogin(username, password);
+      state.auth = { enabled: true, authenticated: true, user: res.user || { username, role: 'listener' } };
+      syncAuthUI();
+      hideAuthGate();
+      showToast(`欢迎回来，${state.auth.user.username}`, 'success');
+      await loadAuthenticatedApp();
+    } catch (err) {
+      if (els.authError) {
+        els.authError.textContent = err.message || '用户名或密码错误';
+        els.authError.classList.remove('hidden');
+      }
+    } finally {
+      if (els.authSubmitBtn) { els.authSubmitBtn.disabled = false; els.authSubmitBtn.textContent = '登录'; }
+    }
+  });
+
+  els.menuLogoutBtn?.addEventListener('click', async () => {
+    closeUserMenu();
+    try { await api.authLogout(); } catch {}
+    clearSessionUI();
+    state.auth = { enabled: true, authenticated: false, user: null };
+    syncAuthUI();
+    showAuthGate('已退出登录');
+  });
+
   window.addEventListener('popstate', () => {
     const route = parseRouteHash();
     const scrollTop = syncHistoryFromPopState(route);
@@ -6145,33 +6285,30 @@ async function boot() {
   });
   window.addEventListener('beforeunload', () => savePlaybackSession(true));
   window.addEventListener('pagehide', () => savePlaybackSession(true));
-  if (!state.isOffline) connect.connect();
   renderConnectPopover();
   syncQualityBadge();
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
-  await Promise.all([
-    refreshSidebarPlaylists().catch(() => {}),
-    refreshStarredIds().catch(() => {}),
-  ]);
-  await restorePlaybackSession().catch(() => {});
-  const initial = parseRouteHash();
-  if (state.isOffline && initial.view === 'home' && offline.listCached().length > 0) {
-    await navigate('offline', {}, { fromHash: true });
-  } else {
-    await navigate(initial.view, initial.params, { fromHash: true });
-  }
-  let guideSeen = false;
+
+  // Check auth state before fetching library data (falls back smoothly to offline library if server is unreachable)
   try {
-    guideSeen = localStorage.getItem('openmusic-welcome-guide-seen') === '1';
+    const authInfo = await api.authMe();
+    state.auth = {
+      enabled: Boolean(authInfo?.authEnabled),
+      authenticated: Boolean(authInfo?.authenticated),
+      user: authInfo?.user || null,
+    };
+    syncAuthUI();
+    if (state.auth.enabled && !state.auth.authenticated) {
+      showAuthGate();
+      return;
+    }
   } catch {
-    guideSeen = true;
+    setOfflineMode(true, { silent: true });
   }
-  if (!guideSeen && !state.isOffline && window.innerWidth >= 720) {
-    markWelcomeGuideSeen();
-    setTimeout(() => openWelcomeGuide(0), 420);
-  }
+
+  await loadAuthenticatedApp();
 }
 
 boot();

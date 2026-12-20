@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ type Server struct {
 	Scraper  lyrics.Scraper
 	Hub      *connect.Hub
 	LX       *lxsource.Manager
+	Sessions *auth.SessionManager
 	scanMu   sync.Mutex
 	scanning bool
 }
@@ -55,13 +57,18 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 	}
 	hub := connect.NewHub()
 	hub.AllowedOrigins = cfg.AllowedOrigins
+	ttl := time.Duration(cfg.SessionTTLHours) * time.Hour
+	if ttl <= 0 {
+		ttl = 30 * 24 * time.Hour
+	}
 	return &Server{
-		Cfg:     cfg,
-		Store:   st,
-		WebDAV:  dav,
-		Scraper: scr,
-		Hub:     hub,
-		LX:      lxsource.NewManager(cfg.DataDir),
+		Cfg:      cfg,
+		Store:    st,
+		WebDAV:   dav,
+		Scraper:  scr,
+		Hub:      hub,
+		LX:       lxsource.NewManager(cfg.DataDir),
+		Sessions: auth.NewSessionManager(cfg.DataDir, cfg.AuthSecret, ttl),
 	}
 }
 
@@ -90,15 +97,23 @@ func (s *Server) currentUsername(r *http.Request) string {
 	return "admin"
 }
 
+func (s *Server) authenticateRequest(r *http.Request) (model.User, bool) {
+	if s.Sessions != nil {
+		if u, ok := s.Sessions.AuthenticateRequest(r, s.LookupUser); ok {
+			return u, true
+		}
+	}
+	return auth.AuthenticateBasicAuth(r, s.LookupUser)
+}
+
 func (s *Server) protect(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.Cfg.APIAuthEnabled {
 			next(w, r)
 			return
 		}
-		u, ok := auth.AuthenticateBasicAuth(r, s.LookupUser)
+		u, ok := s.authenticateRequest(r)
 		if !ok {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Auralis"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
@@ -107,23 +122,109 @@ func (s *Server) protect(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) ensureAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if !s.Cfg.APIAuthEnabled {
+		return true
+	}
+	u, ok := r.Context().Value(ctxUserKey).(model.User)
+	if !ok || u.Role != model.RoleAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required"})
+		return false
+	}
+	return true
+}
+
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return s.protect(func(w http.ResponseWriter, r *http.Request) {
-		if s.Cfg.APIAuthEnabled {
-			u, ok := r.Context().Value(ctxUserKey).(model.User)
-			if !ok || u.Role != model.RoleAdmin {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required"})
-				return
-			}
+		if !s.ensureAdmin(w, r) {
+			return
 		}
 		next(w, r)
 	})
 }
 
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.Cfg.APIAuthEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authEnabled":   false,
+			"authenticated": true,
+			"user": map[string]any{
+				"username": s.Cfg.AdminUser,
+				"role":     model.RoleAdmin,
+			},
+		})
+		return
+	}
+	if u, ok := s.authenticateRequest(r); ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authEnabled":   true,
+			"authenticated": true,
+			"user": map[string]any{
+				"username": u.Username,
+				"role":     u.Role,
+			},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authEnabled":   true,
+		"authenticated": false,
+		"user":          nil,
+	})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	username := strings.TrimSpace(body.Username)
+	u, found := s.LookupUser(username)
+	if !found || subtle.ConstantTimeCompare([]byte(body.Password), []byte(u.Password)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
+		return
+	}
+	token, exp := s.Sessions.Sign(u.Username, u.Role, u.Password)
+	s.Sessions.SetCookie(w, r, token, exp)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"user": map[string]any{
+			"username": u.Username,
+			"role":     u.Role,
+		},
+	})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.Sessions != nil {
+		s.Sessions.ClearCookie(w, r)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // RegisterRoutes mounts REST API and WebSocket Connect endpoints on mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
-	// Keep /api/health unauthenticated so container HEALTHCHECK probes always work.
+	// Keep /api/health and /api/auth/* unauthenticated for health probes and Web login flow.
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/auth/me", s.handleAuthMe)
+	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
 	mux.HandleFunc("/api/tracks", s.protect(s.handleTracks))
@@ -1445,8 +1546,8 @@ func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"serverUrl":   s.Cfg.PublicURL,
-		"username":    s.Cfg.AdminUser,
-		"hasPassword": s.Cfg.AdminPassword != "",
+		"username":    s.currentUsername(r),
+		"hasPassword": true,
 		"password":    "********",
 		"apiVersion":  "1.16.1",
 		"storeDriver": s.Cfg.StoreDriver,

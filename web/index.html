@@ -127,6 +127,7 @@
               <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-3.33 0-10 1.67-10 5v2h20v-2c0-3.33-6.67-5-10-5z"/></svg>
             </button>
             <div id="userMenuPopover" class="user-menu-popover hidden" role="menu" aria-label="应用菜单">
+              <div id="menuUserInfo" class="user-menu-header hidden"></div>
               <button id="menuSettingsBtn" class="user-menu-item" type="button" role="menuitem">媒体库与设置</button>
               <button id="menuScanBtn" class="user-menu-item" type="button" role="menuitem">扫描更新曲库</button>
               <div class="user-menu-sep" role="separator"></div>
@@ -140,6 +141,8 @@
               <div class="user-menu-sep" role="separator"></div>
               <button id="menuShortcutsBtn" class="user-menu-item" type="button" role="menuitem">键盘快捷键 (?)</button>
               <button id="menuOnboardingBtn" class="user-menu-item" type="button" role="menuitem">欢迎导览</button>
+              <div id="menuLogoutSep" class="user-menu-sep hidden" role="separator"></div>
+              <button id="menuLogoutBtn" class="user-menu-item danger hidden" type="button" role="menuitem">退出登录</button>
             </div>
           </div>
         </div>
@@ -382,6 +385,31 @@
   <!-- Modal -->
   <div id="modalBackdrop" class="modal-backdrop hidden">
     <div id="modalCard" class="modal-card" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <!-- Auth Login Gate (shown when API_AUTH_ENABLED=true and session is not authenticated) -->
+  <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="登录 Auralis">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">♫</div>
+        <div>
+          <h2>登录 Auralis</h2>
+          <p>请输入管理员或听众账号以访问个人音乐库</p>
+        </div>
+      </div>
+      <form id="authLoginForm" class="auth-form">
+        <div class="field">
+          <label for="authUsername">用户名</label>
+          <input id="authUsername" name="username" type="text" required autocomplete="username" placeholder="例如：admin" />
+        </div>
+        <div class="field">
+          <label for="authPassword">密码</label>
+          <input id="authPassword" name="password" type="password" required autocomplete="current-password" placeholder="请输入密码" />
+        </div>
+        <div id="authError" class="auth-error hidden" role="alert"></div>
+        <button id="authSubmitBtn" class="btn btn-primary auth-submit" type="submit">登录</button>
+      </form>
+    </div>
   </div>
 
   <audio id="audioEl" preload="metadata"></audio>

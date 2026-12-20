@@ -42,7 +42,11 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 match event.id().as_ref() {
                     "switch_server" => {
-                        if let Ok(url) = Url::parse("tauri://localhost/index.html?setup=1") {
+                        #[cfg(windows)]
+                        const SETUP_URL: &str = "http://tauri.localhost/index.html?setup=1";
+                        #[cfg(not(windows))]
+                        const SETUP_URL: &str = "tauri://localhost/index.html?setup=1";
+                        if let Ok(url) = Url::parse(SETUP_URL) {
                             let _ = window.navigate(url);
                         }
                     }

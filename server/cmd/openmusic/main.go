@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -64,8 +65,8 @@ func main() {
 
 	handler := withCORS(cfg.AllowedOrigins, withLogging(mux))
 
-	if cfg.AdminUser == "admin" && cfg.AdminPassword == "openmusic" {
-		log.Printf("WARNING: using default ADMIN_USER/ADMIN_PASSWORD (admin/openmusic); change them in production")
+	if cfg.AdminUser == "admin" && (cfg.AdminPassword == "openmusic" || cfg.AdminPassword == "change-me-please") {
+		log.Printf("WARNING: using default ADMIN_USER/ADMIN_PASSWORD (%s/%s); change them in production", cfg.AdminUser, cfg.AdminPassword)
 	}
 	if cfg.AllowedOrigins == "*" {
 		log.Printf("WARNING: ALLOWED_ORIGINS is set to '*'; consider restricting it in production")
@@ -98,11 +99,28 @@ func main() {
 	_ = srv.Shutdown(ctx)
 }
 
+func isDefaultAdminPassword(pw string) bool {
+	return pw == "" || pw == "openmusic" || pw == "change-me-please"
+}
+
 func ensureAdminUser(st store.Store, username, password string) {
 	if username == "" {
 		return
 	}
-	if _, err := st.GetUser(username); err == nil {
+	if existing, err := st.GetUser(username); err == nil {
+		// Sync password from .env / environment when updated to a non-default password
+		// (or when replacing a still-default password in SQLite).
+		if password != "" && existing.Password != password && (!isDefaultAdminPassword(password) || isDefaultAdminPassword(existing.Password)) {
+			existing.Password = password
+			if existing.Role != model.RoleAdmin {
+				existing.Role = model.RoleAdmin
+			}
+			if _, err := st.SaveUser(existing); err != nil {
+				log.Printf("sync admin user %s password failed: %v", username, err)
+			} else {
+				log.Printf("synced admin user %s password from environment", username)
+			}
+		}
 		return
 	}
 	_, err := st.SaveUser(model.User{
@@ -146,13 +164,45 @@ func ensureLocalSources(st store.Store, dirs []string) {
 	}
 }
 
+func isDesktopAppOrigin(origin string) bool {
+	o := strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/"))
+	return o == "tauri://localhost" || o == "http://tauri.localhost" || o == "https://tauri.localhost"
+}
+
+func matchAllowedOrigin(allowed, reqOrigin string) (string, bool) {
+	a := strings.TrimSpace(allowed)
+	if a == "" || a == "*" {
+		return "*", false
+	}
+	if reqOrigin == "" {
+		return "", false
+	}
+	cleanReq := strings.TrimRight(strings.TrimSpace(reqOrigin), "/")
+	if isDesktopAppOrigin(cleanReq) {
+		return reqOrigin, true
+	}
+	for _, candidate := range strings.Split(a, ",") {
+		c := strings.TrimRight(strings.TrimSpace(candidate), "/")
+		if c != "" && strings.EqualFold(c, cleanReq) {
+			return reqOrigin, true
+		}
+	}
+	return "", false
+}
+
 func withCORS(allowed string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := allowed
-		if origin == "" {
-			origin = "*"
+		reqOrigin := r.Header.Get("Origin")
+		allowOrigin, withCredentials := matchAllowedOrigin(allowed, reqOrigin)
+		if allowOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+			if allowOrigin != "*" {
+				w.Header().Add("Vary", "Origin")
+			}
+			if withCredentials {
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+			}
 		}
-		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")

@@ -41,6 +41,9 @@ func (s *Server) handleLX(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w)
 			return
 		}
+		if !s.ensureAdmin(w, r) {
+			return
+		}
 		var body struct {
 			Enabled bool `json:"enabled"`
 		}
@@ -60,6 +63,9 @@ func (s *Server) handleLX(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w)
+			return
+		}
+		if !s.ensureAdmin(w, r) {
 			return
 		}
 		var body struct {
@@ -129,6 +135,9 @@ func (s *Server) handleLX(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLXSourceByID(w http.ResponseWriter, r *http.Request, rest string) {
+	if !s.ensureAdmin(w, r) {
+		return
+	}
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	id := parts[0]
 	action := ""
@@ -272,6 +281,9 @@ func methodNotAllowed(w http.ResponseWriter) {
 func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
 		return
 	}
 	var body struct {

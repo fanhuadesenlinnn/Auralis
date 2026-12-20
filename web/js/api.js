@@ -1,5 +1,6 @@
 async function request(path, options = {}) {
   const res = await fetch(path, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
   });
@@ -12,13 +13,22 @@ async function request(path, options = {}) {
     data = { raw: text };
   }
   if (!res.ok) {
-    throw new Error((data && data.error) || `HTTP ${res.status}`);
+    if (res.status === 401 && !String(path).startsWith('/api/auth/') && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('auralis-auth-required'));
+    }
+    const err = new Error((data && data.error) || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
 
 export const api = {
   health: () => request('/api/health'),
+  authMe: () => request('/api/auth/me'),
+  authLogin: (username, password) =>
+    request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  authLogout: () => request('/api/auth/logout', { method: 'POST' }),
   scanLibrary: () => request('/api/library/scan', { method: 'POST' }),
   tracks: (params = {}) => {
     const qs = new URLSearchParams(params).toString();

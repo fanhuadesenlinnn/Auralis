@@ -88,9 +88,9 @@
 
 ---
 
-## 6. 第三轮全仓审计与整改回执（Spotify 融合与跨层缺陷清零）
+## 6. 第三轮全仓审计与整改回执（视觉融合与跨层缺陷清零）
 
-- **审计基线**：Git `126c16c`（`feat: OpenMusic v1.0.0 initial commit`）+ Apple Music / Spotify 视觉融合改造工作区
+- **审计基线**：Git `126c16c`（`feat: OpenMusic v1.0.0 initial commit`）+ 现代流媒体视觉融合改造工作区
 - **覆盖率**：185 / 185 文件（184 个已追踪文件 + `web/js/color.js`，覆盖率 **100%**）
 
 ### 整改回执（A3-01 → A3-10）
@@ -106,7 +106,7 @@
 | A3-07 | P1 | `Dockerfile` | 核验确认第 7 行已采用 `go mod download && CGO_ENABLED=0 GOOS=linux go build ...`，无需二次修改。 | 已核验无问题 |
 | A3-08 | P1 | `client_flutter/lib/core/storage/offline_cache_service.dart` | 离线缓存下载由全量内存缓冲 `http.get` 改造为 `http.Client` 流式分块写入 `IOSink`，增加 30 秒连接/流超时与写入期配额校验，失败自动清理半成品文件并关闭客户端。 | 已修复 |
 | A3-09 | P2 | `server/internal/connect/hub.go`, `server/internal/api/handlers.go` | `Hub` 新增 `AllowedOrigins` 与 `isOriginAllowed()`，在 `ServeWS` 握手前校验 `Origin`（不匹配返回 `403 Forbidden`），并在 `NewServer()` 中接入 `cfg.AllowedOrigins`。 | 已修复 |
-| A3-10 | P2 | `client_flutter/lib/shared/theme/apple_music_theme.dart`, `client_flutter/lib/features/player/player_widgets.dart`, `client_flutter/lib/features/library/library_screens.dart` | 全面替换 Flutter 客户端全部 10 处已弃用的 `.withOpacity(...)` 为 `.withValues(alpha: ...)`；`TrackListTile` 标题高亮改为 `ValueListenableBuilder<TrackModel?>` 监听 `currentTrackNotifier`，切歌自动响应。 | 已修复 |
+| A3-10 | P2 | `client_flutter/lib/shared/theme/auralis_theme.dart`, `client_flutter/lib/features/player/player_widgets.dart`, `client_flutter/lib/features/library/library_screens.dart` | 全面替换 Flutter 客户端全部 10 处已弃用的 `.withOpacity(...)` 为 `.withValues(alpha: ...)`；`TrackListTile` 标题高亮改为 `ValueListenableBuilder<TrackModel?>` 监听 `currentTrackNotifier`，切歌自动响应。 | 已修复 |
 
 ### 第三轮增量回归复审与零残留扫描结果
 
@@ -121,7 +121,7 @@
 
 ---
 
-## 第四轮增量审计与整改回执：全栈搜索维度（Apple Music / Spotify 对标）
+## 第四轮增量审计与整改回执：全栈搜索维度
 
 - **审计维度**：全栈搜索链路（后端 Go 检索与排序、LX 在线音源搜索并发与内存治理、Web 搜索页 / 命令面板 / 样式与 SW 缓存、Flutter OpenSubsonic 客户端搜索页）
 - **覆盖率**：29 / 29 搜索维度在范围文件（全仓 202 个已追踪文件扫描定位，覆盖率 **100%**）
@@ -134,7 +134,7 @@
 | P0-1 | P0 | `web/js/lx.js`, `web/js/app.js` | 修复 LX 在线音源搜索门控条件（兼容 `musicUrl` 与 `search` 能力），改为挂载至独立容器 `#lxSearchMount` 并在回包前去重清理旧节点；传入 `AbortSignal` 与 `onLoaded` 回调，在线有命中时自动消除本地空态误提示。 | 已修复 |
 | P0-2 | P0 | `server/internal/lxsource/manager.go`, `server/internal/lxsource/manager_test.go` | 将 `m.searchSeq++` 移入 `m.mu` 锁内执行，彻底消除高并发搜索下的数据竞争（Data Race），补充并发单测覆盖。 | 已修复 |
 | P0-3 | P0 | `server/internal/lxsource/manager.go`, `server/internal/lxsource/manager_test.go` | 为 LX 搜索命中缓存与播放票据增加容量上限与 TTL 淘汰机制（`maxCachedHits=4000` / `hitTTL=2h`、`maxTickets=1000` / `ticketTTL=30m`、`pruneHitsLocked` / `pruneTicketsLocked`），消除长运行内存泄漏。 | 已修复 |
-| P0-4 | P0 | `web/js/app.js`, `web/styles.css` | 搜索页内置独立主搜索栏 `#searchPageInput`（侧边栏折叠时亦可直接搜索，`/` 快捷键智能聚焦）；零输入时呈现 Spotify/Apple Music 风格「搜索与浏览」发现页（最近搜索单条删除/清空、快捷精选胶囊、流派浏览磁贴），清空输入不再强跳首页。 | 已修复 |
+| P0-4 | P0 | `web/js/app.js`, `web/styles.css` | 搜索页内置独立主搜索栏 `#searchPageInput`（侧边栏折叠时亦可直接搜索，`/` 快捷键智能聚焦）；零输入时呈现现代流媒体风格「搜索与浏览」发现页（最近搜索单条删除/清空、快捷精选胶囊、流派浏览磁贴），清空输入不再强跳首页。 | 已修复 |
 | P0-5 | P0 | `server/internal/store/search.go`（新增）, `server/internal/store/store.go`, `server/internal/store/sqlite_store.go` | 实现零依赖文本归一化（大小写/全角 ASCII/拉丁变音符号折叠/标点折叠）与多词分词跨字段匹配（如「艺人 + 歌名」），在内存与 SQLite 存储层统一落地。 | 已修复 |
 | P1-1 / P1-2 | P1 | `server/internal/api/search_handler.go`（新增）, `server/internal/api/handlers.go`, `server/internal/api/search_handler_test.go`（新增）, `web/js/api.js` | 新增统一聚合搜索接口 `GET /api/search?q=&limit=&genre=&year=&lossless=1&lyrics=1`，一次请求返回 `topResult`、`topSongs`、`tracks`、`albums`、`artists`、`playlists`、`lyricMatches`、`facets`、`suggestion` 与 `totals`；空查询返回 Browse 发现页分面统计。 | 已修复 |
 | P1-3 | P1 | `server/internal/api/search_handler.go`, `web/js/app.js`, `web/styles.css` | 动态相关性评分选出最佳匹配 `topResult`（支持艺人圆形头像、专辑、歌曲、歌单），右侧 `topSongs` 智能联动最佳匹配艺人的热门曲目。 | 已修复 |
@@ -239,7 +239,7 @@
 
 ---
 
-## 第七轮：全功能模块精细化打磨（Apple Music + Spotify 级体验闭环）
+## 第七轮：全功能模块精细化打磨（现代流媒体级体验闭环）
 
 - **审计覆盖范围**：全仓 63 个源文件（`server/**/*.go`、`server/**/*.mjs`、`web/**/*`、`client_flutter/lib/**/*.dart`、`client_flutter/test/**/*.dart`）100% 扫描与链路核验；确认后端 `PUT /api/playlists/{id}` 已就绪，无需额外破坏性 Schema 变更。
 
@@ -268,7 +268,7 @@
 
 ## 第八、九轮专项体验升级与全仓同类问题整改（2026-12-19）
 
-本轮围绕「Apple Music / Spotify 级平滑切换」「浅色/深色/跟随系统三态外观」「媒体目录与权限管理极简化」完成两轮 100% 代码覆盖审计与全量修复，共计修改 11 个文件（`+1245 / -476`）。
+本轮围绕「现代流媒体级平滑切换」「浅色/深色/跟随系统三态外观」「媒体目录与权限管理极简化」完成两轮 100% 代码覆盖审计与全量修复，共计修改 11 个文件（`+1245 / -476`）。
 
 ### 第八轮核心升级（首页 Hero / 三态外观 / 媒体目录 CRUD）
 

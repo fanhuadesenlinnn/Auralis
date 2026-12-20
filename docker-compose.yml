@@ -1,13 +1,18 @@
 services:
-  openmusic:
+  auralis:
     build:
       context: .
       dockerfile: Dockerfile
-    image: openmusic:1.0.0
-    container_name: openmusic
+    image: auralis:1.0.0
+    container_name: auralis
     restart: unless-stopped
+    env_file:
+      - path: ./.env
+        required: false
     ports:
-      - "${PORT:-8080}:8080"
+      # 默认仅监听本机回环地址，推荐前置 Nginx / Caddy 反代并启用 HTTPS；
+      # 如仅在局域网直接访问，可在同目录 .env 中设置 BIND_HOST=0.0.0.0
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"
     environment:
       PORT: "8080"
       MUSIC_DIRS: "/music"
@@ -15,16 +20,21 @@ services:
       WEB_DIR: "/app/web"
       STORE_DRIVER: "${STORE_DRIVER:-sqlite}"
       ADMIN_USER: "${ADMIN_USER:-admin}"
-      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-openmusic}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change-me-please}"
       PUBLIC_URL: "${PUBLIC_URL:-http://localhost:8080}"
       SCAN_ON_START: "${SCAN_ON_START:-true}"
-      API_AUTH_ENABLED: "${API_AUTH_ENABLED:-false}"
+      API_AUTH_ENABLED: "${API_AUTH_ENABLED:-true}"
+      AUTH_SECRET: "${AUTH_SECRET:-}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-720}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-*}"
       LYRICS_SCRAPER_ENABLED: "${LYRICS_SCRAPER_ENABLED:-true}"
       LYRICS_SCRAPER_URL: "${LYRICS_SCRAPER_URL:-https://lrclib.net}"
+      PUID: "${PUID:-10001}"
+      PGID: "${PGID:-10001}"
       TZ: "${TZ:-Asia/Shanghai}"
     volumes:
-      - ./music:/music:ro
+      # 全部数据与音乐目录集中在 docker-compose.yml 同目录下，方便备份与迁移
+      - ./music:/music
       - ./data:/data
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/api/health"]

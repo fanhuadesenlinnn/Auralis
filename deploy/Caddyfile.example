@@ -1,0 +1,9 @@
+# Caddy 反向代理示例（自动签发 HTTPS 证书 + 支持 WebSocket Connect 与 PWA 桌面安装）
+# 将下方域名替换为你的实际域名后使用：
+
+music.yourdomain.com {
+    encode gzip zstd
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

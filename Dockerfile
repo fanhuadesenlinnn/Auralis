@@ -4,21 +4,22 @@ FROM golang:1.22-alpine AS builder
 WORKDIR /src
 COPY server/ ./
 
-RUN go mod download && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/openmusic ./cmd/openmusic
+RUN go mod download && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/auralis ./cmd/openmusic
 
-# Stage 2: Slim runtime image with ffmpeg
+# Stage 2: Slim runtime image with ffmpeg & nodejs
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs \
-    && adduser -D -H -u 10001 openmusic
+RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs su-exec \
+    && adduser -D -H -u 10001 auralis
 
 WORKDIR /app
-COPY --from=builder /out/openmusic /app/openmusic
+COPY --from=builder /out/auralis /app/auralis
 COPY web /app/web
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN mkdir -p /data /music && chown -R openmusic:openmusic /data /app
-
-USER openmusic
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /data /music \
+    && chown -R auralis:auralis /data /music /app
 
 ENV PORT=8080 \
     MUSIC_DIRS=/music \
@@ -27,8 +28,10 @@ ENV PORT=8080 \
     STORE_DRIVER=sqlite \
     FFMPEG_PATH=ffmpeg \
     SCAN_ON_START=true \
-    API_AUTH_ENABLED=false \
-    LYRICS_SCRAPER_ENABLED=true
+    API_AUTH_ENABLED=true \
+    LYRICS_SCRAPER_ENABLED=true \
+    PUID=10001 \
+    PGID=10001
 
 EXPOSE 8080
 
@@ -37,4 +40,4 @@ VOLUME ["/data", "/music"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -q -O - http://127.0.0.1:${PORT}/api/health >/dev/null || exit 1
 
-ENTRYPOINT ["/app/openmusic"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

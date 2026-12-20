@@ -36,18 +36,24 @@ jobs:
         working-directory: client_desktop
         run: npm install
 
-      - name: Build Tauri bundle
+      - name: Build & release Tauri bundle (on tag)
+        if: github.ref_type == 'tag'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: client_desktop
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          tagName: ${{ github.ref_name }}
           releaseName: 'Auralis Desktop ${{ github.ref_name }}'
           releaseBody: 'Windows (.msi / .exe) 与 macOS (.dmg) 桌面客户端安装包。'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Build Tauri bundle (manual workflow_dispatch)
+        if: github.ref_type != 'tag'
+        working-directory: client_desktop
+        run: npm run build
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4

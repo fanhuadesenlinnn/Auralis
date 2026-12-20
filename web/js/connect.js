@@ -33,7 +33,10 @@ export class ConnectClient {
   }
 
   connect() {
-    if (this.closed || !('WebSocket' in window)) return;
+    if (!('WebSocket' in window)) return;
+    this.closed = false;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    clearTimeout(this.reconnectTimer);
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams({
       deviceId: this.deviceId,
@@ -118,9 +121,21 @@ export class ConnectClient {
     this.send({ type, targetDeviceId: this.activeDeviceId, ...extra });
   }
 
-  close() {
+  disconnect() {
     this.closed = true;
     clearTimeout(this.reconnectTimer);
-    if (this.ws) this.ws.close();
+    this.reconnectTimer = null;
+    this.devices = [];
+    this.activeDeviceId = '';
+    if (this.ws) {
+      try { this.ws.close(); } catch {}
+      this.ws = null;
+    }
+    this.cb.onConnectionChange?.(false);
+    this.cb.onDevicesChange?.([], this.deviceId);
+  }
+
+  close() {
+    this.disconnect();
   }
 }
