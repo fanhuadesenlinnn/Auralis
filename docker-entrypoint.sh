@@ -6,6 +6,32 @@ PGID="${PGID:-10001}"
 
 mkdir -p /data /music
 
+# On LazyCat Microserver builds, default to the user's netdisk Music directory
+# when /music has not been explicitly populated or bound to a custom path.
+# Checks only fixed top-level paths (no recursive filesystem traversal).
+if [ "${AUTO_DETECT_LAZYCAT_MUSIC:-false}" = "true" ] && [ "${MUSIC_DIRS:-/music}" = "/music" ]; then
+  if [ -z "$(ls -A /music 2>/dev/null || true)" ]; then
+    DETECTED=""
+    if [ -d /lzcapp/run/mnt/home/Music ]; then
+      DETECTED="/lzcapp/run/mnt/home/Music"
+    elif [ -d /lzcapp/run/mnt/home ]; then
+      for dir in /lzcapp/run/mnt/home/*/Music; do
+        if [ -d "$dir" ]; then
+          if [ -n "$DETECTED" ]; then
+            DETECTED="${DETECTED},${dir}"
+          else
+            DETECTED="$dir"
+          fi
+        fi
+      done
+    fi
+    if [ -n "$DETECTED" ]; then
+      MUSIC_DIRS="$DETECTED"
+      export MUSIC_DIRS
+    fi
+  fi
+fi
+
 # Support file-based or auto-generated initial admin credentials for
 # packaging targets (such as LazyCat LPK) where plaintext secrets should
 # not be embedded in deployment manifests.

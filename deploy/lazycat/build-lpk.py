@@ -86,8 +86,10 @@ def main() -> int:
         allowed_origins = public_url
     lyrics_scraper_enabled = str(prof.get("lyrics_scraper_enabled", True)).lower()
     music_bind = prof.get("music_bind") or os.environ.get("AURALIS_LZC_MUSIC_BIND") or "/lzcapp/var/music:/music"
-    puid = str(prof.get("puid") if prof.get("puid") is not None else os.environ.get("AURALIS_PUID", "10001"))
-    pgid = str(prof.get("pgid") if prof.get("pgid") is not None else os.environ.get("AURALIS_PGID", "10001"))
+    # Default to root (0:0) on LazyCat so the app can read/write /lzcapp/run/mnt/home/*/Music
+    # without altering host document directory ownership managed by lzcos.
+    puid = str(prof.get("puid") if prof.get("puid") is not None else os.environ.get("AURALIS_PUID", "0"))
+    pgid = str(prof.get("pgid") if prof.get("pgid") is not None else os.environ.get("AURALIS_PGID", "0"))
 
     if not ICON_SOURCE.is_file():
         raise SystemExit(f"Missing icon source: {ICON_SOURCE}")

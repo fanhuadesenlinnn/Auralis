@@ -1,6 +1,6 @@
 usage: |
   Auralis 自托管个人音乐服务器：
-  - 默认使用 `/lzcapp/var/music` 作为曲库；可在打包 profile 中通过 `music_bind` 指向用户网盘 `Music` 目录（如 `/lzcapp/run/mnt/home/<user>/Music:/music`）。
+  - 默认使用用户网盘 `Music` 目录（兼容单实例 `/lzcapp/run/mnt/home/<user>/Music` 与多实例 `/lzcapp/run/mnt/home/Music`；也可在打包 profile 中通过 `music_bind` 显式指定）。
   - 默认开启登录鉴权；若未预先写入 /lzcapp/var/data/credentials/admin-password，首次启动会自动生成高强度随机管理员密码。
   - 如需第三方 OpenSubsonic 客户端或桌面端外网直连，建议配合独立反向代理域名（如 FRP + OpenResty）并将该域名加入 ALLOWED_ORIGINS 与 PUBLIC_URL。
 
@@ -19,6 +19,7 @@ services:
     environment:
       - PORT=8080
       - MUSIC_DIRS=/music
+      - AUTO_DETECT_LAZYCAT_MUSIC=true
       - DATA_DIR=/data
       - WEB_DIR=/app/web
       - STORE_DRIVER=sqlite
