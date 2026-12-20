@@ -273,8 +273,19 @@ async function restorePlaybackSession() {
       Array.isArray(saved.queueIds) && saved.queueIds.length
         ? saved.queueIds.filter((id) => typeof id === 'string' && id)
         : [saved.trackId];
-    const fetched = await Promise.all(ids.map((id) => api.track(id).catch(() => null)));
-    const tracks = fetched.filter((t) => t && t.id);
+    // Use one library snapshot request instead of N single-track calls (was 85 requests per refresh).
+    let tracks = [];
+    try {
+      const all = await api.tracks();
+      if (Array.isArray(all?.tracks) && all.tracks.length) {
+        const byId = new Map(all.tracks.map((t) => [t.id, t]));
+        tracks = ids.map((id) => byId.get(id)).filter((t) => t && t.id && !t.unavailable);
+      }
+    } catch {}
+    if (!tracks.length) {
+      const fetched = await Promise.all(ids.map((id) => api.track(id).catch(() => null)));
+      tracks = fetched.filter((t) => t && t.id && !t.unavailable);
+    }
     let idx = tracks.findIndex((t) => t.id === saved.trackId);
     if (idx < 0) {
       // Current track may have been removed from the library or missing from queue list.
@@ -406,6 +417,10 @@ const player = new Player($('audioEl'), {
     savePlaybackSession(true);
   },
   onError: (msg) => showToast(msg, 'error'),
+  onRestoreError: () => {
+    try { localStorage.removeItem('openmusic_playback_state'); } catch {}
+    // Deliberately silent: a stale last-session on page refresh must not spam a toast.
+  },
 });
 
 const connect = new ConnectClient({

@@ -32,6 +32,7 @@ export class Player {
     this.crossfading = false;
     this.scrobbledTrackId = null;
     this.deckBlobUrls = [null, null];
+    this._restoringSession = false;
 
     // Web Audio API graph for ReplayGain (initialized lazily on user gesture)
     this.audioCtx = null;
@@ -46,6 +47,7 @@ export class Player {
       });
       el.addEventListener('loadedmetadata', () => {
         if (idx !== this.activeDeckIdx) return;
+        this._restoringSession = false;
         this.cb.onTimeUpdate?.(el.currentTime, el.duration);
       });
       el.addEventListener('play', () => {
@@ -62,6 +64,16 @@ export class Player {
       });
       el.addEventListener('error', () => {
         if (idx !== this.activeDeckIdx) return;
+        if (this._restoringSession) {
+          // A cross-reload auto-restore can point at an old/unavailable track. Do not
+          // show the generic user-facing audio error on every refresh: drop the
+          // stale session state instead.
+          this._restoringSession = false;
+          this.queue = [];
+          this.currentIndex = -1;
+          this.cb.onRestoreError?.();
+          return;
+        }
         this.cb.onError?.('音频加载失败，请检查文件或 WebDAV 连通性');
       });
     });
@@ -269,7 +281,17 @@ export class Player {
     this.queue = [...tracks];
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     const track = this.queue[this.currentIndex];
-    const url = await this.resolveUrl(track);
+    this._restoringSession = true;
+    let url;
+    try {
+      url = await this.resolveUrl(track);
+    } catch {
+      this._restoringSession = false;
+      this.queue = [];
+      this.currentIndex = -1;
+      this.cb.onRestoreError?.();
+      return;
+    }
     this.setDeckUrl(this.activeDeckIdx, url);
     this.audio.volume = this.muted ? 0 : this.volume;
     this.applyReplayGain(this.activeDeckIdx, track);
@@ -328,6 +350,7 @@ export class Player {
 
   async loadAndPlay(track, usePreloadedStandby = false) {
     if (!track) return;
+    this._restoringSession = false;
     this.ensureAudioGraph();
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
