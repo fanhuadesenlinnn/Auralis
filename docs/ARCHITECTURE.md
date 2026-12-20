@@ -22,7 +22,7 @@ Auralis 采用 **Hub-and-Spoke（中心辐射）** 架构，以 Go + Docker 服�
                              │                   │
             ┌────────────────▼──────┐   ┌────────▼────────────────┐
             │   Spoke 1: Web UI     │   │ Spoke 2: 原生/第三方端    │
-            │ Apple Music 风格 PWA   │   │ Flutter (macOS/Win/iOS/ │
+            │ Auralis Web / PWA     │   │ Flutter (macOS/Win/iOS/ │
             │ 同端口静态托管 + LRC    │   │ Android) / Feishin /    │
             │ + Media Session API   │   │ Symfonium / Amperfy     │
             └───────────────────────┘   └─────────────────────────┘

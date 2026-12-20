@@ -20,7 +20,7 @@ client_flutter/
 │   │   ├── lyrics/             # .lrc 同步歌词滚动组件
 │   │   └── settings/           # 音源信息、转码质量、离线缓存管理
 │   └── shared/
-│       └── theme/              # Apple Music 风格配色与毛玻璃组件
+│       └── theme/              # Auralis 主题配色与毛玻璃组件
 └── test/
 ```
 

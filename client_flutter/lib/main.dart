@@ -11,7 +11,7 @@ import 'features/library/library_screens.dart';
 import 'features/player/audio_handler.dart';
 import 'features/player/player_widgets.dart';
 import 'features/settings/settings_screen.dart';
-import 'shared/theme/apple_music_theme.dart';
+import 'shared/theme/auralis_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -65,8 +65,8 @@ class _OpenMusicAppState extends State<OpenMusicApp> {
         return MaterialApp(
           title: 'Auralis',
           debugShowCheckedModeBanner: false,
-          theme: AppleMusicTheme.light(accentStyle: widget.config.accentStyle),
-          darkTheme: AppleMusicTheme.dark(accentStyle: widget.config.accentStyle),
+          theme: AuralisTheme.light(accentStyle: widget.config.accentStyle),
+          darkTheme: AuralisTheme.dark(accentStyle: widget.config.accentStyle),
           themeMode: widget.config.themeMode,
           home: widget.config.credentials.isValid
               ? MainShell(

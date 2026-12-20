@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/media_models.dart';
 import '../../core/network/subsonic_client.dart';
-import '../../shared/theme/apple_music_theme.dart';
+import '../../shared/theme/auralis_theme.dart';
 import 'audio_handler.dart';
 
 String formatDuration(Duration d) {
@@ -342,7 +342,7 @@ class _FullScreenPlayerSheetState extends State<FullScreenPlayerSheet> {
                   fit: BoxFit.cover,
                   errorBuilder: (_, __, ___) => Container(
                     decoration: BoxDecoration(
-                      gradient: AppleMusicTheme.ambientHeaderGradient(context),
+                      gradient: AuralisTheme.ambientHeaderGradient(context),
                     ),
                   ),
                 ),

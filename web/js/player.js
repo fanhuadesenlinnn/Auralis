@@ -248,7 +248,7 @@ export class Player {
   }
 
   /**
-   * Apple Music "Play Next": inserts track immediately after the current track.
+   * "Play Next": inserts track immediately after the current track.
    */
   playNext(track) {
     if (!track) return;
@@ -262,7 +262,7 @@ export class Player {
   }
 
   /**
-   * Spotify "Add to Queue": appends track to the end of the queue.
+   * "Add to Queue": appends track to the end of the queue.
    */
   addToQueue(track) {
     if (!track) return;

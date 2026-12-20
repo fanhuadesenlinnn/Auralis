@@ -1,14 +1,14 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark" data-theme-mode="system" data-accent="apple">
+<html lang="zh-CN" data-theme="dark" data-theme-mode="system" data-accent="crimson">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#fa243c" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <title>Auralis</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
   <script>
     (function () {
       try {
@@ -17,7 +17,7 @@
         var resolved = mode === 'system'
           ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
           : mode;
-        var accent = localStorage.getItem('openmusic-accent') === 'spotify' ? 'spotify' : 'apple';
+        var accent = localStorage.getItem('openmusic-accent') === 'emerald' ? 'emerald' : 'crimson';
         var root = document.documentElement;
         root.setAttribute('data-theme-mode', mode);
         root.setAttribute('data-theme', resolved);
@@ -31,7 +31,7 @@
 <body>
   <div class="ambient-aurora" aria-hidden="true"></div>
   <div class="app-shell" id="appShell">
-    <!-- Left Frosted-Glass Rounded Panel Sidebar (Spotify Your Library Style) -->
+    <!-- Left Frosted-Glass Rounded Panel Sidebar -->
     <aside class="sidebar" id="sidebar" aria-label="主导航">
       <div class="brand">
         <div class="brand-left">
@@ -132,7 +132,7 @@
               <div class="user-menu-sep" role="separator"></div>
               <button id="menuAccentBtn" class="user-menu-item" type="button" role="menuitem">
                 <span class="accent-dot" aria-hidden="true"></span>
-                <span id="accentLabel">切换至 Spotify 翡翠绿</span>
+                <span id="accentLabel">切换至翡翠绿</span>
               </button>
               <button id="menuThemeBtn" class="user-menu-item" type="button" role="menuitem">
                 <span id="themeLabel">外观：跟随系统</span>
@@ -182,7 +182,7 @@
   <!-- Sleep Timer Popover -->
   <div id="sleepPopover" class="sleep-popover hidden" role="dialog" aria-label="睡眠定时"></div>
 
-  <!-- Connect Device Popover (Spotify Connect Style) -->
+  <!-- Connect Device Popover -->
   <div id="connectPopover" class="connect-popover hidden" role="dialog" aria-label="多端连接设备">
     <div class="connect-popover-head">
       <span>连接到设备</span>
@@ -281,7 +281,7 @@
     <button class="mobile-nav-item" data-view="search"><svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg><span>搜索</span></button>
   </nav>
 
-  <!-- Floating Context Menu (Spotify / Apple Music Right-Click & More Menu) -->
+  <!-- Floating Context Menu -->
   <div id="contextMenu" class="context-menu hidden" role="menu" aria-label="曲目快捷操作"></div>
 
   <!-- Command Palette Overlay (⌘K / Ctrl+K) -->
@@ -301,7 +301,7 @@
     </div>
   </div>
 
-  <!-- Full-Screen Apple Music Fluid Lyrics Stage -->
+  <!-- Full-Screen Fluid Lyrics Stage -->
   <div id="stageOverlay" class="stage-overlay hidden" role="dialog" aria-modal="true" aria-label="沉浸式全屏播放舞台">
     <div class="stage-fluid-bg" id="stageFluidBg" aria-hidden="true">
       <div class="stage-bg-art stage-bg-layer-a" id="stageBgLayerA"></div>

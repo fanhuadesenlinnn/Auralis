@@ -1,6 +1,6 @@
 # Auralis (`v1.0.0`)
 
-一个受 **Apple Music** 风格启发的自托管、跨平台个人音乐服务器与全端播放器。支持 **本地音乐目录 + 标准 WebDAV（适配 Alist / OpenList）+ 纯 Go SQLite FTS5 + FFmpeg 实时转码 + OpenSubsonic 完整扩展 + 多端 WebSocket Connect + Flutter 跨平台客户端**，单容器即可部署运行。
+一个现代极简风格的自托管、跨平台个人音乐服务器与全端播放器。支持 **本地音乐目录 + 标准 WebDAV（适配 Alist / OpenList）+ 纯 Go SQLite FTS5 + FFmpeg 实时转码 + OpenSubsonic 完整扩展 + 多端 WebSocket Connect + Flutter 跨平台客户端**，单容器即可部署运行。
 
 ---
 
@@ -105,7 +105,7 @@ openmusic/
 │       ├── store/              # Store 接口、SQLiteStore (FTS5) 与 JSONStore
 │       ├── transcode/          # FFmpeg 实时转码流水线
 │       └── webdav/             # WebDAV PROPFIND 扫描与 Range/流式代理
-├── web/                        # 无构建依赖的 Apple Music 风格 Web UI
+├── web/                        # 无构建依赖的现代极简 Web UI
 │   ├── index.html
 │   ├── styles.css
 │   ├── manifest.json
@@ -121,7 +121,7 @@ openmusic/
     ├── pubspec.yaml
     ├── lib/
     │   ├── main.dart
-    │   ├── shared/theme/apple_music_theme.dart
+    │   ├── shared/theme/auralis_theme.dart
     │   ├── core/               # 模型、配置、OpenSubsonic 客户端、离线缓存服务
     │   └── features/           # 登录、曲库/专辑/搜索/歌单、后台播放器、设置
     └── test/subsonic_client_test.dart

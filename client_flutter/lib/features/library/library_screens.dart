@@ -6,7 +6,7 @@ import '../../core/config/app_config.dart';
 import '../../core/models/media_models.dart';
 import '../../core/network/subsonic_client.dart';
 import '../../core/storage/offline_cache_service.dart';
-import '../../shared/theme/apple_music_theme.dart';
+import '../../shared/theme/auralis_theme.dart';
 import '../player/audio_handler.dart';
 
 String _timeGreeting() {
@@ -104,7 +104,7 @@ class _LibraryHomeScreenState extends State<LibraryHomeScreen> {
 
     return Container(
       decoration: BoxDecoration(
-        gradient: AppleMusicTheme.ambientHeaderGradient(context),
+        gradient: AuralisTheme.ambientHeaderGradient(context),
       ),
       child: RefreshIndicator(
         onRefresh: _load,
@@ -421,7 +421,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
           ? const Center(child: CircularProgressIndicator())
           : Container(
               decoration: BoxDecoration(
-                gradient: AppleMusicTheme.ambientHeaderGradient(context),
+                gradient: AuralisTheme.ambientHeaderGradient(context),
               ),
               child: CustomScrollView(
                 slivers: [
@@ -1744,7 +1744,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           ? const Center(child: CircularProgressIndicator())
           : Container(
               decoration: BoxDecoration(
-                gradient: AppleMusicTheme.ambientHeaderGradient(context),
+                gradient: AuralisTheme.ambientHeaderGradient(context),
               ),
               child: CustomScrollView(
                 slivers: [
@@ -1773,7 +1773,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                       background: coverId.isEmpty
                           ? Container(
                               decoration: BoxDecoration(
-                                gradient: AppleMusicTheme.ambientHeaderGradient(context),
+                                gradient: AuralisTheme.ambientHeaderGradient(context),
                               ),
                               child: const Center(
                                   child: Icon(Icons.queue_music_rounded, size: 84)),

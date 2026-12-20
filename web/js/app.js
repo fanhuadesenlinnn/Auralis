@@ -725,18 +725,18 @@ function toggleTheme() {
 }
 
 function initAccent() {
-  const saved = localStorage.getItem('openmusic-accent') || 'apple';
+  const saved = localStorage.getItem('openmusic-accent') || 'crimson';
   applyAccent(saved);
 }
 
 function applyAccent(accent) {
-  const normalized = accent === 'spotify' ? 'spotify' : 'apple';
+  const normalized = accent === 'emerald' ? 'emerald' : 'crimson';
   document.documentElement.setAttribute('data-accent', normalized);
   localStorage.setItem('openmusic-accent', normalized);
-  if (els.accentLabel) els.accentLabel.textContent = normalized === 'spotify' ? '切换至 Apple 绯红' : '切换至 Spotify 翡翠绿';
+  if (els.accentLabel) els.accentLabel.textContent = normalized === 'emerald' ? '切换至绯红' : '切换至翡翠绿';
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute('content', normalized === 'spotify' ? '#1db954' : '#fa243c');
+    metaTheme.setAttribute('content', normalized === 'emerald' ? '#1db954' : '#fa243c');
   }
   document.querySelectorAll('[data-accent-pick]').forEach((btn) => {
     const active = btn.dataset.accentPick === normalized;
@@ -750,9 +750,9 @@ function applyAccent(accent) {
 
 function toggleAccent() {
   const cur = document.documentElement.getAttribute('data-accent');
-  const next = cur === 'spotify' ? 'apple' : 'spotify';
+  const next = cur === 'emerald' ? 'crimson' : 'emerald';
   applyAccent(next);
-  showToast(next === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
+  showToast(next === 'emerald' ? '已切换至翡翠绿' : '已切换至绯红', 'success');
 }
 
 function closeUserMenu() {
@@ -2229,7 +2229,7 @@ async function renderCmdPalette(rawQuery) {
   const quickActions = [
     ...primaryActions,
     { kind: 'action', title: '扫描更新曲库', sub: '索引新增音乐文件', run: () => triggerScan() },
-    { kind: 'action', title: '切换主题强调色', sub: 'Apple 绯红 / Spotify 翡翠绿', run: () => toggleAccent() },
+    { kind: 'action', title: '切换主题强调色', sub: '绯红 / 翡翠绿', run: () => toggleAccent() },
     { kind: 'action', title: '切换外观模式', sub: '跟随系统 / 深色 / 浅色', run: () => toggleTheme() },
     { kind: 'action', title: '媒体库与设置', sub: '媒体目录、外观、音质与设备管理', run: () => navigate('settings') },
   ];
@@ -2830,7 +2830,7 @@ async function renderHome() {
   const starredTracks = starredRes.tracks || [];
   state.smartPlaylists = smartRes.playlists || [];
 
-  // Build Spotify 2x3 Quick-Access Grid items (Smart Playlists + Recent Albums)
+  // Build 2x3 Quick-Access Grid items (Smart Playlists + Recent Albums)
   const quickItems = [];
   for (const sp of state.smartPlaylists) {
     const cover = sp.tracks?.[0] ? api.coverUrl(sp.tracks[0].id) : '/icons/icon.svg';
@@ -4249,7 +4249,7 @@ async function renderSettings(opts = {}) {
   const previewOrg = dlDest.organizeByArtistAlbum !== false ? '/艺人/专辑' : '';
   const cachedTracks = offline.listCached();
   const curThemeMode = getThemeMode();
-  const curAccent = document.documentElement.getAttribute('data-accent') || 'apple';
+  const curAccent = document.documentElement.getAttribute('data-accent') || 'crimson';
   const quotaBytes = Math.max(1, offline.getQuotaMB() * 1024 * 1024);
   const usedBytes = offline.totalBytes();
   const cachePct = Math.min(100, Math.round((usedBytes / quotaBytes) * 100));
@@ -4331,7 +4331,7 @@ async function renderSettings(opts = {}) {
       <div data-settings-cat="sources">${buildLxSettingsHtml(lxStatus)}</div>
       <div class="panel-card" data-settings-cat="playback">
         <h3>外观与歌词展示</h3>
-        <p class="panel-desc">支持跟随系统自动切换深浅外观，搭配 Apple 绯红或 Spotify 翡翠绿主题强调色。</p>
+        <p class="panel-desc">支持跟随系统自动切换深浅外观，并自由选择主题强调色。</p>
         <div class="appearance-controls">
           <div class="appearance-block">
             <label class="appearance-label">外观模式</label>
@@ -4344,13 +4344,13 @@ async function renderSettings(opts = {}) {
           <div class="appearance-block">
             <label class="appearance-label">主题强调色</label>
             <div class="accent-pick-grid" role="radiogroup" aria-label="主题强调色">
-              <button type="button" role="radio" aria-checked="${curAccent === 'apple'}" class="accent-pick-card ${curAccent === 'apple' ? 'active' : ''}" data-accent-pick="apple">
+              <button type="button" role="radio" aria-checked="${curAccent === 'crimson'}" class="accent-pick-card ${curAccent === 'crimson' ? 'active' : ''}" data-accent-pick="crimson">
                 <span class="accent-swatch" style="background:#fa243c"></span>
-                <span class="accent-pick-text"><strong>Apple 绯红</strong><small>#FA243C</small></span>
+                <span class="accent-pick-text"><strong>绯红</strong><small>经典暖调</small></span>
               </button>
-              <button type="button" role="radio" aria-checked="${curAccent === 'spotify'}" class="accent-pick-card ${curAccent === 'spotify' ? 'active' : ''}" data-accent-pick="spotify">
+              <button type="button" role="radio" aria-checked="${curAccent === 'emerald'}" class="accent-pick-card ${curAccent === 'emerald' ? 'active' : ''}" data-accent-pick="emerald">
                 <span class="accent-swatch" style="background:#1db954"></span>
-                <span class="accent-pick-text"><strong>Spotify 翡翠绿</strong><small>#1DB954</small></span>
+                <span class="accent-pick-text"><strong>翡翠绿</strong><small>清透冷调</small></span>
               </button>
             </div>
           </div>
@@ -4597,7 +4597,7 @@ async function renderSettings(opts = {}) {
     btn.addEventListener('click', () => {
       const accent = btn.dataset.accentPick;
       applyAccent(accent);
-      showToast(accent === 'spotify' ? '已切换至 Spotify 翡翠绿' : '已切换至 Apple 绯红', 'success');
+      showToast(accent === 'emerald' ? '已切换至翡翠绿' : '已切换至绯红', 'success');
     });
   });
   $('settingLyricsFont')?.addEventListener('change', (e) => {
@@ -5477,7 +5477,7 @@ function openWelcomeGuide(step = 0) {
       title: '选择你的视觉风味。',
       body: 'Auralis 支持深色与浅色主题，以及两种强调色。封面颜色会动态融入主界面环境光。',
       art: '◐',
-      hints: ['深色', '浅色', 'Apple 绯红 / Spotify 翡翠绿'],
+      hints: ['深色', '浅色', '绯红 / 翡翠绿'],
     },
     {
       eyebrow: 'YOU ARE READY',
@@ -5621,7 +5621,7 @@ function bindEvents() {
     els.stickyPlayBtn?.classList.toggle('hidden', !showStickyPlay);
   }, { passive: true });
 
-  // Full-screen Apple Music Fluid Stage controls
+  // Full-screen Fluid Stage controls
   els.stageCloseBtn?.addEventListener('click', closeStage);
   els.stageShuffleBtn?.addEventListener('click', () => {
     const on = player.toggleShuffle();

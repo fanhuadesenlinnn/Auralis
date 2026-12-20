@@ -6,7 +6,7 @@
 
 ## Phase 1：Docker / Go / Web MVP（已完成）
 
-目标：跑通本地目录 + 标准 WebDAV（Alist/OpenList）+ 基础 OpenSubsonic + Apple Music 风格 Web UI。
+目标：跑通本地目录 + 标准 WebDAV（Alist/OpenList）+ 基础 OpenSubsonic + 现代极简 Web UI。
 
 ### 验收清单
 - [x] 纯 Go 后端框架（`server/`）
@@ -15,7 +15,7 @@
 - [x] WebDAV `PROPFIND` 扫描与 `HTTP Range` 透传代理
 - [x] REST API：健康检查、扫描、曲目/专辑/艺术家、歌单 CRUD、音源管理（密码脱敏）、流媒体、歌词、封面
 - [x] 基础 OpenSubsonic `/rest/` 兼容（`json|xml` 双格式 + Token/Salt 鉴权）
-- [x] 无构建依赖的 Apple Music 风格 Web UI（深浅主题、毛玻璃侧边栏、队列、同步 `.lrc` 歌词、PWA、`Media Session API`）
+- [x] 无构建依赖的 现代极简 Web UI（深浅主题、毛玻璃侧边栏、队列、同步 `.lrc` 歌词、PWA、`Media Session API`）
 - [x] `Dockerfile`（含 `ffmpeg`）、`docker-compose.yml`、`.env.example`
 
 ---
@@ -34,14 +34,14 @@
 - [x] 初始化 Flutter 工程（`pubspec.yaml`、`lib/main.dart`，兼容 iOS / Android / macOS / Windows / Linux）
 - [x] 实现 OpenSubsonic HTTP 客户端（`lib/core/network/subsonic_client.dart`，Token + Salt MD5 鉴权、JSON 模式、转码流 URL）
 - [x] 集成 `just_audio` + `audio_service` 实现后台播放、锁屏控制、自动 Scrobble 与本地离线优先播放
-- [x] 复刻 Apple Music 风格深浅双主题导航、Mini 播放器与全屏同步歌词滚动视图
+- [x] 实现深浅双主题导航、Mini 播放器与全屏同步歌词滚动视图
 - [x] 补充单元测试 `client_flutter/test/subsonic_client_test.dart`
 
 ---
 
 ## Phase 3：FFmpeg 实时转码、无缝播放与 Connect 多端协同（已完成）
 
-目标：面向弱网/移动场景的音频转码，以及类似 Spotify Connect 的跨端播放控制。
+目标：面向弱网/移动场景的音频转码，以及多端实时接力播放控制（Connect）。
 
 ### 后端与播放器任务
 - [x] 利用镜像中预装的 `ffmpeg` 实现 `server/internal/transcode/transcode.go`，支持 `/api/stream/{id}?maxBitRate=192&format=opus|mp3` 实时转码流水线（支持本地文件与 WebDAV stdin 管道，带 Context 取消与 `cmd.Wait()` 防止僵尸进程）

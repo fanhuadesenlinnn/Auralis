@@ -3,7 +3,7 @@
 参考材料（不是照抄品牌/素材，只是取设计系统与交互原则）：
 - `../Tunefuse/tunefuse-ui-clone/docs/06-design-system.md`：artwork palette、motion、elevation、easing、reduced motion
 - `../Tunefuse/tunefuse-ui-clone/docs/05-interaction-spec.md`：hover play、card lift、equalizer state
-- `../Tunefuse/spotify-inspired-app/materials/reports/ui-surface-inventory.md`：首页 hero/卡片货架、Now Playing 视图
+- 首页推荐横幅、卡片货架与正在播放视图设计规范
 
 ## 本轮新增效果
 

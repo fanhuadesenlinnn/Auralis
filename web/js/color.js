@@ -1,12 +1,12 @@
 /**
- * Lightweight client-side cover color extractor for Spotify-style dynamic ambient gradients.
+ * Lightweight client-side cover color extractor for dynamic ambient gradients.
  * Samples an image on an offscreen 16x16 canvas and returns a balanced [r, g, b] tuple.
  */
 const colorCache = new Map();
 
 export function defaultAccentRGB() {
-  const isSpotify = document.documentElement.getAttribute('data-accent') === 'spotify';
-  return isSpotify ? [29, 185, 84] : [250, 36, 60];
+  const isEmerald = document.documentElement.getAttribute('data-accent') === 'emerald';
+  return isEmerald ? [29, 185, 84] : [250, 36, 60];
 }
 
 export function applyAmbientColor(rgb) {
@@ -51,7 +51,7 @@ export function extractCoverColor(url) {
           const min = Math.min(r, g, b);
           const sat = max === 0 ? 0 : (max - min) / max;
           const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-          // Prefer vivid, mid-brightness pixels like Spotify's ambient header palette
+          // Prefer vivid, mid-brightness pixels for the ambient header palette
           if (lum < 0.08 || lum > 0.92) continue;
           const weight = 0.35 + sat * 1.65;
           rSum += r * weight;

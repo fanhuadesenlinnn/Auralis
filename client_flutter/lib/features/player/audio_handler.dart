@@ -155,7 +155,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     repeatModeNotifier.value = cur == 'off' ? 'all' : cur == 'all' ? 'one' : 'off';
   }
 
-  /// Apple Music "Play Next": inserts track immediately after the active track.
+  /// "Play Next": inserts track immediately after the active track.
   Future<void> playNext(TrackModel track) async {
     if (_tracks.isEmpty || _currentIndex < 0) {
       await playTracks([track], 0);
@@ -166,7 +166,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHand
     _emitQueue();
   }
 
-  /// Spotify "Add to Queue": appends track to the end of the queue.
+  /// "Add to Queue": appends track to the end of the queue.
   Future<void> addToQueue(TrackModel track) async {
     if (_tracks.isEmpty || _currentIndex < 0) {
       await playTracks([track], 0);

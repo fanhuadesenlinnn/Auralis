@@ -71,13 +71,13 @@ class SettingsScreen extends StatelessWidget {
                 children: [
                   ListTile(
                     title: const Text('视觉强调色'),
-                    subtitle: const Text('Apple Music 绯红 / Spotify 翡翠绿'),
+                    subtitle: const Text('绯红 / 翡翠绿'),
                     trailing: DropdownButton<String>(
                       value: config.accentStyle,
                       underline: const SizedBox.shrink(),
                       items: const [
-                        DropdownMenuItem(value: 'apple', child: Text('Apple 绯红')),
-                        DropdownMenuItem(value: 'spotify', child: Text('Spotify 翡翠绿')),
+                        DropdownMenuItem(value: 'crimson', child: Text('绯红')),
+                        DropdownMenuItem(value: 'emerald', child: Text('翡翠绿')),
                       ],
                       onChanged: (v) {
                         if (v != null) config.setAccentStyle(v);

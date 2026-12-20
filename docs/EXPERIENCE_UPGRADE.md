@@ -1,6 +1,6 @@
 # Auralis 体验升级（基于逆向材料的 UI / 交互 / 状态流完善）
 
-参考材料：`../Tunefuse/tunefuse-ui-clone/docs/{04-state-machines,05-interaction-spec,06-design-system,08-coverage-matrix}.md` 与 `../Tunefuse/spotify-inspired-app/materials/reports/{spotify-architecture-report,ui-surface-inventory}.md`。只使用其交互规格、页面结构和设计原则，不使用任何品牌素材或源码。
+聚焦 Auralis 桌面与移动端的交互规格、页面结构与设计原则升级。
 
 ## 本次落地
 

@@ -13,7 +13,7 @@
   --player-h: 82px;
   --drawer-w: 340px;
 
-  /* Spotify-inspired deep canvas shell + Apple frosted panel hierarchy */
+  /* Deep canvas shell + frosted panel hierarchy */
   --canvas: #000000;
   --bg: #121214;
   --bg-elevated: #1c1c20;
@@ -28,7 +28,7 @@
   --shadow: 0 18px 40px rgba(0, 0, 0, 0.48);
 }
 
-html[data-accent="spotify"] {
+html[data-accent="emerald"] {
   --accent: #1db954;
   --accent-hover: #1ed760;
   --accent-soft: rgba(29, 185, 84, 0.18);
@@ -75,7 +75,7 @@ button, input, textarea, select {
 
 .hidden { display: none !important; }
 
-/* Spotify Rounded-Panel Desktop Shell */
+/* Rounded-Panel Desktop Shell */
 .app-shell {
   display: flex;
   gap: 8px;
@@ -207,7 +207,7 @@ button, input, textarea, select {
   gap: 2px;
 }
 
-/* Main Content Panel with Spotify Dynamic Ambient Top Gradient */
+/* Main Content Panel with Dynamic Ambient Top Gradient */
 .main-content {
   flex: 1;
   min-width: 0;
@@ -320,7 +320,7 @@ html[data-theme="light"] .main-content {
 .icon-btn:hover { background: var(--bg-card-hover); color: var(--text); transform: scale(1.06); }
 .icon-btn.active { color: var(--accent); }
 
-/* Spotify Filter Pills */
+/* Filter Pills */
 .filter-pills {
   display: flex;
   align-items: center;
@@ -348,7 +348,7 @@ html[data-theme="light"] .main-content {
   color: var(--bg);
 }
 
-/* Spotify Home Quick-Access 2x3 Grid */
+/* Home Quick-Access 2x3 Grid */
 .quick-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
@@ -471,7 +471,7 @@ html[data-theme="light"] .main-content {
 }
 .link-btn:hover { color: var(--accent); }
 
-/* Album Art Grid (Spotify Card Hover + Apple Clean Art) */
+/* Album Art Grid */
 .album-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
@@ -582,7 +582,7 @@ html[data-theme="light"] .main-content {
 }
 .detail-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 
-/* Track Table with Spotify Hover Play & Animated Equalizer */
+/* Track Table with Hover Play & Animated Equalizer */
 .track-table {
   width: 100%;
   border-collapse: collapse;
@@ -852,7 +852,7 @@ html[data-theme="light"] .track-row {
   padding: 16px;
 }
 
-/* Spotify Now Playing Drawer Card */
+/* Now Playing Drawer Card */
 .now-cover {
   width: 100%;
   aspect-ratio: 1 / 1;
@@ -1047,7 +1047,7 @@ html[data-theme="light"] .track-row {
 .queue-title { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .queue-sub { font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* Spotify Connect Popover */
+/* Connect Popover */
 .connect-popover {
   position: fixed;
   right: 24px;
@@ -1182,7 +1182,7 @@ html[data-theme="light"] .track-row {
 }
 .play-btn:hover { background: var(--accent); color: #fff; transform: scale(1.06); }
 
-/* Spotify-style Progress & Volume Sliders with Active Track Fill */
+/* Progress & Volume Sliders with Active Track Fill */
 .seek-row {
   display: flex;
   align-items: center;
@@ -1364,7 +1364,7 @@ html[data-theme="light"] .track-row {
   .side-drawer { top: 0; right: 0; bottom: 148px; width: 100vw; border-radius: 0; }
 }
 
-/* Topbar History Back/Forward Buttons (Spotify Desktop Navigation) */
+/* Topbar History Back/Forward Buttons */
 .topbar-left {
   display: flex;
   align-items: center;
@@ -1416,7 +1416,7 @@ html[data-theme="light"] .track-row {
   text-decoration: underline;
 }
 
-/* Inline List Filter & Sort Toolbar (Spotify Playlist Filter) */
+/* Inline List Filter & Sort Toolbar */
 .list-toolbar {
   display: flex;
   align-items: center;
@@ -1873,7 +1873,7 @@ html[data-theme="light"] .track-row {
   background: var(--bg-card);
 }
 
-/* Spotify Search Page: Top Result + Top Songs Split */
+/* Search Page: Top Result + Top Songs Split */
 .search-top-grid {
   display: grid;
   grid-template-columns: minmax(260px, 2fr) minmax(300px, 3fr);
@@ -1959,7 +1959,7 @@ html[data-theme="light"] .track-row {
   }
 }
 
-/* Full-Screen Apple Music Fluid Lyrics Stage */
+/* Full-Screen Fluid Lyrics Stage */
 .stage-overlay {
   position: fixed;
   inset: 0;
@@ -2772,7 +2772,7 @@ html[data-theme="light"] .lyrics-return-btn.is-drawer:hover {
   50% { opacity: 1; transform: scale(1.15); }
 }
 
-/* Decluttered Spotify/Apple Music Track Row Actions & Inline Lossless Tag */
+/* Decluttered Track Row Actions & Inline Lossless Tag */
 .track-title-row {
   display: flex;
   align-items: center;
@@ -3030,7 +3030,7 @@ html[data-theme="light"] .lyrics-return-btn.is-drawer:hover {
 .lx-result-count { font-size: 12px; color: var(--text-tertiary); }
 
 /* ═════════════════════════════════════════════════════════════
-   Auralis visual showcase — from Tunefuse / Spotify material:
+   Auralis visual showcase —
    hero spotlight, artwork-driven ambient aurora, view entrance
    motion, artwork hover, playing-state breathing.
    ═════════════════════════════════════════════════════════════ */
@@ -3107,7 +3107,7 @@ html.is-playing .stage-cover { animation: stageCoverFloat 9s ease-in-out infinit
   .ambient-aurora { display: none; }
 }
 
-/* === Unified Search & Browse (Apple Music + Spotify Grade) === */
+/* === Unified Search & Browse === */
 .search-hero-bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 999px; background: var(--bg-card); border: 1px solid var(--border); margin-bottom: 16px; max-width: 680px; transition: border-color .18s ease, box-shadow .18s ease; }
 .search-hero-bar:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
 .search-hero-icon { color: var(--text-tertiary); flex-shrink: 0; }
@@ -3211,7 +3211,7 @@ html.is-playing .stage-cover { animation: stageCoverFloat 9s ease-in-out infinit
 .dl-dest-preview code { color: var(--text); font-size: 12px; }
 .lx-result-actions .active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 
-/* === Full-Module Apple Music + Spotify Fine-Grained Polish === */
+/* === Full-Module Fine-Grained Polish === */
 .btn-ghost {
   background: transparent;
   border: 1px solid transparent;
@@ -3785,7 +3785,7 @@ html.is-playing .stage-cover { animation: stageCoverFloat 9s ease-in-out infinit
   }
 }
 
-/* === Appearance Controls (Apple Music / Spotify 3-State Theme + Accent Swatches) === */
+/* === Appearance Controls (3-State Theme + Accent Swatches) === */
 .appearance-controls {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));

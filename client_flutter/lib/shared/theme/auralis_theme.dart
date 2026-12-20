@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 
-class AppleMusicTheme {
-  static const Color appleAccent = Color(0xFFFA2D48);
-  static const Color spotifyAccent = Color(0xFF1DB954);
+class AuralisTheme {
+  static const Color crimsonAccent = Color(0xFFFA2D48);
+  static const Color emeraldAccent = Color(0xFF1DB954);
 
-  // Spotify-inspired deep canvas + Apple crisp surface hierarchy
+  // Deep canvas + crisp surface hierarchy
   static const Color darkBg = Color(0xFF121214);
   static const Color darkSurface = Color(0xFF18181C);
   static const Color darkCard = Color(0xFF232329);
@@ -12,7 +12,7 @@ class AppleMusicTheme {
   static const Color lightSurface = Color(0xFFFFFFFF);
 
   static Color accentFor(String style) =>
-      style == 'spotify' ? spotifyAccent : appleAccent;
+      style == 'emerald' ? emeraldAccent : crimsonAccent;
 
   static LinearGradient ambientHeaderGradient(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
@@ -29,7 +29,7 @@ class AppleMusicTheme {
     );
   }
 
-  static ThemeData dark({String accentStyle = 'apple'}) {
+  static ThemeData dark({String accentStyle = 'crimson'}) {
     final accent = accentFor(accentStyle);
     return ThemeData(
       useMaterial3: true,
@@ -68,7 +68,7 @@ class AppleMusicTheme {
     );
   }
 
-  static ThemeData light({String accentStyle = 'apple'}) {
+  static ThemeData light({String accentStyle = 'crimson'}) {
     final accent = accentFor(accentStyle);
     return ThemeData(
       useMaterial3: true,

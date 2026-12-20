@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v22';
+const SHELL_CACHE = 'auralis-shell-v23';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [
@@ -7,6 +7,8 @@ const SHELL_ASSETS = [
   '/styles.css',
   '/manifest.json',
   '/icons/icon.svg',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
   '/js/api.js',
   '/js/color.js',
   '/js/connect.js',

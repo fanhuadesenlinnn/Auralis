@@ -331,7 +331,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(matchedArtists) > 0 {
 		ar := matchedArtists[0].ar
-		// Exact artist name match gets priority over individual tracks by that artist (Spotify/Apple Music pattern).
+		// Exact artist name match gets priority over individual tracks by that artist.
 		bonus := 0.0
 		if store.NormalizeSearchText(ar.Name) == normQuery {
 			bonus = 25

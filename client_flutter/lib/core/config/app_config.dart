@@ -32,7 +32,7 @@ class AppConfig extends ChangeNotifier {
   );
   String _streamQuality = 'raw'; // raw | mp3-320 | mp3-192 | opus-128
   ThemeMode _themeMode = ThemeMode.system;
-  String _accentStyle = 'apple'; // apple | spotify
+  String _accentStyle = 'crimson'; // crimson | emerald
   int _cacheQuotaMB = 500;
 
   ServerCredentials get credentials => _credentials;
@@ -62,7 +62,7 @@ class AppConfig extends ChangeNotifier {
     } else {
       _themeMode = ThemeMode.system;
     }
-    _accentStyle = prefs.getString(_kAccentStyle) ?? 'apple';
+    _accentStyle = prefs.getString(_kAccentStyle) ?? 'crimson';
     _cacheQuotaMB = prefs.getInt(_kCacheQuotaMB) ?? 500;
     notifyListeners();
   }
@@ -116,7 +116,7 @@ class AppConfig extends ChangeNotifier {
       setThemeMode(dark ? ThemeMode.dark : ThemeMode.light);
 
   Future<void> setAccentStyle(String style) async {
-    final clean = style == 'spotify' ? 'spotify' : 'apple';
+    final clean = style == 'emerald' ? 'emerald' : 'crimson';
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kAccentStyle, clean);
     _accentStyle = clean;
