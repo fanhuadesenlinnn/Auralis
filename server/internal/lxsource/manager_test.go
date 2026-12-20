@@ -3,6 +3,7 @@ package lxsource
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 const testLXSource = `/**
@@ -55,5 +56,34 @@ func TestLXDisabledMeansNoSearch(t *testing.T) {
 	res := m.Search(context.Background(), "Nova", "", 1, 5)
 	if res.Total != 0 {
 		t.Fatalf("disabled search should be empty: %+v", res)
+	}
+}
+
+func TestLXSimilarCaseInsensitiveAndCachePruning(t *testing.T) {
+	if s1, s2 := lxSimilar("Jay Chou", "jay chou"), lxSimilar("jay chou", "jay chou"); s1 != s2 || s1 < 0.99 {
+		t.Fatalf("expected case-insensitive exact match ~1.0, got %v vs %v", s1, s2)
+	}
+
+	m := NewManager(t.TempDir())
+	old := time.Now().Add(-3 * time.Hour)
+	now := time.Now()
+	m.mu.Lock()
+	m.hits["expired-hit"] = cachedHit{Source: "kw", CreatedAt: old}
+	m.hits["fresh-hit"] = cachedHit{Source: "kw", CreatedAt: now}
+	m.pruneHitsLocked(now)
+	_, hasExpired := m.hits["expired-hit"]
+	_, hasFresh := m.hits["fresh-hit"]
+	m.mu.Unlock()
+	if hasExpired || !hasFresh {
+		t.Fatalf("pruneHitsLocked failed: hasExpired=%v hasFresh=%v", hasExpired, hasFresh)
+	}
+
+	// Ticket expiration & pruning
+	m.mu.Lock()
+	m.tickets["old-ticket"] = streamTicket{URL: "old-stream", Create: time.Now().Add(-45 * time.Minute)}
+	m.mu.Unlock()
+	_ = m.newTicket("new-stream", "New")
+	if _, _, ok := m.GetTicket("old-ticket"); ok {
+		t.Fatal("expected old-ticket to be pruned")
 	}
 }

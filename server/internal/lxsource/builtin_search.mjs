@@ -19,7 +19,7 @@ const formatSingerName = (singers, nameKey = 'name', join = '、') => {
   return decodeName(String(singers ?? ''));
 };
 async function fetchJson(url, opts = {}) {
-  const res = await fetch(url, { ...opts, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: AbortSignal.timeout(opts.timeout || 15000) });
+  const res = await fetch(url, { ...opts, headers: { 'User-Agent': UA, ...(opts.headers || {}) }, signal: AbortSignal.timeout(opts.timeout || 25000) });
   const text = await res.text();
   let body; try { body = JSON.parse(text); } catch { body = text; }
   return { statusCode: res.status, body, text };

@@ -50,7 +50,7 @@ Auralis 的 `server/internal/lxsource/host.mjs` 在 Node `vm` 里提供 LX 宿�
 
 ## 限制
 
-- `fish_music` 的 `inited` 只声明 `musicUrl`（无 `search`），只能作为 URL 解析源；当前能搜索的是 `溯音音源` 的 `kw`、`mg`
+- `fish_music` 的 `inited` 只声明 `musicUrl`（无 `search`），但前端与服务端统一走内置 5 源（kw/kg/tx/wy/mg）搜索，因此仅启用 `fish_music` 时同样支持在线搜索与 URL 解析
 - 两个脚本是第三方代码，会调用第三方接口；脚本在 Node VM 里运行（无 fs 访问，HTTP 只走 host 的 request），出问题可在设置页停用/删除
 - 解析出的 URL 会过期；当前成功结果缓存于内存（重启失效），流 token 30 分钟后过期，过期后重新搜索即可
 - Docker 镜像需 Node 18+：Dockerfile 已加 `apk add nodejs`（本地开发环境已有 node）

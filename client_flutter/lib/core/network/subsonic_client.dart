@@ -161,14 +161,23 @@ class SubsonicClient {
     );
   }
 
-  Future<(List<AlbumModel>, List<TrackModel>)> search3(String query) async {
+  Future<(List<ArtistModel>, List<AlbumModel>, List<TrackModel>)> search3(
+    String query, {
+    int artistCount = 12,
+    int albumCount = 20,
+    int songCount = 50,
+  }) async {
     final data = await _call('search3', {
       'query': query,
-      'artistCount': '10',
-      'albumCount': '20',
-      'songCount': '50',
+      'artistCount': '$artistCount',
+      'albumCount': '$albumCount',
+      'songCount': '$songCount',
     });
     final sr = (data['searchResult3'] as Map<String, dynamic>?) ?? const {};
+    final artists = ((sr['artist'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ArtistModel.fromSubsonic)
+        .toList();
     final albums = ((sr['album'] as List?) ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(AlbumModel.fromSubsonic)
@@ -177,7 +186,7 @@ class SubsonicClient {
         .whereType<Map<String, dynamic>>()
         .map(TrackModel.fromSubsonic)
         .toList();
-    return (albums, songs);
+    return (artists, albums, songs);
   }
 
   Future<List<TrackModel>> getStarred2() async {

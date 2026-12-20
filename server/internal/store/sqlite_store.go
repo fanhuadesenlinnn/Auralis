@@ -445,16 +445,25 @@ func (s *SQLiteStore) buildTrackWhere(q model.TrackQuery) (string, []any) {
 		conds = append(conds, "t.source_id = ?")
 		args = append(args, q.SourceID)
 	}
-	needle := strings.TrimSpace(q.Query)
-	if needle != "" {
-		like := "%" + strings.ToLower(needle) + "%"
+	tokens := TokenizeQuery(q.Query)
+	if len(tokens) > 0 {
+		var tokConds []string
+		var tokArgs []any
+		for _, tok := range tokens {
+			like := "%" + tok + "%"
+			tokConds = append(tokConds, `(LOWER(t.title) LIKE ? OR LOWER(t.artist) LIKE ? OR LOWER(t.album) LIKE ? OR LOWER(t.genre) LIKE ? OR CAST(t.year AS TEXT) LIKE ?)`)
+			tokArgs = append(tokArgs, like, like, like, like, like)
+		}
+		andExpr := "(" + strings.Join(tokConds, " AND ") + ")"
+		needle := strings.TrimSpace(q.Query)
 		if s.hasFTS5 && isSafeFTSQuery(needle) {
 			ftsExpr := buildFTSPrefixQuery(needle)
-			conds = append(conds, `(t.id IN (SELECT track_id FROM tracks_fts WHERE tracks_fts MATCH ?) OR LOWER(t.title) LIKE ? OR LOWER(t.artist) LIKE ? OR LOWER(t.album) LIKE ? OR LOWER(t.genre) LIKE ?)`)
-			args = append(args, ftsExpr, like, like, like, like)
+			conds = append(conds, `(t.id IN (SELECT track_id FROM tracks_fts WHERE tracks_fts MATCH ?) OR `+andExpr+`)`)
+			args = append(args, ftsExpr)
+			args = append(args, tokArgs...)
 		} else {
-			conds = append(conds, `(LOWER(t.title) LIKE ? OR LOWER(t.artist) LIKE ? OR LOWER(t.album) LIKE ? OR LOWER(t.genre) LIKE ?)`)
-			args = append(args, like, like, like, like)
+			conds = append(conds, andExpr)
+			args = append(args, tokArgs...)
 		}
 	}
 	if len(conds) == 0 {
@@ -548,10 +557,10 @@ func (s *SQLiteStore) GetTrack(id string) (model.Track, error) {
 
 func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 	tracks := s.ListTracks(model.TrackQuery{ArtistID: artistID})
-	needle := strings.ToLower(strings.TrimSpace(query))
+	tokens := TokenizeQuery(query)
 	albumMap := make(map[string]*model.Album)
 	for _, tr := range tracks {
-		if needle != "" && !strings.Contains(strings.ToLower(tr.Album), needle) && !strings.Contains(strings.ToLower(tr.Artist), needle) {
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.Genre) {
 			continue
 		}
 		al, ok := albumMap[tr.AlbumID]
@@ -643,11 +652,11 @@ func (s *SQLiteStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 
 func (s *SQLiteStore) ListArtists(query string) []model.Artist {
 	tracks := s.ListTracks(model.TrackQuery{})
-	needle := strings.ToLower(strings.TrimSpace(query))
+	tokens := TokenizeQuery(query)
 	artistMap := make(map[string]*model.Artist)
 	albumSeen := make(map[string]map[string]bool)
 	for _, tr := range tracks {
-		if needle != "" && !strings.Contains(strings.ToLower(tr.Artist), needle) {
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Artist) {
 			continue
 		}
 		ar, ok := artistMap[tr.ArtistID]

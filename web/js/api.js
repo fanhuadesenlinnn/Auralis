@@ -24,6 +24,14 @@ export const api = {
     const qs = new URLSearchParams(params).toString();
     return request(`/api/tracks${qs ? `?${qs}` : ''}`);
   },
+  search: (params = {}, signal) => {
+    const clean = {};
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+    });
+    const qs = new URLSearchParams(clean).toString();
+    return request(`/api/search${qs ? `?${qs}` : ''}`, signal ? { signal } : {});
+  },
   track: (id) => request(`/api/tracks/${encodeURIComponent(id)}`),
   starred: () => request('/api/starred'),
   starTrack: (id) => request(`/api/tracks/${encodeURIComponent(id)}/star`, { method: 'POST' }),
@@ -92,9 +100,9 @@ export const api = {
   lxDeleteSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   lxReloadSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
   lxToggleSource: (id, enabled) => request(`/api/lx/sources/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
-  lxSearch: (q, params = {}) => {
+  lxSearch: (q, params = {}, signal) => {
     const qs = new URLSearchParams({ q, ...params }).toString();
-    return request(`/api/lx/search?${qs}`);
+    return request(`/api/lx/search?${qs}`, signal ? { signal } : {});
   },
   lxResolve: (token, quality) => request('/api/lx/resolve', { method: 'POST', body: JSON.stringify({ token, quality }) }),
 };

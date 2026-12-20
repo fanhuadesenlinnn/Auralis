@@ -374,7 +374,7 @@ func (s *JSONStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) e
 func (s *JSONStore) ListTracks(q model.TrackQuery) []model.Track {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	needle := strings.ToLower(strings.TrimSpace(q.Query))
+	tokens := TokenizeQuery(q.Query)
 	var out []model.Track
 	for _, tr := range s.tracks {
 		if q.AlbumID != "" && tr.AlbumID != q.AlbumID {
@@ -386,13 +386,8 @@ func (s *JSONStore) ListTracks(q model.TrackQuery) []model.Track {
 		if q.SourceID != "" && tr.SourceID != q.SourceID {
 			continue
 		}
-		if needle != "" {
-			if !strings.Contains(strings.ToLower(tr.Title), needle) &&
-				!strings.Contains(strings.ToLower(tr.Artist), needle) &&
-				!strings.Contains(strings.ToLower(tr.Album), needle) &&
-				!strings.Contains(strings.ToLower(tr.Genre), needle) {
-				continue
-			}
+		if len(tokens) > 0 && !TrackMatchesTokens(tr, tokens) {
+			continue
 		}
 		out = append(out, tr)
 	}
@@ -436,7 +431,7 @@ func (s *JSONStore) ListTracks(q model.TrackQuery) []model.Track {
 func (s *JSONStore) CountTracks(q model.TrackQuery) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	needle := strings.ToLower(strings.TrimSpace(q.Query))
+	tokens := TokenizeQuery(q.Query)
 	count := 0
 	for _, tr := range s.tracks {
 		if q.AlbumID != "" && tr.AlbumID != q.AlbumID {
@@ -448,13 +443,8 @@ func (s *JSONStore) CountTracks(q model.TrackQuery) int {
 		if q.SourceID != "" && tr.SourceID != q.SourceID {
 			continue
 		}
-		if needle != "" {
-			if !strings.Contains(strings.ToLower(tr.Title), needle) &&
-				!strings.Contains(strings.ToLower(tr.Artist), needle) &&
-				!strings.Contains(strings.ToLower(tr.Album), needle) &&
-				!strings.Contains(strings.ToLower(tr.Genre), needle) {
-				continue
-			}
+		if len(tokens) > 0 && !TrackMatchesTokens(tr, tokens) {
+			continue
 		}
 		count++
 	}
@@ -550,12 +540,12 @@ func (s *JSONStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 func (s *JSONStore) ListArtists(query string) []model.Artist {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	needle := strings.ToLower(strings.TrimSpace(query))
+	tokens := TokenizeQuery(query)
 	artistMap := make(map[string]*model.Artist)
 	albumSeen := make(map[string]map[string]bool)
 
 	for _, tr := range s.tracks {
-		if needle != "" && !strings.Contains(strings.ToLower(tr.Artist), needle) {
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Artist) {
 			continue
 		}
 		ar, ok := artistMap[tr.ArtistID]
@@ -1046,15 +1036,13 @@ func (s *JSONStore) DeleteUser(username string) error {
 }
 
 func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album {
-	needle := strings.ToLower(strings.TrimSpace(query))
+	tokens := TokenizeQuery(query)
 	albumMap := make(map[string]*model.Album)
 	for _, tr := range s.tracks {
 		if artistID != "" && tr.ArtistID != artistID {
 			continue
 		}
-		if needle != "" &&
-			!strings.Contains(strings.ToLower(tr.Album), needle) &&
-			!strings.Contains(strings.ToLower(tr.Artist), needle) {
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.Genre) {
 			continue
 		}
 		al, ok := albumMap[tr.AlbumID]

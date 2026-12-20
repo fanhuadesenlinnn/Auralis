@@ -123,6 +123,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// Keep /api/health unauthenticated so container HEALTHCHECK probes always work.
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
+	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
 	mux.HandleFunc("/api/tracks", s.protect(s.handleTracks))
 	mux.HandleFunc("/api/tracks/", s.protect(s.handleTrackByID))
 	mux.HandleFunc("/api/starred", s.protect(s.handleStarred))

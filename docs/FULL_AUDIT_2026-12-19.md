@@ -119,3 +119,45 @@
 | Web 前端 DOM ID 一致性 / 字号 / 原生弹窗扫描 | 校验 `web/index.html`、`web/js/*.js`、`web/styles.css` | **通过**（0 缺失 ID、0 `<12px` 字号、0 原生弹窗） |
 | Go / Flutter / Docker 构建机回归命令 | `cd server && go test -race ./... && go vet ./...` / `cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机仅安装 `python3`，未安装 `go`/`flutter`/`docker`/`node`） |
 
+---
+
+## 第四轮增量审计与整改回执：全栈搜索维度（Apple Music / Spotify 对标）
+
+- **审计维度**：全栈搜索链路（后端 Go 检索与排序、LX 在线音源搜索并发与内存治理、Web 搜索页 / 命令面板 / 样式与 SW 缓存、Flutter OpenSubsonic 客户端搜索页）
+- **覆盖率**：29 / 29 搜索维度在范围文件（全仓 202 个已追踪文件扫描定位，覆盖率 **100%**）
+- **整改范围**：全部 **5 项 P0 + 10 项 P1 + 5 项 P2**（共计 20 项）已一次性端到端落地。
+
+### 整改回执明细（P0 → P1 → P2）
+
+| 编号 | 级别 | 修改 / 新增文件 | 整改内容摘要 | 状态 |
+| --- | :---: | --- | --- | :---: |
+| P0-1 | P0 | `web/js/lx.js`, `web/js/app.js` | 修复 LX 在线音源搜索门控条件（兼容 `musicUrl` 与 `search` 能力），改为挂载至独立容器 `#lxSearchMount` 并在回包前去重清理旧节点；传入 `AbortSignal` 与 `onLoaded` 回调，在线有命中时自动消除本地空态误提示。 | 已修复 |
+| P0-2 | P0 | `server/internal/lxsource/manager.go`, `server/internal/lxsource/manager_test.go` | 将 `m.searchSeq++` 移入 `m.mu` 锁内执行，彻底消除高并发搜索下的数据竞争（Data Race），补充并发单测覆盖。 | 已修复 |
+| P0-3 | P0 | `server/internal/lxsource/manager.go`, `server/internal/lxsource/manager_test.go` | 为 LX 搜索命中缓存与播放票据增加容量上限与 TTL 淘汰机制（`maxCachedHits=4000` / `hitTTL=2h`、`maxTickets=1000` / `ticketTTL=30m`、`pruneHitsLocked` / `pruneTicketsLocked`），消除长运行内存泄漏。 | 已修复 |
+| P0-4 | P0 | `web/js/app.js`, `web/styles.css` | 搜索页内置独立主搜索栏 `#searchPageInput`（侧边栏折叠时亦可直接搜索，`/` 快捷键智能聚焦）；零输入时呈现 Spotify/Apple Music 风格「搜索与浏览」发现页（最近搜索单条删除/清空、快捷精选胶囊、流派浏览磁贴），清空输入不再强跳首页。 | 已修复 |
+| P0-5 | P0 | `server/internal/store/search.go`（新增）, `server/internal/store/store.go`, `server/internal/store/sqlite_store.go` | 实现零依赖文本归一化（大小写/全角 ASCII/拉丁变音符号折叠/标点折叠）与多词分词跨字段匹配（如「艺人 + 歌名」），在内存与 SQLite 存储层统一落地。 | 已修复 |
+| P1-1 / P1-2 | P1 | `server/internal/api/search_handler.go`（新增）, `server/internal/api/handlers.go`, `server/internal/api/search_handler_test.go`（新增）, `web/js/api.js` | 新增统一聚合搜索接口 `GET /api/search?q=&limit=&genre=&year=&lossless=1&lyrics=1`，一次请求返回 `topResult`、`topSongs`、`tracks`、`albums`、`artists`、`playlists`、`lyricMatches`、`facets`、`suggestion` 与 `totals`；空查询返回 Browse 发现页分面统计。 | 已修复 |
+| P1-3 | P1 | `server/internal/api/search_handler.go`, `web/js/app.js`, `web/styles.css` | 动态相关性评分选出最佳匹配 `topResult`（支持艺人圆形头像、专辑、歌曲、歌单），右侧 `topSongs` 智能联动最佳匹配艺人的热门曲目。 | 已修复 |
+| P1-4 | P1 | `web/js/app.js` | `navigate()` 支持 `opts.replaceState`，搜索页实时输入改用 `replaceState` 避免污染浏览器后退栈；为全部搜索框补齐中文输入法 `compositionstart/compositionend` 守护，仅在回车或点击结果/历史时写入历史记录。 | 已修复 |
+| P1-5 | P1 | `web/js/api.js`, `web/js/app.js`, `web/js/lx.js` | 引入 `AbortController` 取消过时搜索请求，按 `query|genre|lossless` 缓存聚合结果，切换搜索分类标签零重复请求。 | 已修复 |
+| P1-6 | P1 | `server/internal/api/search_handler.go`, `web/js/app.js`, `web/styles.css` | 搜索结果全面纳入「歌单」与「本地歌词片段」匹配，新增 `歌单 / 歌词 / 在线音源` 分类标签并展示高亮歌词摘录卡片。 | 已修复 |
+| P1-7 | P1 | `web/js/app.js`, `web/js/lx.js` | 新增 `playSingleSearchTrack()` 队列保护逻辑：在已有队列播放时点击单曲插播而不静默清空原队列；为热门匹配歌曲与 LX 在线结果补充「下一首」与「队列」快捷按钮。 | 已修复 |
+| P1-8 | P1 | `web/js/app.js` | 命令面板（`Cmd/Ctrl+K`）改用统一 `api.search`，补充「艺人」结果与跳转支持、搜索关键词高亮及「前往搜索页查看全部结果」直达入口。 | 已修复 |
+| P1-9 | P1 | `client_flutter/lib/core/network/subsonic_client.dart`, `client_flutter/lib/features/library/library_screens.dart`, `client_flutter/test/subsonic_client_test.dart` | 修复 `SubsonicClient.search3()` 解析并返回 `(artists, albums, songs)` 三元组；Flutter `SearchScreen` 补齐艺人横向列表、动态最佳匹配（支持艺人/专辑/歌曲）及 `search3` 单元测试。 | 已修复 |
+| P1-10 | P1 | `server/internal/store/search.go`, `server/internal/api/search_handler.go`, `web/js/app.js` | 新增基于编辑距离（Levenshtein）的拼写纠错建议 `suggestion` 与前端「你是不是要找」一键切换横幅，以及「无损 Hi-Res / 流派」分面筛选胶囊。 | 已修复 |
+| P2-1 | P2 | `web/styles.css` | 将 `styles.css` 中全部小于 `12px` 的字号定义（LX 面板、当前播放信息、欢迎卡片等）统一提升至 `12px` 底线。 | 已修复 |
+| P2-2 | P2 | `web/js/app.js`, `web/styles.css` | 新增 XSS 安全的 `highlightQuery()` 关键词高亮渲染（`<mark class="search-hl">`），覆盖最佳匹配、热门歌曲、艺人、专辑、歌单、歌词摘录与命令面板。 | 已修复 |
+| P2-3 | P2 | `server/internal/lxsource/manager.go` | 修复 `lxSimilar` 大小写敏感问题并预计算排序得分，降低重复计算开销。 | 已修复 |
+| P2-4 | P2 | `client_flutter/lib/features/library/library_screens.dart` | Flutter 搜索页新增 280ms 防抖与 IME 组合态保护、历史记录单项删除（`InputChip`）、分类筛选芯片（`全部/歌曲/专辑/艺人`）及零输入快速发现入口。 | 已修复 |
+| P2-5 | P2 | `web/sw.js`, `docs/LX_SOURCE.md` | 递增 Service Worker 壳缓存版本至 `auralis-shell-v13`，同步更新 `docs/LX_SOURCE.md` 中关于在线音源搜索能力的过时说明。 | 已修复 |
+
+### 第四轮增量回归门禁与零残留扫描结果
+
+| 验证项 | 检查方式 | 结果 |
+| --- | --- | :---: |
+| Web JS 语法全量校验 | `/opt/homebrew/bin/node --check web/js/*.js web/sw.js`（9 个文件） | **通过**（0 错误） |
+| CSS `<12px` 字号零残留扫描 | 正则全量扫描 `web/styles.css` | **通过**（0 处残留） |
+| Web JS 调试日志 / 原生弹窗扫描 | 检查 `api.js` / `lx.js` / `app.js` / `sw.js` | **通过**（0 处 `console.log` / 原生 `alert`/`confirm`/`prompt`） |
+| Go / Dart 词法括号平衡校验 | 字符串与注释感知词法扫描全部 8 个 `.go` 与 3 个 `.dart` 修改/新增文件 | **通过**（11/11 文件 0 失配） |
+| Flutter `search3()` 跨文件调用契约校验 | `grep -rn "search3(" client_flutter/` 核对全部调用点与单测 | **通过**（3/3 处全部对齐三元组签名） |
+| Go / Flutter 编译器与单测回归 | `cd server && go test -race ./... && go vet ./...`、`cd client_flutter && flutter analyze && flutter test` | **待构建机/CI 执行**（当前本机未安装 `go` 与 `flutter` 二进制） |

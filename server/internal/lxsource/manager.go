@@ -87,12 +87,20 @@ type SearchResponse struct {
 	Total   int            `json:"total"`
 }
 
+const (
+	maxCachedHits = 4000
+	hitTTL        = 2 * time.Hour
+	ticketTTL     = 30 * time.Minute
+	maxTickets    = 1000
+)
+
 type cachedHit struct {
 	ScriptID  string
 	Source    string
 	MusicInfo map[string]any
 	Qualitys  []string
 	DefaultQ  string
+	CreatedAt time.Time
 }
 
 type streamTicket struct {
@@ -118,6 +126,54 @@ type Manager struct {
 	hits      map[string]cachedHit
 	tickets   map[string]streamTicket
 	searchSeq int
+}
+
+func (m *Manager) pruneHitsLocked(now time.Time) {
+	for k, v := range m.hits {
+		if !v.CreatedAt.IsZero() && now.Sub(v.CreatedAt) > hitTTL {
+			delete(m.hits, k)
+		}
+	}
+	if len(m.hits) <= maxCachedHits {
+		return
+	}
+	type entry struct {
+		key string
+		ts  time.Time
+	}
+	list := make([]entry, 0, len(m.hits))
+	for k, v := range m.hits {
+		list = append(list, entry{key: k, ts: v.CreatedAt})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ts.Before(list[j].ts) })
+	toDrop := len(m.hits) - maxCachedHits
+	for i := 0; i < toDrop; i++ {
+		delete(m.hits, list[i].key)
+	}
+}
+
+func (m *Manager) pruneTicketsLocked(now time.Time) {
+	for k, v := range m.tickets {
+		if now.Sub(v.Create) > ticketTTL {
+			delete(m.tickets, k)
+		}
+	}
+	if len(m.tickets) <= maxTickets {
+		return
+	}
+	type entry struct {
+		key string
+		ts  time.Time
+	}
+	list := make([]entry, 0, len(m.tickets))
+	for k, v := range m.tickets {
+		list = append(list, entry{key: k, ts: v.Create})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ts.Before(list[j].ts) })
+	toDrop := len(m.tickets) - maxTickets
+	for i := 0; i < toDrop; i++ {
+		delete(m.tickets, list[i].key)
+	}
 }
 
 // NewManager creates a manager rooted at <dataDir>/lx. It does not touch disk
@@ -456,7 +512,7 @@ func qualityRank(q string) int {
 // Search asks every enabled script/source that advertises the search action.
 // lxSimilar mirrors the similarity function used by LX's all-source search sort.
 func lxSimilar(a, b string) float64 {
-	ar, br := []rune(a), []rune(b)
+	ar, br := []rune(strings.ToLower(strings.TrimSpace(a))), []rune(strings.ToLower(strings.TrimSpace(b)))
 	if len(ar) == 0 || len(br) == 0 {
 		return 0
 	}
@@ -598,20 +654,32 @@ func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page
 				}
 			}
 			q := qualitysFromItem(it)
-			m.searchSeq++
-			tok := "lxs-" + fmt.Sprintf("%d-%s", m.searchSeq, hashHex(fmt.Sprintf("builtin|%s|%s|%s|%s", sr.Source, name, singer, fmt.Sprint(it["id"])))[:12])
+			now := time.Now()
 			m.mu.Lock()
-			m.hits[tok] = cachedHit{Source: sr.Source, MusicInfo: it, Qualitys: q}
+			m.searchSeq++
+			seq := m.searchSeq
+			tok := "lxs-" + fmt.Sprintf("%d-%s", seq, hashHex(fmt.Sprintf("builtin|%s|%s|%s|%s", sr.Source, name, singer, fmt.Sprint(it["id"])))[:12])
+			m.hits[tok] = cachedHit{Source: sr.Source, MusicInfo: it, Qualitys: q, CreatedAt: now}
+			m.pruneHitsLocked(now)
 			m.mu.Unlock()
 			out.Results = append(out.Results, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: sr.Source, SourceName: builtinSourceName(sr.Source), ScriptID: "", ScriptName: "LX 内置搜索", Cover: cover})
 		}
 	}
 	if sourceFilter == "all" && len(out.Results) > 1 {
-		sort.SliceStable(out.Results, func(i, j int) bool {
-			a := lxSimilar(keyword, out.Results[i].Name+" "+out.Results[i].Singer)
-			b := lxSimilar(keyword, out.Results[j].Name+" "+out.Results[j].Singer)
-			return a > b
+		type scoredRes struct {
+			res   SearchResult
+			score float64
+		}
+		scored := make([]scoredRes, len(out.Results))
+		for i, r := range out.Results {
+			scored[i] = scoredRes{res: r, score: lxSimilar(keyword, r.Name+" "+r.Singer)}
+		}
+		sort.SliceStable(scored, func(i, j int) bool {
+			return scored[i].score > scored[j].score
 		})
+		for i, s := range scored {
+			out.Results[i] = s.res
+		}
 	}
 	sumTotal := 0
 	for _, sr := range srcs {
@@ -652,7 +720,7 @@ func runHost(ctx context.Context, payload map[string]any) (*hostResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	c2, cancel := context.WithTimeout(ctx, 30*time.Second)
+	c2, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	// host + builtin search scripts are written to a temp dir from embedded assets
 	dir, err := os.MkdirTemp("", "auralis-lx-host-*")
@@ -704,6 +772,10 @@ func (m *Manager) candidateScripts(st State, source string) []Script {
 func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*ResolveResult, error) {
 	m.mu.Lock()
 	hit, ok := m.hits[token]
+	if ok && !hit.CreatedAt.IsZero() && time.Since(hit.CreatedAt) > hitTTL {
+		delete(m.hits, token)
+		ok = false
+	}
 	m.mu.Unlock()
 	if !ok {
 		return nil, errors.New("LX search result expired; search again")
@@ -792,8 +864,10 @@ func randomToken() string { b := make([]byte, 18); _, _ = rand.Read(b); return h
 
 func (m *Manager) newTicket(url, name string) string {
 	tok := "lxt-" + randomToken()
+	now := time.Now()
 	m.mu.Lock()
-	m.tickets[tok] = streamTicket{URL: url, Name: name, Create: time.Now()}
+	m.tickets[tok] = streamTicket{URL: url, Name: name, Create: now}
+	m.pruneTicketsLocked(now)
 	m.mu.Unlock()
 	return tok
 }
@@ -805,7 +879,7 @@ func (m *Manager) GetTicket(token string) (string, string, bool) {
 	if !ok {
 		return "", "", false
 	}
-	if time.Since(t.Create) > 30*time.Minute {
+	if time.Since(t.Create) > ticketTTL {
 		delete(m.tickets, token)
 		return "", "", false
 	}
