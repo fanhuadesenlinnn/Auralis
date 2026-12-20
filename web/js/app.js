@@ -750,7 +750,7 @@ function renderRemoteControlBanner() {
     activeId &&
     activeId !== connect.deviceId &&
     (state.connectDevices || []).some((d) => d.deviceId === activeId) &&
-    (rs.playing || rs.trackId || rs.title) &&
+    rs.playing &&
     state.remoteBannerDismissedKey !== bannerKey
   );
   if (!isOtherActive) {
@@ -764,28 +764,27 @@ function renderRemoteControlBanner() {
   const trackLabel = rs.title
     ? `${rs.title}${rs.artist ? ` - ${rs.artist}` : ''}`
     : '正在播放';
-  const bannerSig = bannerKey + '|' + (rs.playing ? '1' : '0') + '|' + devName;
+  const bannerSig = bannerKey + '|1|' + devName;
   if (el.dataset.bannerSig === bannerSig && !el.classList.contains('hidden')) return;
   el.dataset.bannerSig = bannerSig;
   el.innerHTML = `
-    <div class="remote-banner-info">
-      <span class="remote-banner-dot ${rs.playing ? 'is-playing' : ''}" aria-hidden="true"></span>
-      <span class="remote-banner-text">正在 <strong>${escapeHtml(devName)}</strong> ${rs.playing ? '播放' : '暂停'} · ${escapeHtml(trackLabel)}</span>
+    <div class="remote-banner-info" id="remoteBannerInfo" title="点击打开设备列表">
+      <span class="remote-banner-dot is-playing" aria-hidden="true"></span>
+      <span class="remote-banner-text">正在 <strong>${escapeHtml(devName)}</strong> 上播放 · ${escapeHtml(trackLabel)}</span>
     </div>
     <div class="remote-banner-actions">
-      <button type="button" class="remote-ctrl-btn" id="remoteTogglePlayBtn" title="${rs.playing ? '暂停远程设备' : '继续远程设备'}">${rs.playing ? '暂停' : '播放'}</button>
-      <button type="button" class="remote-ctrl-btn" id="remoteNextBtn" title="远程下一首">下一首</button>
-      <button type="button" class="remote-takeover-btn" id="remoteTakeoverBtn">接管播放</button>
-      <button type="button" class="remote-ctrl-btn" id="remoteDismissBtn" title="关闭提示" aria-label="关闭远程控制提示">✕</button>
+      <button type="button" class="remote-ctrl-btn" id="remoteTogglePlayBtn" title="暂停远程设备">暂停</button>
+      <button type="button" class="remote-takeover-btn" id="remoteTakeoverBtn">在此设备播放</button>
+      <button type="button" class="remote-ctrl-btn" id="remoteDismissBtn" title="收起提示" aria-label="收起远程控制提示">✕</button>
     </div>
   `;
   el.classList.remove('hidden');
   document.body.classList.add('has-remote-banner');
-  $('remoteTogglePlayBtn')?.addEventListener('click', () => {
-    connect.sendCommand(rs.playing ? 'command_pause' : 'command_play');
+  $('remoteBannerInfo')?.addEventListener('click', () => {
+    els.connectToggleBtn?.click();
   });
-  $('remoteNextBtn')?.addEventListener('click', () => {
-    connect.sendCommand('command_next');
+  $('remoteTogglePlayBtn')?.addEventListener('click', () => {
+    connect.sendCommand('command_pause');
   });
   $('remoteTakeoverBtn')?.addEventListener('click', () => {
     connect.transferTo(connect.deviceId);
