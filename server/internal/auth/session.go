@@ -166,6 +166,9 @@ func isSecureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
-	return proto == "https"
+	raw := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.Index(raw, ","); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.EqualFold(strings.TrimSpace(raw), "https")
 }

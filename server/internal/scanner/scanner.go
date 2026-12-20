@@ -4,7 +4,6 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -416,97 +415,6 @@ func findSidecarLyrics(dir, stem string) string {
 		}
 	}
 	return ""
-}
-
-type basicTags struct {
-	Title  string
-	Artist string
-	Album  string
-	Genre  string
-	Year   int
-	Track  int
-}
-
-// readID3v2Basic parses common text frames (TIT2, TPE1, TALB, TYER/TDRC, TCON, TRCK)
-// from ID3v2.3 / ID3v2.4 headers using only the Go standard library.
-func readID3v2Basic(path string) (basicTags, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return basicTags{}, false
-	}
-	defer f.Close()
-
-	var hdr [10]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return basicTags{}, false
-	}
-	if string(hdr[0:3]) != "ID3" {
-		return basicTags{}, false
-	}
-	ver := hdr[3]
-	if ver != 3 && ver != 4 {
-		return basicTags{}, false
-	}
-	tagSize := int(hdr[6]&0x7f)<<21 | int(hdr[7]&0x7f)<<14 | int(hdr[8]&0x7f)<<7 | int(hdr[9]&0x7f)
-	if tagSize <= 0 || tagSize > 1024*1024 {
-		if tagSize > 1024*1024 {
-			tagSize = 1024 * 1024
-		} else {
-			return basicTags{}, false
-		}
-	}
-
-	buf := make([]byte, tagSize)
-	n, _ := io.ReadFull(f, buf)
-	buf = buf[:n]
-
-	var out basicTags
-	pos := 0
-	for pos+10 <= len(buf) {
-		frameID := string(buf[pos : pos+4])
-		if frameID[0] == 0 {
-			break
-		}
-		var frameSize int
-		if ver == 4 {
-			frameSize = int(buf[pos+4]&0x7f)<<21 | int(buf[pos+5]&0x7f)<<14 | int(buf[pos+6]&0x7f)<<7 | int(buf[pos+7]&0x7f)
-		} else {
-			frameSize = int(binary.BigEndian.Uint32(buf[pos+4 : pos+8]))
-		}
-		pos += 10
-		if frameSize <= 0 || pos+frameSize > len(buf) {
-			break
-		}
-		payload := buf[pos : pos+frameSize]
-		pos += frameSize
-
-		switch frameID {
-		case "TIT2":
-			out.Title = decodeID3Text(payload)
-		case "TPE1":
-			out.Artist = decodeID3Text(payload)
-		case "TALB":
-			out.Album = decodeID3Text(payload)
-		case "TCON":
-			out.Genre = decodeID3Text(payload)
-		case "TYER", "TDRC":
-			s := decodeID3Text(payload)
-			if len(s) >= 4 {
-				if y, err := strconv.Atoi(s[:4]); err == nil && y >= 1900 && y <= 2100 {
-					out.Year = y
-				}
-			}
-		case "TRCK":
-			s := decodeID3Text(payload)
-			if idx := strings.IndexByte(s, '/'); idx >= 0 {
-				s = s[:idx]
-			}
-			if tr, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && tr > 0 {
-				out.Track = tr
-			}
-		}
-	}
-	return out, true
 }
 
 func decodeID3Text(b []byte) string {

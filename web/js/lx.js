@@ -1,6 +1,6 @@
 // Optional LX Music custom-source UI helpers for Auralis.
 // Uses the unified global audio quality preferences from quality.js.
-import { api } from './api.js?v=27';
+import { api } from './api.js?v=30';
 import {
   isLxQualityDowngraded,
   LX_QUALITY_ORDER,
@@ -9,7 +9,7 @@ import {
   shortUnifiedQuality,
   shouldAutoAcceptDowngrade,
   toLxQuality,
-} from './quality.js?v=27';
+} from './quality.js?v=30';
 
 export { lxQualityLabel };
 
@@ -29,8 +29,10 @@ export function buildLxSettingsHtml(st) {
         <div class="lx-script-title"><strong>${esc(sc.name)}</strong><span class="lx-version">${esc(sc.version || '—')}</span>${sc.enabled ? '<span class="lx-on">已启用</span>' : '<span class="lx-off">已停用</span>'}</div>
         <div class="lx-script-desc">${esc(sc.description || '')}${sc.author ? ` · ${esc(sc.author)}` : ''}</div>
         <div class="lx-cap-row">${caps || '<span class="lx-cap">无平台声明</span>'}</div>
+        <div class="lx-test-result hidden" data-lx-test-result="${esc(sc.id)}"></div>
       </div>
       <div class="lx-script-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-lx-script-test="${esc(sc.id)}">测试</button>
         <button type="button" class="btn btn-secondary btn-sm" data-lx-script-toggle="${esc(sc.id)}">${sc.enabled ? '停用' : '启用'}</button>
         <button type="button" class="btn btn-secondary btn-sm" data-lx-script-reload="${esc(sc.id)}">重载</button>
         <button type="button" class="btn btn-danger btn-sm" data-lx-script-delete="${esc(sc.id)}">删除</button>
@@ -85,6 +87,42 @@ export function bindLxSettingsEvents(root, opts = {}) {
   card.querySelector('#lxImportBtn')?.addEventListener('click', () => importUrl(card.querySelector('#lxImportUrl')?.value));
   card.querySelector('#lxImportUrl')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); importUrl(e.currentTarget.value); } });
 
+  card.querySelectorAll('[data-lx-script-test]').forEach((btn) => btn.addEventListener('click', async () => {
+    const id = btn.dataset.lxScriptTest;
+    const box = card.querySelector(`[data-lx-test-result="${CSS.escape(id)}"]`);
+    btn.disabled = true; btn.textContent = '测试中…';
+    if (box) {
+      box.classList.remove('hidden', 'is-ok', 'is-fail');
+      box.innerHTML = '<span class="lx-test-loading">正在检测 LX 源接口可用性与最高支持音质…</span>';
+    }
+    try {
+      const r = await api.lxTestSource(id);
+      const maxLabel = r.highestQuality ? lxQualityLabel(r.highestQuality) : '—';
+      const declLabel = r.declaredMaxQuality ? lxQualityLabel(r.declaredMaxQuality) : '';
+      const pills = (r.platforms || []).map((p) => p.ok
+        ? `<span class="lx-test-pill is-ok" title="${esc(p.sampleTrack || '')} · ${p.latencyMs || 0}ms">${esc(p.sourceName)}: ${esc(lxQualityLabel(p.highestQuality))} ✓</span>`
+        : `<span class="lx-test-pill is-fail" title="${esc(p.error || '不可用')}">${esc(p.sourceName)}: 不可用</span>`).join('');
+      if (box) {
+        box.classList.toggle('is-ok', Boolean(r.ok));
+        box.classList.toggle('is-fail', !r.ok);
+        const headline = r.ok
+          ? `✓ 可用 · 实测最高音质：<strong>${esc(maxLabel)}</strong>${declLabel && declLabel !== maxLabel ? `（声明最高 ${esc(declLabel)}）` : ''} · ${r.latencyMs || 0}ms`
+          : `✕ ${esc(r.summary || 'LX 源接口不可用')}`;
+        box.innerHTML = `<div class="lx-test-headline">${headline}</div>${pills ? `<div class="lx-test-platforms">${pills}</div>` : ''}`;
+      }
+      toast(r.ok ? `LX 源「${r.scriptName}」测试通过，实测最高音质：${maxLabel}` : (r.summary || 'LX 源测试未通过'), r.ok ? 'success' : 'error');
+    } catch (err) {
+      const msg = err?.message || 'LX 源接口测试失败';
+      if (box) {
+        box.classList.remove('is-ok');
+        box.classList.add('is-fail');
+        box.innerHTML = `<div class="lx-test-headline">✕ ${esc(msg)}</div>`;
+      }
+      toast(msg, 'error');
+    } finally {
+      btn.disabled = false; btn.textContent = '测试';
+    }
+  }));
   card.querySelectorAll('[data-lx-script-toggle]').forEach((btn) => btn.addEventListener('click', async () => {
     const sc = (opts.scripts || []).find((s) => s.id === btn.dataset.lxScriptToggle);
     try { await api.lxToggleSource(btn.dataset.lxScriptToggle, !(sc && sc.enabled)); reload(); }
@@ -171,7 +209,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     res = await api.lxSearch(q, { limit: 30, page: 1 }, opts.signal);
   } catch (err) {
     if (err?.name === 'AbortError') return;
-    body.innerHTML = `<div class="lx-empty">LX 搜索失败：${esc(err.message)}</div>`;
+    body.innerHTML = `<div class="lx-empty">LX 源接口反馈搜索失败：${esc(err.message)}</div>`;
     opts.onLoaded?.(0);
     return;
   }
@@ -180,7 +218,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   let activeSource = 'all', activeAlbum = '*', curPage = 1;
   opts.onLoaded?.(allRows.length);
   if (!allRows.length) {
-    body.innerHTML = `<div class="lx-empty">未找到 LX 在线结果${res.errors && res.errors.length ? ' · ' + esc(res.errors[0]).slice(0, 160) : ''}</div>`;
+    body.innerHTML = `<div class="lx-empty">${res.errors && res.errors.length ? `LX 源接口反馈无可用结果 · ${esc(res.errors[0]).slice(0, 180)}` : '未找到 LX 在线结果'}</div>`;
     return;
   }
   const counts = {}; allRows.forEach((h) => { counts[h.source] = (counts[h.source] || 0) + 1; });
@@ -190,7 +228,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     <div class="lx-album-strip"></div>
     <div class="lx-result-list"></div>
     <div class="lx-result-foot"><span class="lx-result-count"></span><button type="button" class="btn btn-secondary btn-sm" id="lxLoadMoreBtn">加载更多</button></div>
-    ${res.errors?.length ? `<div class="lx-errors">部分源失败：${esc(res.errors[0]).slice(0, 160)}</div>` : ''}`;
+    ${res.errors?.length ? `<div class="lx-errors">部分 LX 源接口反馈异常：${esc(res.errors[0]).slice(0, 180)}</div>` : ''}`;
   const listEl = body.querySelector('.lx-result-list');
   const albumEl = body.querySelector('.lx-album-strip');
   const countEl = body.querySelector('.lx-result-count');
@@ -235,23 +273,35 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       curPage = next; moreBtn.textContent = '加载更多'; moreBtn.disabled = false; paint();
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      opts.toast?.(`LX 加载更多失败: ${err.message}`, 'error'); moreBtn.disabled = false; moreBtn.textContent = '加载更多';
+      opts.toast?.(`LX 源接口加载更多失败：${err.message}`, 'error'); moreBtn.disabled = false; moreBtn.textContent = '加载更多';
     }
   });
 
   async function resolveHit(hit, button, quality) {
     if (!coveredPlatforms.has(hit.source)) {
       const name = SOURCE_LABEL[hit.source] || hit.sourceName || hit.source;
-      opts.toast?.(`当前没有启用的 LX 源支持「${name}」，请先在「媒体库与设置」中启用或导入对应音源`, 'info');
+      opts.toast?.(`LX 源接口不可用：当前没有启用的 LX 源支持「${name}」，请先在「媒体库与设置」中启用或导入对应音源`, 'info');
       return null;
     }
     const targetQ = quality || pickClosestLxQuality(quals, toLxQuality(playUnifiedQ()));
     const prev = button.innerHTML; button.disabled = true; button.textContent = '解析中…';
     try { const r = await api.lxResolve(hit.token, targetQ); return r; }
-    catch (err) { opts.toast?.(err.message || '该曲目暂时无法从当前 LX 源播放，请尝试其他平台结果', 'error'); return null; }
+    catch (err) {
+      const raw = String(err?.message || '').trim();
+      const msg = !raw
+        ? 'LX 源接口反馈该曲目当前不可用，请尝试其他平台结果或切换 LX 源'
+        : (raw.includes('LX 源') ? raw : `LX 源接口反馈不可用：${raw}`);
+      opts.toast?.(msg, 'error');
+      return null;
+    }
     finally { button.disabled = false; button.innerHTML = prev; }
   }
   function bindRows() {
+    listEl.querySelectorAll('.lx-result-row').forEach((row) => row.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button, a')) return;
+      window.getSelection?.()?.removeAllRanges?.();
+      row.querySelector('[data-lx-play]')?.click();
+    }));
     listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxPlay); if (!hit) return;
       const wantedQ = toLxQuality(playUnifiedQ());

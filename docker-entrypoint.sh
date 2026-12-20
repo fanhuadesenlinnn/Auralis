@@ -51,7 +51,12 @@ fi
 
 if [ "$(id -u)" = "0" ]; then
   chown -R "${PUID}:${PGID}" /data 2>/dev/null || true
-  if [ -f "${DATA_DIR:-/data}/credentials/admin-password" ]; then
+  if [ -n "${ADMIN_PASSWORD_FILE:-}" ] && [ -f "${ADMIN_PASSWORD_FILE}" ]; then
+    chmod 600 "${ADMIN_PASSWORD_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${CRED_FILE:-}" ] && [ -f "${CRED_FILE}" ]; then
+    chmod 600 "${CRED_FILE}" 2>/dev/null || true
+  elif [ -f "${DATA_DIR:-/data}/credentials/admin-password" ]; then
     chmod 600 "${DATA_DIR:-/data}/credentials/admin-password" 2>/dev/null || true
   fi
   # Avoid recursive chown on /music (may contain large libraries or read-only NAS mounts).

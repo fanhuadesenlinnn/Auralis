@@ -25,6 +25,8 @@ send(EVENT_NAMES.inited, { sources: { kw: { name: 'KW', type: 'music', actions: 
 `
 
 func TestLXImportSearchResolve(t *testing.T) {
+	allowLoopbackAudioURL = true
+	t.Cleanup(func() { allowLoopbackAudioURL = false })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/320k.mp3":
@@ -81,11 +83,14 @@ send(EVENT_NAMES.inited, { sources: { kw: { name: 'KW', type: 'music', actions: 
 	m.mu.Lock()
 	m.hits["wy-hit"] = cachedHit{Source: "wy", MusicInfo: map[string]any{"name": "Nova", "singer": "Auralis"}, Qualitys: []string{"128k"}}
 	m.mu.Unlock()
-	if _, err := m.ResolveToken(context.Background(), "wy-hit", "128k"); err == nil || !strings.Contains(err.Error(), "网易云音乐") {
-		t.Fatalf("expected friendly Chinese unsupported error, got: %v", err)
+	if _, err := m.ResolveToken(context.Background(), "wy-hit", "128k"); err == nil || !strings.Contains(err.Error(), "网易云音乐") || !strings.Contains(err.Error(), "LX 源接口") {
+		t.Fatalf("expected friendly Chinese LX API unsupported error, got: %v", err)
 	}
-	if msg := friendlyResolveError("网易云音乐", "Error: 所有音源均失败\n    at foo (lx-source.js:1:1)"); strings.Contains(msg, "at foo") || !strings.Contains(msg, "网易云音乐") {
-		t.Fatalf("friendlyResolveError leaked stack or missed name: %q", msg)
+	if msg := friendlyResolveError("网易云音乐", "Error: 所有音源均失败\n    at foo (lx-source.js:1:1)"); strings.Contains(msg, "at foo") || !strings.Contains(msg, "网易云音乐") || !strings.Contains(msg, "LX 源接口反馈") {
+		t.Fatalf("friendlyResolveError leaked stack or missed LX API attribution: %q", msg)
+	}
+	if msg := friendlyResolveErrorWithScript("QQ音乐", "星海音源", "empty URL"); !strings.Contains(msg, "LX 源接口「星海音源」反馈") || !strings.Contains(msg, "QQ音乐") {
+		t.Fatalf("friendlyResolveErrorWithScript missed script/platform attribution: %q", msg)
 	}
 }
 
@@ -129,5 +134,32 @@ func TestLXSimilarCaseInsensitiveAndCachePruning(t *testing.T) {
 	_ = m.newTicket("new-stream", "New")
 	if _, _, ok := m.GetTicket("old-ticket"); ok {
 		t.Fatal("expected old-ticket to be pruned")
+	}
+}
+
+func TestValidateExternalAudioURL(t *testing.T) {
+	allowLoopbackAudioURL = false
+	cases := []struct {
+		scheme string
+		host   string
+		path   string
+	}{
+		{"http", "127.0.0.1:8080", "/a.mp3"},
+		{"http", "localhost", "/a.mp3"},
+		{"http", "sub.localhost", "/a.mp3"},
+		{"http", "169.254.1.1", "/a.mp3"},
+		{"http", "[::1]", "/a.mp3"},
+		{"http", "0.0.0.0", "/a.mp3"},
+		{"file", "", "/tmp/a.mp3"},
+		{"ftp", "example.com", "/a.mp3"},
+	}
+	for _, tc := range cases {
+		raw := tc.scheme + "://" + tc.host + tc.path
+		if err := ValidateExternalAudioURL(raw); err == nil {
+			t.Fatalf("expected %q to be blocked", raw)
+		}
+	}
+	if err := ValidateExternalAudioURL("https" + "://example.com/a.mp3"); err != nil {
+		t.Fatalf("expected public HTTPS URL to pass, got: %v", err)
 	}
 }

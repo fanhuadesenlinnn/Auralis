@@ -1,10 +1,10 @@
-import { api } from './api.js?v=27';
-import { applyAmbientColor, defaultAccentRGB, extractCoverColor } from './color.js?v=27';
-import { ConnectClient } from './connect.js?v=27';
-import { buildLyricsModel, computeEntryProgress, findActiveLyricIndex, formatTime, parsePlainLyrics } from './lrc.js?v=27';
-import { OfflineCacheManager } from './offline.js?v=27';
-import { Player } from './player.js?v=27';
-import { bindLxSettingsEvents, buildLxSettingsHtml, lxHitToTrack, mountLxSearch } from './lx.js?v=27';
+import { api } from './api.js?v=30';
+import { applyAmbientColor, defaultAccentRGB, extractCoverColor } from './color.js?v=30';
+import { ConnectClient } from './connect.js?v=30';
+import { buildLyricsModel, computeEntryProgress, findActiveLyricIndex, formatTime, parsePlainLyrics } from './lrc.js?v=30';
+import { OfflineCacheManager } from './offline.js?v=30';
+import { Player } from './player.js?v=30';
+import { bindLxSettingsEvents, buildLxSettingsHtml, lxHitToTrack, mountLxSearch } from './lx.js?v=30';
 import {
   formatUnifiedQuality,
   getDownloadDestination,
@@ -19,7 +19,7 @@ import {
   toLocalStreamQuality,
   toLxQuality,
   UNIFIED_QUALITY_OPTIONS,
-} from './quality.js?v=27';
+} from './quality.js?v=30';
 
 const offline = new OfflineCacheManager();
 
@@ -172,6 +172,7 @@ const els = {
   authError: $('authError'),
   authSubmitBtn: $('authSubmitBtn'),
   nowPlayingViewBtn: $('nowPlayingViewBtn'),
+  offlineNavItem: $('offlineNavItem'),
   offlineNavBadge: $('offlineNavBadge'),
   offlineBanner: $('offlineBanner'),
   offlineBannerText: $('offlineBannerText'),
@@ -279,18 +280,44 @@ let lastSessionSaveAt = 0;
 
 function savePlaybackSession(force = false) {
   const now = Date.now();
-  if (!force && now - lastSessionSaveAt < 5000) return;
+  if (!force && now - lastSessionSaveAt < 1000) return;
   const cur = player.currentTrack();
   if (!cur) return;
   lastSessionSaveAt = now;
   try {
-    // Keep the full queue so restoring resumes the exact session.
+    // Keep the full queue and a lightweight current-track snapshot so refreshing preserves
+    // exact progress for local, WebDAV, offline, and LX online tracks alike.
     const queueIds = player.queue.map((t) => t.id);
+    const rawPos = Number.isFinite(player.audio.currentTime) ? player.audio.currentTime : 0;
+    const effectivePos = player._pendingRestorePos > 0 && rawPos < 0.5 ? player._pendingRestorePos : rawPos;
+    const curPos = Math.round(effectivePos * 10) / 10;
+    const curDur = Number.isFinite(player.audio.duration) && player.audio.duration > 0
+      ? Math.round(player.audio.duration)
+      : Math.round(Number(cur.duration) || 0);
     const snapshot = {
       trackId: cur.id,
       queueIds,
       currentIndex: Math.max(0, Math.min(player.currentIndex, queueIds.length - 1)),
-      positionSec: Number.isFinite(player.audio.currentTime) ? Math.floor(player.audio.currentTime) : 0,
+      positionSec: curPos,
+      duration: curDur,
+      currentTrack: {
+        id: cur.id,
+        title: cur.title || '',
+        artist: cur.artist || '',
+        artistId: cur.artistId || '',
+        album: cur.album || '',
+        albumId: cur.albumId || '',
+        duration: curDur,
+        cover: cur.cover || '',
+        suffix: cur.suffix || '',
+        bitRate: cur.bitRate || 0,
+        sourceType: cur.sourceType || '',
+        lxToken: cur.lxToken || '',
+        lxStreamUrl: cur.lxStreamUrl || '',
+        lxQuality: cur.lxQuality || '',
+        lxSource: cur.lxSource || '',
+        lxSourceName: cur.lxSourceName || '',
+      },
       shuffle: player.shuffle,
       repeat: player.repeat,
       volume: player.volume,
@@ -334,12 +361,12 @@ async function restorePlaybackSession() {
         tracks = ids.map((id) => byId.get(id)).filter((t) => t && t.id && !t.unavailable);
       }
     } catch {}
-    if (!tracks.length) {
-      const fetched = await Promise.all(ids.map((id) => api.track(id).catch(() => null)));
+    if (!tracks.length && !String(saved.trackId).startsWith('lx:')) {
+      const fetched = await Promise.all(ids.slice(0, 40).map((id) => api.track(id).catch(() => null)));
       tracks = fetched.filter((t) => t && t.id && !t.unavailable);
     }
     let idx = tracks.findIndex((t) => t.id === saved.trackId);
-    if (idx < 0) {
+    if (idx < 0 && !String(saved.trackId).startsWith('lx:')) {
       // Current track may have been removed from the library or missing from queue list.
       try {
         const track = await api.track(saved.trackId);
@@ -351,9 +378,29 @@ async function restorePlaybackSession() {
         // ignore missing track
       }
     }
+    if (idx < 0 && saved.currentTrack && saved.currentTrack.id === saved.trackId) {
+      tracks.unshift(saved.currentTrack);
+      idx = 0;
+    }
     if (!tracks.length) return;
     if (idx < 0) idx = Math.max(0, Math.min(Number(saved.currentIndex) || 0, tracks.length - 1));
-    await player.restoreSession(tracks, idx, Number(saved.positionSec) || 0);
+    const posSec = Math.max(0, Number(saved.positionSec) || 0);
+    const durSec = Math.max(0, Number(saved.duration) || Number(tracks[idx]?.duration) || 0);
+    if (posSec > 0 && durSec > 0) {
+      const ratio = Math.min(1, posSec / durSec);
+      const val = Math.round(ratio * 1000);
+      els.currentTime.textContent = formatTime(posSec);
+      els.durationTime.textContent = formatTime(durSec);
+      els.seekBar.value = val;
+      updateRangeFill(els.seekBar, ratio);
+      if (els.stageCurrentTime) els.stageCurrentTime.textContent = formatTime(posSec);
+      if (els.stageDurationTime) els.stageDurationTime.textContent = formatTime(durSec);
+      if (els.stageSeekBar) {
+        els.stageSeekBar.value = val;
+        updateRangeFill(els.stageSeekBar, ratio);
+      }
+    }
+    await player.restoreSession(tracks, idx, posSec);
   } catch {
     // ignore stale session
   }
@@ -363,6 +410,13 @@ function updateRangeFill(inputEl, ratio) {
   if (!inputEl) return;
   const pct = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100));
   inputEl.style.setProperty('--progress', `${pct.toFixed(2)}%`);
+}
+
+function updateSeekBuffer(inputEl, ratio, isBuffering = false) {
+  if (!inputEl) return;
+  const pct = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100));
+  inputEl.style.setProperty('--buffered', `${pct.toFixed(2)}%`);
+  inputEl.classList.toggle('is-buffering', Boolean(isBuffering));
 }
 
 function getTimeGreeting() {
@@ -461,6 +515,10 @@ const player = new Player($('audioEl'), {
     publishConnectState(false);
     savePlaybackSession(false);
   },
+  onBufferUpdate: (ratio, isBuffering) => {
+    updateSeekBuffer(els.seekBar, ratio, isBuffering);
+    updateSeekBuffer(els.stageSeekBar, ratio, isBuffering);
+  },
   onQueueChange: (queue, idx) => {
     renderQueue(queue, idx);
     renderNowPlaying();
@@ -548,7 +606,8 @@ function showToast(msg, type = 'info') {
   if (type === 'error') els.toast.classList.add('toast-error');
   if (type === 'success') els.toast.classList.add('toast-success');
   clearTimeout(showToast._timer);
-  showToast._timer = setTimeout(() => els.toast.classList.add('hidden'), 3200);
+  const duration = type === 'error' ? 5500 : 3200;
+  showToast._timer = setTimeout(() => els.toast.classList.add('hidden'), duration);
 }
 
 function escapeHtml(s) {
@@ -1135,8 +1194,8 @@ async function downloadLxTrack({ track, streamUrl = '', actualQ = '', token = ''
       showToast('未检测到可写曲库目录或 WebDAV，已改用浏览器下载（可在设置中配置）', 'info');
     } catch (err) {
       const msg = String(err?.message || '');
-      if (msg.includes('上游') || msg.includes('非音频') || msg.includes('网页') || msg.includes('拒绝访问') || msg.includes('已失效') || msg.includes('HTTP 502')) {
-        showToast(`下载失败：${msg}`, 'error');
+      if (msg.includes('LX 源') || msg.includes('上游') || msg.includes('非音频') || msg.includes('网页') || msg.includes('拒绝访问') || msg.includes('已失效') || msg.includes('不可用') || msg.includes('HTTP 502')) {
+        showToast(msg.includes('LX 源') ? msg : `LX 源接口下载失败：${msg}`, 'error');
         return false;
       }
       showToast(`保存到曲库失败（${msg}），已改用浏览器下载`, 'error');
@@ -1175,7 +1234,8 @@ async function triggerTrackDownload(track) {
         }
       } catch (err) {
         if (!streamUrl) {
-          showToast(`在线下载解析失败: ${err.message}`, 'error');
+          const msg = String(err?.message || '无法获取下载地址');
+          showToast(msg.includes('LX 源') ? msg : `LX 源接口反馈下载解析失败：${msg}`, 'error');
           return;
         }
       }
@@ -1244,7 +1304,7 @@ function renderNowPlaying() {
   const techTags = [];
   if (cur.suffix) techTags.push(String(cur.suffix).toUpperCase());
   if (cur.bitRate) techTags.push(`${cur.bitRate} kbps`);
-  if (isCached) techTags.push('已离线缓存');
+  if (state.isOffline && isCached) techTags.push('已离线缓存');
   els.drawerNow.innerHTML = `
     <div class="now-cover-wrap" id="nowCoverOpenStage" title="点击进入沉浸式全屏舞台 (F)">
       <img class="now-cover" src="${cur.cover || api.coverUrl(cur.id)}" alt="" />
@@ -1264,7 +1324,7 @@ function renderNowPlaying() {
     <div class="now-quick-actions">
       <button class="now-action-pill" id="nowStageBtn" type="button">全屏舞台</button>
       <button class="now-action-pill" id="nowAddPlBtn" type="button">加入歌单</button>
-      ${cur.sourceType !== 'lx' ? `<button class="now-action-pill ${isCached ? 'active' : ''}" id="nowCacheBtn" type="button">${isCached ? '已离线缓存' : '离线缓存'}</button>` : ''}
+      ${state.isOffline && cur.sourceType !== 'lx' ? `<button class="now-action-pill ${isCached ? 'active' : ''}" id="nowCacheBtn" type="button">${isCached ? '已离线缓存' : '离线缓存'}</button>` : ''}
     </div>
     ${cachedAbout
       ? `<section class="now-about-card" id="nowArtistAbout">${nowArtistAboutHtml(cachedAbout, cur)}</section>`
@@ -1289,7 +1349,7 @@ function renderNowPlaying() {
   $('nowCacheBtn')?.addEventListener('click', async () => {
     try {
       if (offline.isCached(cur.id)) {
-        await offline.removeCached(cur.id);
+        await offline.removeTrack(cur.id);
         showToast('已移除离线缓存');
       } else {
         showToast('正在离线缓存当前歌曲…');
@@ -2622,6 +2682,11 @@ function setViewHtml(html, { preserveScroll = false } = {}) {
 }
 
 async function navigate(view, params = {}, opts = {}) {
+  if (view === 'offline' && !state.isOffline) {
+    view = 'home';
+    params = {};
+    opts = { ...opts, replaceState: true };
+  }
   els.viewContainer?.classList.remove('no-rise');
   closeContextMenu();
   closeSleepPopover();
@@ -2722,9 +2787,12 @@ async function navigate(view, params = {}, opts = {}) {
 function syncOfflineUI() {
   const cached = offline.listCached();
   const count = cached.length;
+  if (els.offlineNavItem) {
+    els.offlineNavItem.classList.toggle('hidden', !state.isOffline);
+  }
   if (els.offlineNavBadge) {
     els.offlineNavBadge.textContent = String(count);
-    els.offlineNavBadge.classList.toggle('hidden', count === 0);
+    els.offlineNavBadge.classList.toggle('hidden', !state.isOffline || count === 0);
   }
   if (els.offlineBanner) {
     els.offlineBanner.classList.toggle('hidden', !state.isOffline);
@@ -2744,6 +2812,9 @@ function setOfflineMode(flag, { silent = false } = {}) {
   const changed = state.isOffline !== next;
   state.isOffline = next;
   syncOfflineUI();
+  if (!next && state.view === 'offline') {
+    navigate('home', {}, { replaceState: true });
+  }
   if (!changed || silent) return;
   if (next) {
     const count = offline.listCached().length;
@@ -5093,7 +5164,7 @@ function buildTrackTableHTML(tracks, opts = {}) {
                 <div class="track-title-row">
                   <div class="track-title">${escapeHtml(tr.title)}</div>
                   ${lossless ? `<span class="track-lossless-tag" title="${escapeHtml(String(tr.suffix || 'FLAC').toUpperCase())} 无损">无损</span>` : ''}
-                  ${isCached ? `<span class="track-cached-tag" title="已离线缓存，断网可播">✓</span>` : ''}
+                  ${state.isOffline && isCached ? `<span class="track-cached-tag" title="已离线缓存，断网可播">✓</span>` : ''}
                   ${unavailable ? `<span class="track-offline-tag" title="原音源已移除或离线，收藏与歌单记录已保留，重连同类音源后自动恢复">音源离线</span>` : ''}
                 </div>
                 <div class="track-artist-sub">${artistHtml}</div>
@@ -5267,7 +5338,8 @@ function bindTrackRows(tracks, opts = {}, rootEl = els.viewContainer) {
       syncBatchBar(rootEl);
     });
     row.addEventListener('dblclick', (e) => {
-      if (e.target.closest('button')) return;
+      if (e.target.closest('button, a')) return;
+      window.getSelection?.()?.removeAllRanges?.();
       playTrackFromList(idx);
     });
     row.addEventListener('contextmenu', (e) => {
@@ -5916,6 +5988,11 @@ function bindEvents() {
     if (!els.playerCover.src.endsWith('/icons/icon.svg')) els.playerCover.src = '/icons/icon.svg';
   });
   (els.playerCoverWrap || els.playerCover).addEventListener('click', () => openStage());
+  els.playerTitle?.closest('.player-meta')?.addEventListener('click', (e) => {
+    if (window.innerWidth > 720) return;
+    if (e.target.closest('button, a')) return;
+    openStage();
+  });
   els.playerStarBtn.addEventListener('click', () => {
     const cur = player.currentTrack();
     if (cur) toggleStarTrack(cur.id, cur).catch((err) => showToast(err.message, 'error'));
@@ -6337,6 +6414,9 @@ async function boot() {
   });
   window.addEventListener('beforeunload', () => savePlaybackSession(true));
   window.addEventListener('pagehide', () => savePlaybackSession(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) savePlaybackSession(true);
+  });
   renderConnectPopover();
   syncQualityBadge();
   if ('serviceWorker' in navigator) {

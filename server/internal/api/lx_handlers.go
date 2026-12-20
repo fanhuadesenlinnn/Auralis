@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"openmusic/server/internal/lxsource"
 	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/scanner"
@@ -161,6 +162,17 @@ func (s *Server) handleLXSourceByID(w http.ResponseWriter, r *http.Request, rest
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"script": sc})
+	case "test":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w)
+			return
+		}
+		res, err := s.LX.TestScript(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	case "toggle":
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w)
@@ -198,12 +210,16 @@ func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 	}
 	rawURL, name, ok := s.LX.GetTicket(r.URL.Query().Get("token"))
 	if !ok {
-		http.Error(w, "LX stream token not found or expired", http.StatusNotFound)
+		http.Error(w, "LX 源接口播放令牌已失效或不存在，请重新解析", http.StatusNotFound)
+		return
+	}
+	if err := lxsource.ValidateExternalAudioURL(rawURL); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, rawURL, nil)
 	if err != nil {
-		http.Error(w, err.Error(), 502)
+		http.Error(w, "LX 源接口返回的音频地址无效："+err.Error(), http.StatusBadGateway)
 		return
 	}
 	if rng := r.Header.Get("Range"); rng != "" {
@@ -212,18 +228,18 @@ func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX playback proxy)")
 	resp, err := lxStreamHTTPClient.Do(req)
 	if err != nil {
-		http.Error(w, "在线音源连接失败: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "LX 源接口音频连接失败："+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		http.Error(w, fmt.Sprintf("上游音源拒绝访问或资源已失效（HTTP %d）", resp.StatusCode), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("LX 源接口返回的音频拒绝访问或已失效（HTTP %d）", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
 	finalURL := strings.ToLower(resp.Request.URL.String())
 	upstreamCT := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(finalURL, "music.163.com/404") || strings.HasPrefix(upstreamCT, "text/") || strings.Contains(upstreamCT, "html") || strings.Contains(upstreamCT, "json") {
-		http.Error(w, "上游音源返回了网页或错误内容而非音频流，可能是该源已失效或需要 VIP", http.StatusBadGateway)
+		http.Error(w, "LX 源接口返回了网页或错误内容而非音频流，该音源当前不可用或需要 VIP", http.StatusBadGateway)
 		return
 	}
 	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified"} {
@@ -254,6 +270,12 @@ var lxStreamHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return lxsource.ValidateExternalAudioURL(req.URL.String())
 	},
 }
 
@@ -370,7 +392,11 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		} else {
 			res, err := s.LX.ResolveToken(r.Context(), strings.TrimSpace(body.Token), strings.TrimSpace(body.Quality))
 			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "解析在线音源失败: " + err.Error()})
+				msg := err.Error()
+				if !strings.Contains(msg, "LX 源") {
+					msg = "LX 源接口解析失败：" + msg
+				}
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": msg})
 				return
 			}
 			rawURL = res.URL
@@ -378,7 +404,11 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rawURL == "" {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "未获取到有效音频下载地址"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "LX 源接口未返回有效音频下载地址"})
+		return
+	}
+	if err := lxsource.ValidateExternalAudioURL(rawURL); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -405,18 +435,18 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX library saver)")
 	resp, err := lxStreamHTTPClient.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "下载上游音频失败: " + err.Error()})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "LX 源接口音频下载失败：" + err.Error()})
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("上游音源拒绝访问或已失效（HTTP %d）", resp.StatusCode)})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("LX 源接口返回的音频拒绝访问或已失效（HTTP %d）", resp.StatusCode)})
 		return
 	}
 	finalURL := strings.ToLower(resp.Request.URL.String())
 	upstreamCT := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(finalURL, "music.163.com/404") || strings.HasPrefix(upstreamCT, "text/") || strings.Contains(upstreamCT, "html") || strings.Contains(upstreamCT, "json") {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "上游音源返回了网页或错误数据而非音频文件，已取消保存"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "LX 源接口返回了网页或错误数据而非音频文件，已取消保存"})
 		return
 	}
 

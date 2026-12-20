@@ -98,7 +98,12 @@ func (l *LrcLibScraper) Fetch(ctx context.Context, tr model.Track) (string, stri
 
 // CachePath returns the local lyrics cache file path inside dataDir.
 func CachePath(dataDir, trackID string) string {
-	return filepath.Join(dataDir, "lyrics_cache", trackID+".lrc")
+	safe := strings.NewReplacer("/", "_", "\\", "_", "\x00", "").Replace(strings.TrimSpace(trackID))
+	safe = filepath.Base(safe)
+	if safe == "" || safe == "." || safe == ".." {
+		safe = "unknown"
+	}
+	return filepath.Join(dataDir, "lyrics_cache", safe+".lrc")
 }
 
 // ReadCached reads previously scraped lyrics from <dataDir>/lyrics_cache/<trackID>.lrc.

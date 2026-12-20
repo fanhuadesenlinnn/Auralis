@@ -148,6 +148,7 @@ export const api = {
   lxImportSourceCode: (script) => request('/api/lx/sources', { method: 'POST', body: JSON.stringify({ script }) }),
   lxDeleteSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   lxReloadSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
+  lxTestSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
   lxToggleSource: (id, enabled) => request(`/api/lx/sources/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
   lxSearch: (q, params = {}, signal) => {
     const qs = new URLSearchParams({ q, ...params }).toString();

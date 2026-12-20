@@ -103,17 +103,65 @@ func ReadAudioMetadata(path string) (AudioMeta, bool) {
 	}
 }
 
-// ExtractEmbeddedCover extracts embedded cover art bytes and MIME type from MP3 (APIC),
-// FLAC (PICTURE), or MP4/M4A (covr) files on demand.
+// ExtractEmbeddedCover extracts embedded cover art bytes and MIME type from MP3 (APIC/PIC),
+// FLAC (PICTURE), or MP4/M4A/AAC (covr) files on demand.
 func ExtractEmbeddedCover(path string) ([]byte, string, bool) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".mp3":
-		return extractID3Cover(path)
+		if img, mime, ok := extractID3Cover(path); ok {
+			return img, mime, true
+		}
+		if off, isMP4 := ID3MP4Offset(path); isMP4 {
+			return extractMP4CoverAt(path, off)
+		}
+		return nil, "", false
 	case ".flac":
 		return extractFLACCover(path)
-	case ".m4a", ".mp4":
+	case ".m4a", ".mp4", ".aac":
+		if img, mime, ok := extractMP4Cover(path); ok {
+			return img, mime, true
+		}
+		return extractID3Cover(path)
+	default:
+		if img, mime, ok := extractID3Cover(path); ok {
+			return img, mime, true
+		}
+		if img, mime, ok := extractFLACCover(path); ok {
+			return img, mime, true
+		}
 		return extractMP4Cover(path)
+	}
+}
+
+// ExtractEmbeddedCoverFromBytes extracts embedded cover art from an in-memory prefix
+// buffer (e.g. WebDAV HTTP Range response).
+func ExtractEmbeddedCoverFromBytes(ext string, data []byte) ([]byte, string, bool) {
+	if len(data) < 16 {
+		return nil, "", false
+	}
+	ext = strings.ToLower(ext)
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	switch {
+	case len(data) >= 4 && string(data[:4]) == "fLaC":
+		return extractFLACCoverFromBytes(data)
+	case len(data) >= 10 && string(data[:3]) == "ID3":
+		if img, mime, ok := extractID3CoverFromBytes(data); ok {
+			return img, mime, true
+		}
+		tagSize := int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
+		off := 10 + tagSize
+		if data[5]&0x10 != 0 {
+			off += 10
+		}
+		if off+8 <= len(data) && string(data[off+4:off+8]) == "ftyp" {
+			return extractMP4CoverFromBytes(data[off:])
+		}
+		return nil, "", false
+	case ext == ".m4a" || ext == ".mp4" || ext == ".aac" || (len(data) >= 8 && string(data[4:8]) == "ftyp"):
+		return extractMP4CoverFromBytes(data)
 	default:
 		return nil, "", false
 	}
@@ -183,12 +231,26 @@ func ParseAudioMetaFromBytes(ext string, data []byte, totalSize int64) (AudioMet
 	}
 }
 
+func skipID3ExtendedHeader(buf []byte, ver, flags byte) []byte {
+	if flags&0x40 == 0 || len(buf) < 6 {
+		return buf
+	}
+	extSize := id3FrameSize(buf[:4], ver)
+	if ver == 3 {
+		extSize += 4
+	}
+	if extSize > 0 && extSize < len(buf) {
+		return buf[extSize:]
+	}
+	return buf
+}
+
 func parseID3v2FromBytes(data []byte) (AudioMeta, bool) {
 	if len(data) < 10 || string(data[:3]) != "ID3" {
 		return AudioMeta{}, false
 	}
 	ver := data[3]
-	if ver != 3 && ver != 4 {
+	if ver != 2 && ver != 3 && ver != 4 {
 		return AudioMeta{}, false
 	}
 	tagSize := int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
@@ -199,19 +261,42 @@ func parseID3v2FromBytes(data []byte) (AudioMeta, bool) {
 	if end > len(data) {
 		end = len(data)
 	}
-	return parseID3v2Frames(data[10:end], ver), true
+	frames := skipID3ExtendedHeader(data[10:end], ver, data[5])
+	return parseID3v2Frames(frames, ver), true
 }
 
 func parseID3v2Frames(buf []byte, ver byte) AudioMeta {
 	var out AudioMeta
+	if ver == 2 {
+		pos := 0
+		for pos+6 <= len(buf) {
+			frameID := string(buf[pos : pos+3])
+			if frameID[0] == 0 {
+				break
+			}
+			frameSize := int(buf[pos+3])<<16 | int(buf[pos+4])<<8 | int(buf[pos+5])
+			pos += 6
+			if frameID == "PIC" && frameSize > 6 {
+				out.HasEmbeddedArt = true
+			}
+			if frameSize <= 0 || pos+frameSize > len(buf) {
+				break
+			}
+			pos += frameSize
+		}
+		return out
+	}
 	pos := 0
 	for pos+10 <= len(buf) {
 		frameID := string(buf[pos : pos+4])
 		if frameID[0] == 0 {
 			break
 		}
-		frameSize := id3FrameSize(buf[pos+4:pos+8], ver)
+		frameSize := id3FrameSizeSafe(buf, pos, ver)
 		pos += 10
+		if frameID == "APIC" && frameSize > 16 {
+			out.HasEmbeddedArt = true
+		}
 		if frameSize <= 0 || pos+frameSize > len(buf) {
 			break
 		}
@@ -340,13 +425,59 @@ func extractID3Cover(path string) ([]byte, string, bool) {
 	if !ok {
 		return nil, "", false
 	}
+	return extractID3CoverFromTagBuf(buf, ver)
+}
+
+func extractID3CoverFromBytes(data []byte) ([]byte, string, bool) {
+	if len(data) < 10 || string(data[:3]) != "ID3" {
+		return nil, "", false
+	}
+	ver := data[3]
+	if ver != 2 && ver != 3 && ver != 4 {
+		return nil, "", false
+	}
+	tagSize := int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
+	if tagSize <= 0 {
+		return nil, "", false
+	}
+	end := 10 + tagSize
+	if end > len(data) {
+		end = len(data)
+	}
+	frames := skipID3ExtendedHeader(data[10:end], ver, data[5])
+	return extractID3CoverFromTagBuf(frames, ver)
+}
+
+func extractID3CoverFromTagBuf(buf []byte, ver byte) ([]byte, string, bool) {
+	if ver == 2 {
+		pos := 0
+		for pos+6 <= len(buf) {
+			frameID := string(buf[pos : pos+3])
+			if frameID[0] == 0 {
+				break
+			}
+			frameSize := int(buf[pos+3])<<16 | int(buf[pos+4])<<8 | int(buf[pos+5])
+			pos += 6
+			if frameSize <= 0 || pos+frameSize > len(buf) {
+				break
+			}
+			payload := buf[pos : pos+frameSize]
+			pos += frameSize
+			if frameID == "PIC" {
+				if img, mime, ok := parseID3v22PIC(payload); ok {
+					return img, mime, true
+				}
+			}
+		}
+		return nil, "", false
+	}
 	pos := 0
 	for pos+10 <= len(buf) {
 		frameID := string(buf[pos : pos+4])
 		if frameID[0] == 0 {
 			break
 		}
-		frameSize := id3FrameSize(buf[pos+4:pos+8], ver)
+		frameSize := id3FrameSizeSafe(buf, pos, ver)
 		pos += 10
 		if frameSize <= 0 || pos+frameSize > len(buf) {
 			break
@@ -360,6 +491,36 @@ func extractID3Cover(path string) ([]byte, string, bool) {
 		}
 	}
 	return nil, "", false
+}
+
+func parseID3v22PIC(payload []byte) ([]byte, string, bool) {
+	if len(payload) < 8 {
+		return nil, "", false
+	}
+	enc := payload[0]
+	fmtStr := strings.ToUpper(strings.TrimSpace(string(payload[1:4])))
+	mime := "image/jpeg"
+	if fmtStr == "PNG" {
+		mime = "image/png"
+	}
+	afterType := payload[5:]
+	var imgData []byte
+	if enc == 1 || enc == 2 {
+		for i := 0; i+1 < len(afterType); i += 2 {
+			if afterType[i] == 0 && afterType[i+1] == 0 {
+				imgData = afterType[i+2:]
+				break
+			}
+		}
+	} else {
+		if descEnd := bytes.IndexByte(afterType, 0); descEnd >= 0 && descEnd+1 < len(afterType) {
+			imgData = afterType[descEnd+1:]
+		}
+	}
+	if len(imgData) < 16 {
+		return nil, "", false
+	}
+	return imgData, mime, true
 }
 
 func readID3v2TagBytes(path string, maxBytes int) ([]byte, byte, bool) {
@@ -377,7 +538,7 @@ func readID3v2TagBytes(path string, maxBytes int) ([]byte, byte, bool) {
 		return nil, 0, false
 	}
 	ver := hdr[3]
-	if ver != 3 && ver != 4 {
+	if ver != 2 && ver != 3 && ver != 4 {
 		return nil, 0, false
 	}
 	tagSize := int(hdr[6]&0x7f)<<21 | int(hdr[7]&0x7f)<<14 | int(hdr[8]&0x7f)<<7 | int(hdr[9]&0x7f)
@@ -389,7 +550,7 @@ func readID3v2TagBytes(path string, maxBytes int) ([]byte, byte, bool) {
 	}
 	buf := make([]byte, tagSize)
 	n, _ := io.ReadFull(f, buf)
-	return buf[:n], ver, true
+	return skipID3ExtendedHeader(buf[:n], ver, hdr[5]), ver, true
 }
 
 func id3FrameSize(b []byte, ver byte) int {
@@ -397,6 +558,18 @@ func id3FrameSize(b []byte, ver byte) int {
 		return int(b[0]&0x7f)<<21 | int(b[1]&0x7f)<<14 | int(b[2]&0x7f)<<7 | int(b[3]&0x7f)
 	}
 	return int(binary.BigEndian.Uint32(b))
+}
+
+func id3FrameSizeSafe(buf []byte, pos int, ver byte) int {
+	size := id3FrameSize(buf[pos+4:pos+8], ver)
+	if ver == 4 {
+		// Some taggers mistakenly write big-endian sizes in ID3v2.4 frames.
+		rawBE := int(binary.BigEndian.Uint32(buf[pos+4 : pos+8]))
+		if rawBE != size && (size <= 0 || pos+10+size > len(buf)) && rawBE > 0 && pos+10+rawBE <= len(buf) {
+			return rawBE
+		}
+	}
+	return size
 }
 
 func decodeID3TXXX(payload []byte) (string, string) {
@@ -564,6 +737,32 @@ func extractFLACCover(path string) ([]byte, string, bool) {
 	return nil, "", false
 }
 
+func extractFLACCoverFromBytes(data []byte) ([]byte, string, bool) {
+	if len(data) < 8 || string(data[:4]) != "fLaC" {
+		return nil, "", false
+	}
+	pos := 4
+	for pos+4 <= len(data) {
+		isLast := (data[pos] & 0x80) != 0
+		blockType := data[pos] & 0x7f
+		blockLen := int(data[pos+1])<<16 | int(data[pos+2])<<8 | int(data[pos+3])
+		pos += 4
+		if blockLen < 0 || pos+blockLen > len(data) {
+			break
+		}
+		if blockType == 6 && blockLen > 32 {
+			if img, mime, ok := parseFLACPictureBlock(data[pos : pos+blockLen]); ok {
+				return img, mime, true
+			}
+		}
+		pos += blockLen
+		if isLast {
+			break
+		}
+	}
+	return nil, "", false
+}
+
 func parseVorbisComments(buf []byte, out *AudioMeta) {
 	if len(buf) < 8 {
 		return
@@ -678,18 +877,35 @@ func readMP4MetaAt(path string, start int64) (AudioMeta, bool) {
 }
 
 func extractMP4Cover(path string) ([]byte, string, bool) {
+	return extractMP4CoverAt(path, 0)
+}
+
+func extractMP4CoverAt(path string, start int64) ([]byte, string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, "", false
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil {
+	if err != nil || start >= fi.Size() {
 		return nil, "", false
 	}
 	var img []byte
 	var mime string
-	parseMP4Container(f, 0, fi.Size(), nil, &img, &mime)
+	parseMP4Container(f, start, fi.Size(), nil, &img, &mime)
+	if len(img) > 0 {
+		return img, mime, true
+	}
+	return nil, "", false
+}
+
+func extractMP4CoverFromBytes(data []byte) ([]byte, string, bool) {
+	if len(data) < 16 {
+		return nil, "", false
+	}
+	var img []byte
+	var mime string
+	parseMP4ContainerAt(bytes.NewReader(data), 0, int64(len(data)), nil, &img, &mime)
 	if len(img) > 0 {
 		return img, mime, true
 	}

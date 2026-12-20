@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -174,6 +176,43 @@ func isDesktopAppOrigin(origin string) bool {
 	return o == "tauri://localhost" || o == "http://tauri.localhost" || o == "https://tauri.localhost"
 }
 
+func matchOriginPattern(pattern, origin string) bool {
+	if strings.EqualFold(pattern, origin) {
+		return true
+	}
+	if !strings.Contains(pattern, "*.") {
+		return false
+	}
+	origURL, err := url.Parse(origin)
+	if err != nil || origURL.Hostname() == "" {
+		return false
+	}
+	patScheme := ""
+	patHost := pattern
+	if idx := strings.Index(pattern, "://"); idx >= 0 {
+		patScheme = strings.ToLower(pattern[:idx])
+		patHost = pattern[idx+3:]
+	}
+	if patScheme != "" && !strings.EqualFold(patScheme, origURL.Scheme) {
+		return false
+	}
+	patHost = strings.TrimRight(patHost, "/")
+	patPort := ""
+	if h, p, err := net.SplitHostPort(patHost); err == nil {
+		patHost = h
+		patPort = p
+	}
+	if patPort != "" && origURL.Port() != patPort {
+		return false
+	}
+	if !strings.HasPrefix(patHost, "*.") {
+		return false
+	}
+	suffix := strings.ToLower(patHost[1:]) // includes leading dot, e.g. ".heiyu.space"
+	origHost := strings.ToLower(origURL.Hostname())
+	return len(origHost) > len(suffix) && strings.HasSuffix(origHost, suffix)
+}
+
 func matchAllowedOrigin(allowed, reqOrigin string) (string, bool) {
 	a := strings.TrimSpace(allowed)
 	if a == "" || a == "*" {
@@ -188,7 +227,7 @@ func matchAllowedOrigin(allowed, reqOrigin string) (string, bool) {
 	}
 	for _, candidate := range strings.Split(a, ",") {
 		c := strings.TrimRight(strings.TrimSpace(candidate), "/")
-		if c != "" && strings.EqualFold(c, cleanReq) {
+		if c != "" && matchOriginPattern(c, cleanReq) {
 			return reqOrigin, true
 		}
 	}

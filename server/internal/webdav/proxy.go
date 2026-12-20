@@ -477,6 +477,36 @@ func (c *Client) FetchHeadMeta(ctx context.Context, targetURL string, src model.
 	return scanner.ParseAudioMetaFromBytes(ext, data, totalSize)
 }
 
+const maxWebDAVCoverBytes = 4 * 1024 * 1024
+
+// FetchEmbeddedCover fetches up to 4 MiB of a WebDAV audio file via HTTP Range
+// and extracts embedded cover art (APIC/PIC/PICTURE/covr).
+func (c *Client) FetchEmbeddedCover(ctx context.Context, targetURL string, src model.Source, ext string) ([]byte, string, bool) {
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, "", false
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxWebDAVCoverBytes-1))
+	if src.Username != "" || src.Password != "" {
+		req.SetBasicAuth(src.Username, src.Password)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return nil, "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxWebDAVCoverBytes))
+	if err != nil && len(data) == 0 {
+		return nil, "", false
+	}
+	return scanner.ExtractEmbeddedCoverFromBytes(ext, data)
+}
+
 // ListSubDirs returns sorted immediate non-hidden subdirectory names under src.URL.
 func (c *Client) ListSubDirs(ctx context.Context, src model.Source) ([]string, error) {
 	if err := ValidateURL(src.URL); err != nil {

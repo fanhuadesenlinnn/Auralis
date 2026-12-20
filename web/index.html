@@ -26,7 +26,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=27" />
+  <link rel="stylesheet" href="/styles.css?v=30" />
 </head>
 <body>
   <div class="ambient-aurora" aria-hidden="true"></div>
@@ -74,7 +74,7 @@
           <svg viewBox="0 0 24 24" class="icon"><path fill="currentColor" d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
           <span>歌曲</span>
         </button>
-        <button class="nav-item" data-view="offline" title="离线曲库">
+        <button id="offlineNavItem" class="nav-item hidden" data-view="offline" title="离线曲库">
           <svg viewBox="0 0 24 24" class="icon"><path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
           <span>离线曲库</span>
           <span id="offlineNavBadge" class="nav-badge hidden">0</span>
@@ -415,7 +415,7 @@
     </div>
   </div>
 
-  <audio id="audioEl" preload="metadata"></audio>
-  <script type="module" src="/js/app.js?v=27"></script>
+  <audio id="audioEl" preload="auto" playsinline webkit-playsinline x-webkit-airplay="allow"></audio>
+  <script type="module" src="/js/app.js?v=30"></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/rand"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,15 +39,17 @@ const ctxUserKey ctxKey = "openmusic_user"
 
 // Server exposes REST API endpoints, WebSocket Connect, and static Web UI.
 type Server struct {
-	Cfg      config.Config
-	Store    store.Store
-	WebDAV   *webdav.Client
-	Scraper  lyrics.Scraper
-	Hub      *connect.Hub
-	LX       *lxsource.Manager
-	Sessions *auth.SessionManager
-	scanMu   sync.Mutex
-	scanning bool
+	Cfg        config.Config
+	Store      store.Store
+	WebDAV     *webdav.Client
+	Scraper    lyrics.Scraper
+	Hub        *connect.Hub
+	LX         *lxsource.Manager
+	Sessions   *auth.SessionManager
+	scanMu     sync.Mutex
+	scanning   bool
+	loginMu    sync.Mutex
+	loginFails map[string][]time.Time
 }
 
 // NewServer creates an API server instance.
@@ -62,13 +65,14 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		ttl = 30 * 24 * time.Hour
 	}
 	return &Server{
-		Cfg:      cfg,
-		Store:    st,
-		WebDAV:   dav,
-		Scraper:  scr,
-		Hub:      hub,
-		LX:       lxsource.NewManager(cfg.DataDir),
-		Sessions: auth.NewSessionManager(cfg.DataDir, cfg.AuthSecret, ttl),
+		Cfg:        cfg,
+		Store:      st,
+		WebDAV:     dav,
+		Scraper:    scr,
+		Hub:        hub,
+		LX:         lxsource.NewManager(cfg.DataDir),
+		Sessions:   auth.NewSessionManager(cfg.DataDir, cfg.AuthSecret, ttl),
+		loginFails: make(map[string][]time.Time),
 	}
 }
 
@@ -177,9 +181,98 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const (
+	loginMaxFails   = 10
+	loginFailWindow = 5 * time.Minute
+)
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if idx := strings.IndexByte(xff, ','); idx >= 0 {
+			xff = xff[:idx]
+		}
+		if ip := strings.TrimSpace(xff); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func (s *Server) isLoginRateLimited(ip string, now time.Time) bool {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		return false
+	}
+	cutoff := now.Add(-loginFailWindow)
+	raw := s.loginFails[ip]
+	kept := raw[:0]
+	for _, ts := range raw {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.loginFails, ip)
+		return false
+	}
+	s.loginFails[ip] = kept
+	return len(kept) >= loginMaxFails
+}
+
+func (s *Server) recordLoginFail(ip string, now time.Time) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFails == nil {
+		s.loginFails = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-loginFailWindow)
+	if len(s.loginFails) > 4096 {
+		for k, list := range s.loginFails {
+			valid := list[:0]
+			for _, ts := range list {
+				if ts.After(cutoff) {
+					valid = append(valid, ts)
+				}
+			}
+			if len(valid) == 0 {
+				delete(s.loginFails, k)
+			} else {
+				s.loginFails[k] = valid
+			}
+		}
+	}
+	raw := s.loginFails[ip]
+	kept := raw[:0]
+	for _, ts := range raw {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	s.loginFails[ip] = append(kept, now)
+}
+
+func (s *Server) clearLoginFail(ip string) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	delete(s.loginFails, ip)
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ip := clientIP(r)
+	now := time.Now()
+	if s.isLoginRateLimited(ip, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录尝试过于频繁，请 5 分钟后再试"})
 		return
 	}
 	var body struct {
@@ -193,9 +286,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(body.Username)
 	u, found := s.LookupUser(username)
 	if !found || subtle.ConstantTimeCompare([]byte(body.Password), []byte(u.Password)) != 1 {
+		s.recordLoginFail(ip, now)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
+	s.clearLoginFail(ip)
 	token, exp := s.Sessions.Sign(u.Username, u.Role, u.Password)
 	s.Sessions.SetCookie(w, r, token, exp)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -463,68 +558,104 @@ func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	var tr model.Track
-	found := false
+	const maxCoverCandidates = 6
+	var candidates []model.Track
+	seen := make(map[string]bool, maxCoverCandidates)
+	appendCandidates := func(tracks []model.Track) {
+		for _, c := range tracks {
+			if len(candidates) >= maxCoverCandidates {
+				return
+			}
+			if c.HasCover && !seen[c.ID] {
+				seen[c.ID] = true
+				candidates = append(candidates, c)
+			}
+		}
+		for _, c := range tracks {
+			if len(candidates) >= maxCoverCandidates {
+				return
+			}
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				candidates = append(candidates, c)
+			}
+		}
+	}
+
 	if strings.HasPrefix(id, "al-") {
 		if _, tracks, err := s.Store.GetAlbum(id); err == nil && len(tracks) > 0 {
-			tr = tracks[0]
-			for _, candidate := range tracks {
-				if candidate.HasCover {
-					tr = candidate
-					break
-				}
-			}
-			found = true
+			appendCandidates(tracks)
 		}
 	} else if strings.HasPrefix(id, "ar-") {
 		if _, _, tracks, err := s.Store.GetArtist(id); err == nil && len(tracks) > 0 {
-			tr = tracks[0]
-			for _, candidate := range tracks {
-				if candidate.HasCover {
-					tr = candidate
-					break
-				}
-			}
-			found = true
+			appendCandidates(tracks)
 		}
 	} else if got, err := s.Store.GetTrack(id); err == nil {
-		tr = got
-		found = true
+		seen[got.ID] = true
+		candidates = append(candidates, got)
+		if got.AlbumID != "" {
+			if _, tracks, err := s.Store.GetAlbum(got.AlbumID); err == nil && len(tracks) > 0 {
+				appendCandidates(tracks)
+			}
+		}
 	}
 
-	if !found {
+	if len(candidates) == 0 {
 		s.writePlaceholderCover(w, "Auralis", "")
 		return
 	}
 
-	// 1. Sidecar cover file (local or WebDAV)
-	if tr.CoverPath != "" {
-		if tr.SourceType == model.SourceWebDAV {
-			if src, err := s.Store.GetSource(tr.SourceID); err == nil {
-				ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(tr.CoverPath)))
-				if err := s.WebDAV.Stream(w, r, tr.CoverPath, src, ct); err == nil {
-					return
+	serveTrackCover := func(target model.Track) bool {
+		// 1. Sidecar cover file (local or WebDAV)
+		if target.CoverPath != "" {
+			if target.SourceType == model.SourceWebDAV {
+				if src, err := s.Store.GetSource(target.SourceID); err == nil {
+					ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(target.CoverPath)))
+					w.Header().Set("Cache-Control", "private, max-age=86400")
+					if err := s.WebDAV.Stream(w, r, target.CoverPath, src, ct); err == nil {
+						return true
+					}
+				}
+			} else if info, err := os.Stat(target.CoverPath); err == nil && !info.IsDir() {
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+				http.ServeFile(w, r, target.CoverPath)
+				return true
+			}
+		}
+
+		// 2. Embedded cover art inside local audio file (always attempt even if stale scan missed flag)
+		if target.SourceType == model.SourceLocal && target.Location != "" {
+			if imgData, mimeType, ok := scanner.ExtractEmbeddedCover(target.Location); ok {
+				w.Header().Set("Content-Type", mimeType)
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(imgData)
+				return true
+			}
+		}
+
+		// 3. Embedded cover art inside WebDAV audio file via HTTP Range
+		if target.SourceType == model.SourceWebDAV && target.Location != "" {
+			if src, err := s.Store.GetSource(target.SourceID); err == nil {
+				if imgData, mimeType, ok := s.WebDAV.FetchEmbeddedCover(r.Context(), target.Location, src, filepath.Ext(target.Location)); ok {
+					w.Header().Set("Content-Type", mimeType)
+					w.Header().Set("Cache-Control", "private, max-age=86400")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData)
+					return true
 				}
 			}
-		} else if info, err := os.Stat(tr.CoverPath); err == nil && !info.IsDir() {
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-			http.ServeFile(w, r, tr.CoverPath)
+		}
+		return false
+	}
+
+	for _, cand := range candidates {
+		if serveTrackCover(cand) {
 			return
 		}
 	}
 
-	// 2. Embedded cover art inside local audio file (MP3 APIC / FLAC PICTURE / MP4 covr)
-	if tr.SourceType == model.SourceLocal && tr.EmbeddedCover {
-		if imgData, mimeType, ok := scanner.ExtractEmbeddedCover(tr.Location); ok {
-			w.Header().Set("Content-Type", mimeType)
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(imgData)
-			return
-		}
-	}
-
-	s.writePlaceholderCover(w, tr.Album, tr.Artist)
+	s.writePlaceholderCover(w, candidates[0].Album, candidates[0].Artist)
 }
 
 // ResolveLyrics resolves lyrics for a track from sidecar file -> local cache -> optional online scraper.
@@ -603,7 +734,7 @@ func (s *Server) writePlaceholderCover(w http.ResponseWriter, title, subtitle st
 </svg>`, hue, hue2, html.EscapeString(initials), html.EscapeString(truncateRunes(title, 20)), html.EscapeString(truncateRunes(subtitle, 24)))
 
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, svg)
 }
@@ -1305,12 +1436,23 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 			return
 		}
-		if strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Password) == "" {
+		uname := strings.TrimSpace(req.Username)
+		if uname == "" || strings.TrimSpace(req.Password) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password are required"})
 			return
 		}
+		if len(uname) > 64 || strings.ContainsAny(uname, "|/\\ \t\r\n") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "用户名长度不能超过 64 且不能包含空格、斜杠、竖线或控制字符"})
+			return
+		}
+		for _, r := range uname {
+			if r < 32 || r == 127 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "用户名不能包含控制字符"})
+				return
+			}
+		}
 		saved, err := s.Store.SaveUser(model.User{
-			Username: req.Username,
+			Username: uname,
 			Password: req.Password,
 			Role:     req.Role,
 		})

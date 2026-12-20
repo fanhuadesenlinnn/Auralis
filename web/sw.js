@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v27';
+const SHELL_CACHE = 'auralis-shell-v30';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 
 const SHELL_ASSETS = [
@@ -42,14 +42,31 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET') return;
 
-  // Offline-cached audio & cover fallback (also falls back to ignoreSearch so quality params won't break offline playback)
-  if (url.pathname.startsWith('/api/stream/') || url.pathname.startsWith('/api/cover/')) {
+  // Offline-cached audio fallback (also falls back to ignoreSearch so quality params won't break offline playback)
+  if (url.pathname.startsWith('/api/stream/')) {
     event.respondWith(
       caches.open(OFFLINE_CACHE).then((cache) =>
         cache
           .match(event.request)
           .then((cached) => cached || cache.match(event.request, { ignoreSearch: true }))
           .then((cached) => cached || fetch(event.request))
+      )
+    );
+    return;
+  }
+
+  // Cover images: prefer real cached cover when offline, never pin an SVG placeholder over live cover
+  if (url.pathname.startsWith('/api/cover/')) {
+    event.respondWith(
+      caches.open(OFFLINE_CACHE).then((cache) =>
+        cache
+          .match(event.request)
+          .then((cached) => cached || cache.match(event.request, { ignoreSearch: true }))
+          .then((cached) => {
+            const ct = cached ? (cached.headers.get('content-type') || '').toLowerCase() : '';
+            if (cached && !ct.includes('svg')) return cached;
+            return fetch(event.request).catch(() => cached || new Response('', { status: 503 }));
+          })
       )
     );
     return;
@@ -63,6 +80,7 @@ self.addEventListener('fetch', (event) => {
           cache
             .match(event.request)
             .then((cached) => cached || cache.match(event.request, { ignoreSearch: true }))
+            .then((cached) => cached || new Response('', { status: 503 }))
         )
       )
     );
@@ -85,8 +103,10 @@ self.addEventListener('fetch', (event) => {
       .catch(() =>
         caches.match(event.request).then((cached) => {
           if (cached) return cached;
-          if (event.request.mode === 'navigate') return caches.match('/index.html');
-          return undefined;
+          if (event.request.mode === 'navigate') {
+            return caches.match('/index.html').then((idx) => idx || new Response('', { status: 503 }));
+          }
+          return new Response('', { status: 503 });
         })
       )
   );

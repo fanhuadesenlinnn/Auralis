@@ -1,5 +1,5 @@
-import { api } from './api.js';
-import { normalizeQualityId } from './quality.js';
+import { api } from './api.js?v=30';
+import { normalizeQualityId } from './quality.js?v=30';
 
 /**
  * Audio playback controller with:
@@ -45,14 +45,23 @@ export class Player {
     this.deckBlobUrls = [null, null];
     this._restoringSession = false;
 
-    // Web Audio API graph for ReplayGain (initialized lazily on user gesture)
+    // Web Audio API graph for ReplayGain (desktop-only, lazily attached when needed so
+    // mobile & background playback stay on native <audio> without AudioContext suspension)
     this.audioCtx = null;
     this.gainNodes = [null, null];
+    this.isMobile = this.detectMobileBrowser();
+    this._lastPosSyncTs = 0;
+    this._pendingRestorePos = 0;
+    this._isBuffering = false;
 
     this.decks.forEach((el, idx) => {
       el.volume = this.volume;
       el.muted = this.muted;
-      el.crossOrigin = 'anonymous';
+      el.preload = 'auto';
+      el.playsInline = true;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
+      el.setAttribute('x-webkit-airplay', 'allow');
       el.addEventListener('timeupdate', () => {
         if (idx !== this.activeDeckIdx) return;
         this.handleTimeUpdate(el);
@@ -60,18 +69,68 @@ export class Player {
       el.addEventListener('loadedmetadata', () => {
         if (idx !== this.activeDeckIdx) return;
         this._restoringSession = false;
+        this.applyPendingRestoreSeek(el, false);
+        const reportTime = this._pendingRestorePos > 0 && (el.currentTime || 0) < 0.5
+          ? Math.min(this._pendingRestorePos, el.duration || this._pendingRestorePos)
+          : el.currentTime;
+        this.cb.onTimeUpdate?.(reportTime, el.duration);
+        this.emitBufferUpdate(el);
+        this.updatePositionState(el, true);
+      });
+      el.addEventListener('loadeddata', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.applyPendingRestoreSeek(el, false);
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('progress', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('waiting', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._isBuffering = true;
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('stalled', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._isBuffering = !el.paused;
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('canplay', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._isBuffering = false;
+        this.applyPendingRestoreSeek(el, true);
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('playing', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._isBuffering = false;
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('seeked', () => {
+        if (idx !== this.activeDeckIdx) return;
         this.cb.onTimeUpdate?.(el.currentTime, el.duration);
+        this.emitBufferUpdate(el);
+        this.updatePositionState(el, true);
       });
       el.addEventListener('play', () => {
         if (idx !== this.activeDeckIdx) return;
+        this.applyPendingRestoreSeek(el, true);
+        this.setMediaPlaybackState('playing');
+        this.updatePositionState(el, true);
         this.cb.onStateChange?.(true);
       });
       el.addEventListener('pause', () => {
         if (idx !== this.activeDeckIdx) return;
+        this._isBuffering = false;
+        this.emitBufferUpdate(el);
+        this.setMediaPlaybackState('paused');
+        this.updatePositionState(el, true);
         this.cb.onStateChange?.(false);
       });
       el.addEventListener('ended', () => {
         if (idx !== this.activeDeckIdx) return;
+        this._isBuffering = false;
         this.handleEnded();
       });
       el.addEventListener('error', () => {
@@ -88,7 +147,7 @@ export class Player {
         }
         const cur = this.currentTrack();
         if (cur && cur.sourceType === 'lx') {
-          this.cb.onError?.('在线音源音频流无法播放（链接已失效或受平台/VIP 限制），请尝试其他平台结果或切换 LX 源');
+          this.cb.onError?.('LX 源接口返回的音频流无法播放（链接已失效、受平台/VIP 限制或源站不可用），请尝试其他平台结果或切换 LX 源');
         } else {
           this.cb.onError?.('音频加载失败，请检查文件或 WebDAV 连通性');
         }
@@ -96,11 +155,34 @@ export class Player {
     });
 
     this.bindMediaSession();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        if (this.audioCtx && this.audioCtx.state === 'suspended' && this.audio && !this.audio.paused) {
+          this.audioCtx.resume().catch(() => {});
+        }
+        if (this.currentTrack()) {
+          this.setMediaPlaybackState(this.audio.paused ? 'paused' : 'playing');
+          this.updatePositionState(this.audio, true);
+        }
+      });
+    }
+  }
+
+  detectMobileBrowser() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    if (/Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua)) return true;
+    return Boolean(navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua));
   }
 
   createSecondaryAudio() {
     const el = document.createElement('audio');
     el.preload = 'auto';
+    el.playsInline = true;
+    el.setAttribute('playsinline', '');
+    el.setAttribute('webkit-playsinline', '');
+    el.setAttribute('x-webkit-airplay', 'allow');
     el.style.display = 'none';
     document.body.appendChild(el);
     return el;
@@ -174,11 +256,18 @@ export class Player {
     this.applyReplayGain(this.activeDeckIdx, this.currentTrack());
   }
 
-  ensureAudioGraph() {
-    if (this.audioCtx || typeof AudioContext === 'undefined') return;
+  ensureAudioGraph(track = null) {
+    // Never bind Web Audio MediaElementSource on mobile browsers: iOS/Android suspend
+    // AudioContext in background/lock-screen, which silently kills audio playback.
+    if (this.isMobile || this.audioCtx || typeof AudioContext === 'undefined') return;
+    if (this.replayGainMode === 'off') return;
+    if (!track || track.sourceType === 'lx') return;
+    const hasRg = Number(track.replayGainTrack || 0) !== 0 || Number(track.replayGainAlbum || 0) !== 0;
+    if (!hasRg) return;
     try {
       this.audioCtx = new AudioContext();
       this.decks.forEach((el, idx) => {
+        el.crossOrigin = 'anonymous';
         const src = this.audioCtx.createMediaElementSource(el);
         const gain = this.audioCtx.createGain();
         src.connect(gain);
@@ -316,6 +405,47 @@ export class Player {
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
 
+  getBufferedRatio(el = this.audio) {
+    if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return 0;
+    try {
+      const b = el.buffered;
+      if (!b || b.length === 0) return 0;
+      const cur = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      let end = 0;
+      for (let i = 0; i < b.length; i += 1) {
+        const s = b.start(i);
+        const e = b.end(i);
+        if (cur >= s - 1 && cur <= e + 1) {
+          end = Math.max(end, e);
+        }
+      }
+      if (end <= 0) {
+        end = b.end(b.length - 1);
+      }
+      return Math.max(0, Math.min(1, end / el.duration));
+    } catch {
+      return 0;
+    }
+  }
+
+  emitBufferUpdate(el = this.audio) {
+    this.cb.onBufferUpdate?.(this.getBufferedRatio(el), Boolean(this._isBuffering));
+  }
+
+  applyPendingRestoreSeek(el, clearAfter = false) {
+    if (!el || !this._pendingRestorePos || this._pendingRestorePos <= 0) return;
+    if (!Number.isFinite(el.duration) || el.duration <= 0) return;
+    const target = Math.max(0, Math.min(this._pendingRestorePos, Math.max(0, el.duration - 0.5)));
+    try {
+      if (Math.abs((el.currentTime || 0) - target) > 0.75) {
+        el.currentTime = target;
+      }
+    } catch {}
+    if (clearAfter || Math.abs((el.currentTime || 0) - target) <= 1.5) {
+      this._pendingRestorePos = 0;
+    }
+  }
+
   async restoreSession(tracks, startIndex = 0, positionSec = 0) {
     if (!tracks || !tracks.length) return;
     this.crossfading = false;
@@ -324,30 +454,33 @@ export class Player {
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     const track = this.queue[this.currentIndex];
     this._restoringSession = true;
+    const targetPos = Math.max(0, Number(positionSec) || 0);
+    this._pendingRestorePos = targetPos;
     let url;
     try {
       url = await this.resolveUrl(track);
     } catch {
       this._restoringSession = false;
+      this._pendingRestorePos = 0;
       this.queue = [];
       this.currentIndex = -1;
       this.cb.onRestoreError?.();
       return;
     }
+    this.audio.preload = 'auto';
     this.setDeckUrl(this.activeDeckIdx, url);
     this.audio.volume = this.muted ? 0 : this.volume;
     this.applyReplayGain(this.activeDeckIdx, track);
-    if (positionSec > 0) {
-      const seekOnce = () => {
-        this.seekSeconds(positionSec);
-        this.audio.removeEventListener('loadedmetadata', seekOnce);
-      };
-      this.audio.addEventListener('loadedmetadata', seekOnce);
-    }
     this.audio.load();
+    if (this.audio.readyState >= 1) {
+      this.applyPendingRestoreSeek(this.audio, false);
+    }
     this.updateMediaSession(track);
     this.cb.onTrackChange?.(track, this.currentIndex);
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
+    if (targetPos > 0 && Number.isFinite(track.duration) && track.duration > 0) {
+      this.cb.onTimeUpdate?.(Math.min(targetPos, track.duration), track.duration);
+    }
   }
 
   async resolveUrl(track) {
@@ -393,7 +526,8 @@ export class Player {
   async loadAndPlay(track, usePreloadedStandby = false) {
     if (!track) return;
     this._restoringSession = false;
-    this.ensureAudioGraph();
+    this._pendingRestorePos = 0;
+    this.ensureAudioGraph(track);
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
     }
@@ -440,6 +574,7 @@ export class Player {
     const cur = el.currentTime;
     const dur = el.duration;
     this.cb.onTimeUpdate?.(cur, dur);
+    this.emitBufferUpdate(el);
 
     const track = this.currentTrack();
     if (!track) return;
@@ -459,13 +594,16 @@ export class Player {
       }
     }
 
-    // Preload next track 15s before end
-    if (Number.isFinite(dur) && dur > 15 && dur - cur <= 15) {
+    this.updatePositionState(el, false);
+
+    // Eagerly preload next track 30s before end (or at 50% for short tracks)
+    if (Number.isFinite(dur) && dur > 5 && (dur - cur <= 30 || cur >= dur * 0.5)) {
       this.preloadNext();
     }
 
-    // Crossfade trigger when enabled
-    if (this.crossfadeSec > 0 && !this.crossfading && Number.isFinite(dur) && dur > this.crossfadeSec + 2) {
+    // Crossfade trigger when enabled (skip while tab is hidden so background timer throttling never stalls track switch)
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (!isHidden && this.crossfadeSec > 0 && !this.crossfading && Number.isFinite(dur) && dur > this.crossfadeSec + 2) {
       const remaining = dur - cur;
       const nextIdx = this.peekNextIndex();
       if (remaining <= this.crossfadeSec && nextIdx >= 0 && nextIdx !== this.currentIndex && this.preloadedTrackId === this.queue[nextIdx].id) {
@@ -526,11 +664,13 @@ export class Player {
   }
 
   seekRatio(ratio) {
+    this._pendingRestorePos = 0;
     if (!Number.isFinite(this.audio.duration) || this.audio.duration <= 0) return;
     this.audio.currentTime = Math.max(0, Math.min(1, ratio)) * this.audio.duration;
   }
 
   seekSeconds(sec) {
+    this._pendingRestorePos = 0;
     if (!Number.isFinite(this.audio.duration)) return;
     this.audio.currentTime = Math.max(0, Math.min(this.audio.duration, sec));
   }
@@ -673,25 +813,81 @@ export class Player {
   bindMediaSession() {
     if (!('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
-    ms.setActionHandler('play', () => this.audio.play().catch(() => {}));
-    ms.setActionHandler('pause', () => this.audio.pause());
-    ms.setActionHandler('previoustrack', () => this.prev());
-    ms.setActionHandler('nexttrack', () => this.next());
-    ms.setActionHandler('seekto', (details) => {
-      if (details.seekTime != null) this.seekSeconds(details.seekTime);
+    const safeSet = (action, handler) => {
+      try { ms.setActionHandler(action, handler); } catch {}
+    };
+    safeSet('play', () => {
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume().catch(() => {});
+      }
+      this.audio.play().catch(() => {});
+    });
+    safeSet('pause', () => this.audio.pause());
+    safeSet('stop', () => {
+      this.audio.pause();
+      this.seekSeconds(0);
+      this.setMediaPlaybackState('none');
+    });
+    safeSet('previoustrack', () => this.prev());
+    safeSet('nexttrack', () => this.next());
+    safeSet('seekto', (details) => {
+      if (details?.seekTime != null) {
+        this.seekSeconds(details.seekTime);
+        this.updatePositionState(this.audio, true);
+      }
+    });
+    safeSet('seekbackward', (details) => {
+      const offset = Number(details?.seekOffset) || 10;
+      this.seekSeconds(Math.max(0, (this.audio.currentTime || 0) - offset));
+      this.updatePositionState(this.audio, true);
+    });
+    safeSet('seekforward', (details) => {
+      const offset = Number(details?.seekOffset) || 10;
+      const dur = Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
+      this.seekSeconds(Math.min(dur || (this.audio.currentTime || 0) + offset, (this.audio.currentTime || 0) + offset));
+      this.updatePositionState(this.audio, true);
     });
   }
 
-  updateMediaSession(track) {
+  setMediaPlaybackState(state) {
     if (!('mediaSession' in navigator)) return;
-    const coverSrc = track.cover || api.coverUrl(track.id);
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: track.title,
-      artist: track.artist,
-      album: track.album,
-      artwork: [
-        { src: coverSrc, sizes: '400x400' },
-      ],
-    });
+    try { navigator.mediaSession.playbackState = state; } catch {}
+  }
+
+  updatePositionState(el, force = false) {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
+    const now = Date.now();
+    if (!force && now - this._lastPosSyncTs < 1000) return;
+    this._lastPosSyncTs = now;
+    const position = Math.max(0, Math.min(el.duration, Number.isFinite(el.currentTime) ? el.currentTime : 0));
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: el.duration,
+        playbackRate: el.playbackRate || 1,
+        position,
+      });
+    } catch {}
+  }
+
+  updateMediaSession(track) {
+    if (!('mediaSession' in navigator) || !track) return;
+    const rawCover = track.cover || api.coverUrl(track.id);
+    let coverSrc = rawCover;
+    try {
+      coverSrc = new URL(rawCover, window.location.href).href;
+    } catch {}
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || '',
+        artist: track.artist || '',
+        album: track.album || '',
+        artwork: coverSrc ? [
+          { src: coverSrc, sizes: '256x256' },
+          { src: coverSrc, sizes: '512x512' },
+        ] : [],
+      });
+    } catch {}
+    this.updatePositionState(this.audio, true);
   }
 }

@@ -1,5 +1,5 @@
-import { api } from './api.js';
-import { toLocalStreamQuality } from './quality.js';
+import { api } from './api.js?v=30';
+import { toLocalStreamQuality } from './quality.js?v=30';
 
 const OFFLINE_CACHE_NAME = 'openmusic-offline-v1';
 const META_KEY = 'openmusic_offline_tracks_v1';

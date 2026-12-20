@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -113,13 +114,58 @@ func (h *Hub) isOriginAllowed(origin string) bool {
 		return true
 	}
 	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+	if isTauriDesktopOrigin(origin) {
+		return true
+	}
 	for _, candidate := range strings.Split(allowed, ",") {
 		c := strings.TrimRight(strings.TrimSpace(candidate), "/")
-		if c != "" && strings.EqualFold(c, origin) {
+		if c != "" && matchOriginPattern(c, origin) {
 			return true
 		}
 	}
 	return false
+}
+
+func isTauriDesktopOrigin(origin string) bool {
+	low := strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/"))
+	return low == "tauri://localhost" || low == "http://tauri.localhost" || low == "https://tauri.localhost"
+}
+
+func matchOriginPattern(pattern, origin string) bool {
+	if strings.EqualFold(pattern, origin) {
+		return true
+	}
+	if !strings.Contains(pattern, "*.") {
+		return false
+	}
+	origURL, err := url.Parse(origin)
+	if err != nil || origURL.Hostname() == "" {
+		return false
+	}
+	patScheme := ""
+	patHost := pattern
+	if idx := strings.Index(pattern, "://"); idx >= 0 {
+		patScheme = strings.ToLower(pattern[:idx])
+		patHost = pattern[idx+3:]
+	}
+	if patScheme != "" && !strings.EqualFold(patScheme, origURL.Scheme) {
+		return false
+	}
+	patHost = strings.TrimRight(patHost, "/")
+	patPort := ""
+	if h, p, err := net.SplitHostPort(patHost); err == nil {
+		patHost = h
+		patPort = p
+	}
+	if patPort != "" && origURL.Port() != patPort {
+		return false
+	}
+	if !strings.HasPrefix(patHost, "*.") {
+		return false
+	}
+	suffix := strings.ToLower(patHost[1:]) // includes leading dot, e.g. ".heiyu.space"
+	origHost := strings.ToLower(origURL.Hostname())
+	return len(origHost) > len(suffix) && strings.HasSuffix(origHost, suffix)
 }
 
 // ServeWS upgrades an HTTP connection to RFC 6455 WebSocket and registers the client.
