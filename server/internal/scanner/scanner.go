@@ -34,6 +34,7 @@ var coverPriority = []string{
 
 var lrcLineRe = regexp.MustCompile(`^((?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\])+)(.*)$`)
 var lrcTimeRe = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]`)
+var lrcOffsetRe = regexp.MustCompile(`(?i)^\[offset:\s*([+-]?\d+)\s*\]$`)
 
 // ScanOptions configures per-source album grouping and filename parsing behavior.
 type ScanOptions struct {
@@ -48,6 +49,17 @@ func ScanLocalDir(sourceID, rootDir string) ([]model.Track, error) {
 
 // ScanLocalDirWithOptions recursively indexes audio files using per-source options.
 func ScanLocalDirWithOptions(sourceID, rootDir string, opts ScanOptions) ([]model.Track, error) {
+	return ScanLocalDirIncremental(sourceID, rootDir, opts, nil, nil)
+}
+
+// ScanLocalDirIncremental recursively indexes audio files, skipping ReadAudioMetadata
+// for entries whose (Location, Size, ModifiedAt) match existing[Location] and preserving AddedAt.
+func ScanLocalDirIncremental(
+	sourceID, rootDir string,
+	opts ScanOptions,
+	existing map[string]model.Track,
+	onProgress func(done, total int, phase string),
+) ([]model.Track, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
@@ -60,9 +72,15 @@ func ScanLocalDirWithOptions(sourceID, rootDir string, opts ScanOptions) ([]mode
 		return nil, os.ErrInvalid
 	}
 
-	var tracks []model.Track
-	coverCache := make(map[string]string)
-	now := time.Now()
+	if onProgress != nil {
+		onProgress(0, 0, "discovering")
+	}
+
+	type candidate struct {
+		path string
+		fi   os.FileInfo
+	}
+	var candidates []candidate
 
 	err = filepath.WalkDir(absRoot, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -78,17 +96,64 @@ func ScanLocalDirWithOptions(sourceID, rootDir string, opts ScanOptions) ([]mode
 		if strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if _, ok := audioExts[ext]; !ok {
+			return nil
+		}
 		fi, err := d.Info()
 		if err != nil {
 			return nil
 		}
-		if tr, ok := scanLocalFileWithCache(sourceID, absRoot, p, fi, coverCache, now, opts); ok {
-			tracks = append(tracks, tr)
-		}
+		candidates = append(candidates, candidate{path: p, fi: fi})
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	total := len(candidates)
+	if onProgress != nil {
+		onProgress(0, total, "scanning")
+	}
+
+	tracks := make([]model.Track, 0, total)
+	coverCache := make(map[string]string)
+	now := time.Now()
+
+	for i, c := range candidates {
+		if existing != nil {
+			if prev, ok := existing[c.path]; ok && prev.Size == c.fi.Size() && prev.ModifiedAt.Equal(c.fi.ModTime()) {
+				// Reuse cached metadata & preserve AddedAt; refresh sidecar paths.
+				dir := filepath.Dir(c.path)
+				name := filepath.Base(c.path)
+				stem := strings.TrimSuffix(name, filepath.Ext(name))
+				prev.CoverPath = findSidecarCover(dir, stem, coverCache)
+				prev.LyricsPath = findSidecarLyrics(dir, stem)
+				prev.HasCover = prev.CoverPath != "" || prev.EmbeddedCover
+				prev.HasLyrics = prev.LyricsPath != ""
+				prev.SourceID = sourceID
+				if prev.AddedAt.IsZero() {
+					prev.AddedAt = now
+				}
+				tracks = append(tracks, prev)
+				if onProgress != nil {
+					onProgress(i+1, total, "scanning")
+				}
+				continue
+			}
+		}
+
+		if tr, ok := scanLocalFileWithCache(sourceID, absRoot, c.path, c.fi, coverCache, now, opts); ok {
+			if existing != nil {
+				if prev, existed := existing[c.path]; existed && !prev.AddedAt.IsZero() {
+					tr.AddedAt = prev.AddedAt
+				}
+			}
+			tracks = append(tracks, tr)
+		}
+		if onProgress != nil {
+			onProgress(i+1, total, "scanning")
+		}
 	}
 
 	sort.Slice(tracks, func(i, j int) bool {
@@ -168,6 +233,7 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 		artist = dirArtist
 	}
 
+	albumArtist := ""
 	year := 0
 	genre := ""
 	discNum := 0
@@ -182,6 +248,9 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 		}
 		if meta.Artist != "" {
 			artist = meta.Artist
+		}
+		if meta.AlbumArtist != "" {
+			albumArtist = meta.AlbumArtist
 		}
 		if albumMode != model.AlbumModeFolder && meta.Album != "" {
 			album = meta.Album
@@ -228,7 +297,11 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 		if albumMode == model.AlbumModeFolder && relDirSlash != "" {
 			albumID = StableID("al", sourceID+"|"+relDirSlash)
 		} else {
-			albumID = StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(album))
+			albumGroupArtist := albumArtist
+			if albumGroupArtist == "" {
+				albumGroupArtist = artist
+			}
+			albumID = StableID("al", strings.ToLower(albumGroupArtist)+"|"+strings.ToLower(album))
 		}
 	}
 	trackID := StableID("tr", sourceID+"|"+filepath.ToSlash(rel))
@@ -238,6 +311,7 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 		Title:           title,
 		Artist:          artist,
 		ArtistID:        artistID,
+		AlbumArtist:     albumArtist,
 		Album:           album,
 		AlbumID:         albumID,
 		Genre:           genre,
@@ -264,12 +338,22 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 	}, true
 }
 
-// ParseLRC parses raw LRC text into sorted timestamped lines.
+// ParseLRC parses raw LRC text into sorted timestamped lines, applying any [offset:±ms] tag.
 func ParseLRC(raw string) model.LyricsResponse {
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	raw = strings.ReplaceAll(raw, "\r", "\n")
+	var offsetMs int64
+	rawLines := strings.Split(raw, "\n")
+	for _, line := range rawLines {
+		line = strings.TrimSpace(line)
+		if om := lrcOffsetRe.FindStringSubmatch(line); om != nil {
+			if v, err := strconv.ParseInt(om[1], 10, 64); err == nil {
+				offsetMs = v
+			}
+		}
+	}
 	var lines []model.LyricLine
-	for _, line := range strings.Split(raw, "\n") {
+	for _, line := range rawLines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -294,7 +378,10 @@ func ParseLRC(raw string) model.LyricsResponse {
 				}
 				ms, _ = strconv.ParseInt(frac, 10, 64)
 			}
-			totalMs := min*60*1000 + sec*1000 + ms
+			totalMs := min*60*1000 + sec*1000 + ms + offsetMs
+			if totalMs < 0 {
+				totalMs = 0
+			}
 			lines = append(lines, model.LyricLine{
 				TimeMs: totalMs,
 				Text:   text,

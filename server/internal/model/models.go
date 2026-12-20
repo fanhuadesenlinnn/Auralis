@@ -96,6 +96,7 @@ type Track struct {
 	Title           string     `json:"title"`
 	Artist          string     `json:"artist"`
 	ArtistID        string     `json:"artistId"`
+	AlbumArtist     string     `json:"albumArtist,omitempty"`
 	Album           string     `json:"album"`
 	AlbumID         string     `json:"albumId"`
 	Genre           string     `json:"genre,omitempty"`
@@ -239,4 +240,75 @@ type TrackQuery struct {
 	Sort     string
 	Limit    int
 	Offset   int
+}
+
+// TrackOverride stores user-curated metadata overrides that survive rescans.
+type TrackOverride struct {
+	TrackID     string    `json:"trackId"`
+	Title       *string   `json:"title,omitempty"`
+	Artist      *string   `json:"artist,omitempty"`
+	Album       *string   `json:"album,omitempty"`
+	AlbumArtist *string   `json:"albumArtist,omitempty"`
+	Genre       *string   `json:"genre,omitempty"`
+	Year        *int      `json:"year,omitempty"`
+	TrackNumber *int      `json:"trackNumber,omitempty"`
+	DiscNumber  *int      `json:"discNumber,omitempty"`
+	CoverPath   *string   `json:"coverPath,omitempty"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// DownloadJob represents a persistent background download/import job.
+type DownloadJob struct {
+	ID           string    `json:"id"`
+	Token        string    `json:"token,omitempty"`
+	StreamToken  string    `json:"streamToken,omitempty"`
+	Title        string    `json:"title"`
+	Artist       string    `json:"artist"`
+	Album        string    `json:"album,omitempty"`
+	Quality      string    `json:"quality,omitempty"`
+	SourceID     string    `json:"sourceId,omitempty"`
+	SubDir       string    `json:"subDir,omitempty"`
+	Organize     bool      `json:"organize,omitempty"`
+	SaveLyrics   bool      `json:"saveLyrics,omitempty"`
+	Cover        string    `json:"cover,omitempty"`
+	Duration     int       `json:"duration,omitempty"`
+	Status       string    `json:"status"`
+	Progress     int       `json:"progress"`
+	BytesDone    int64     `json:"bytesDone"`
+	BytesTotal   int64     `json:"bytesTotal"`
+	RelativePath string    `json:"relativePath,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+// ArtistStat aggregates play counts and listening duration for an artist.
+type ArtistStat struct {
+	ArtistID      string `json:"artistId,omitempty"`
+	Name          string `json:"name"`
+	PlayCount     int    `json:"playCount"`
+	TotalDuration int    `json:"totalDuration"`
+	CoverID       string `json:"coverId,omitempty"`
+}
+
+// AlbumStat aggregates play counts and listening duration for an album.
+type AlbumStat struct {
+	AlbumID       string `json:"albumId,omitempty"`
+	Name          string `json:"name"`
+	Artist        string `json:"artist,omitempty"`
+	PlayCount     int    `json:"playCount"`
+	TotalDuration int    `json:"totalDuration"`
+	CoverID       string `json:"coverId,omitempty"`
+}
+
+// ListeningStats summarizes playback statistics over a time range.
+type ListeningStats struct {
+	Range              string       `json:"range"` // 7d | 30d | year | all
+	TotalPlays         int          `json:"totalPlays"`
+	TotalDuration      int          `json:"totalDuration"`
+	UniqueTracks       int          `json:"uniqueTracks"`
+	TopTracks          []Track      `json:"topTracks"`
+	TopArtists         []ArtistStat `json:"topArtists"`
+	TopAlbums          []AlbumStat  `json:"topAlbums"`
+	HourlyDistribution [24]int      `json:"hourlyDistribution"`
 }

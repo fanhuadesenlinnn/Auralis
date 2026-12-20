@@ -10,10 +10,11 @@ import (
 	"strings"
 )
 
-// AudioMeta holds unified metadata extracted from MP3 (ID3v2), FLAC, or MP4/M4A files.
+// AudioMeta holds unified metadata extracted from MP3 (ID3v2), FLAC, MP4/M4A, or Ogg/Opus files.
 type AudioMeta struct {
 	Title           string
 	Artist          string
+	AlbumArtist     string
 	Album           string
 	Genre           string
 	Year            int
@@ -81,6 +82,9 @@ func ReadAudioMetadata(path string) (AudioMeta, bool) {
 				if meta.Artist == "" {
 					meta.Artist = mm.Artist
 				}
+				if meta.AlbumArtist == "" {
+					meta.AlbumArtist = mm.AlbumArtist
+				}
 				if meta.Album == "" {
 					meta.Album = mm.Album
 				}
@@ -93,11 +97,24 @@ func ReadAudioMetadata(path string) (AudioMeta, bool) {
 				return meta, true
 			}
 		}
+		if meta.Duration == 0 || meta.BitRate == 0 {
+			if dur, br, ok2 := readMP3DurationAndBitrate(path); ok2 {
+				if meta.Duration == 0 && dur > 0 {
+					meta.Duration = dur
+				}
+				if meta.BitRate == 0 && br > 0 {
+					meta.BitRate = br
+				}
+				ok = true
+			}
+		}
 		return meta, ok
 	case ".flac":
 		return readFLACMeta(path)
 	case ".m4a", ".mp4", ".aac":
 		return readMP4Meta(path)
+	case ".ogg", ".opus":
+		return readOggMeta(path)
 	default:
 		return AudioMeta{}, false
 	}
@@ -203,10 +220,10 @@ func parseYear(raw string) int {
 	return 0
 }
 
-// ParseAudioMetaFromBytes parses embedded metadata (ID3v2, FLAC, or MP4 header)
+// ParseAudioMetaFromBytes parses embedded metadata (ID3v2/MP3, FLAC, MP4, or Ogg/Opus header)
 // from an in-memory prefix buffer (e.g. HTTP Range bytes from WebDAV).
 func ParseAudioMetaFromBytes(ext string, data []byte, totalSize int64) (AudioMeta, bool) {
-	if len(data) < 10 {
+	if len(data) < 4 {
 		return AudioMeta{}, false
 	}
 	ext = strings.ToLower(ext)
@@ -215,17 +232,46 @@ func ParseAudioMetaFromBytes(ext string, data []byte, totalSize int64) (AudioMet
 	}
 	switch ext {
 	case ".mp3":
-		return parseID3v2FromBytes(data)
+		meta, ok := parseID3v2FromBytes(data)
+		if meta.Duration == 0 || meta.BitRate == 0 {
+			if dur, br, ok2 := parseMP3DurationFromBytes(data, totalSize); ok2 {
+				if meta.Duration == 0 && dur > 0 {
+					meta.Duration = dur
+				}
+				if meta.BitRate == 0 && br > 0 {
+					meta.BitRate = br
+				}
+				ok = true
+			}
+		}
+		return meta, ok
 	case ".flac":
 		return parseFLACFromBytes(data, totalSize)
 	case ".m4a", ".mp4", ".aac":
 		return parseMP4FromBytes(data, totalSize)
+	case ".ogg", ".opus":
+		return parseOggFromBytes(data, totalSize)
 	default:
 		if len(data) >= 4 && string(data[:4]) == "fLaC" {
 			return parseFLACFromBytes(data, totalSize)
 		}
-		if len(data) >= 3 && string(data[:3]) == "ID3" {
-			return parseID3v2FromBytes(data)
+		if len(data) >= 4 && string(data[:4]) == "OggS" {
+			return parseOggFromBytes(data, totalSize)
+		}
+		if len(data) >= 10 && string(data[:3]) == "ID3" {
+			meta, ok := parseID3v2FromBytes(data)
+			if meta.Duration == 0 || meta.BitRate == 0 {
+				if dur, br, ok2 := parseMP3DurationFromBytes(data, totalSize); ok2 {
+					if meta.Duration == 0 && dur > 0 {
+						meta.Duration = dur
+					}
+					if meta.BitRate == 0 && br > 0 {
+						meta.BitRate = br
+					}
+					ok = true
+				}
+			}
+			return meta, ok
 		}
 		return AudioMeta{}, false
 	}
@@ -308,6 +354,8 @@ func parseID3v2Frames(buf []byte, ver byte) AudioMeta {
 			out.Title = decodeID3Text(payload)
 		case "TPE1":
 			out.Artist = decodeID3Text(payload)
+		case "TPE2":
+			out.AlbumArtist = decodeID3Text(payload)
 		case "TALB":
 			out.Album = decodeID3Text(payload)
 		case "TCON":
@@ -793,6 +841,8 @@ func parseVorbisComments(buf []byte, out *AudioMeta) {
 			out.Title = val
 		case "ARTIST":
 			out.Artist = val
+		case "ALBUMARTIST", "ALBUM ARTIST":
+			out.AlbumArtist = val
 		case "ALBUM":
 			out.Album = val
 		case "GENRE":
@@ -1012,6 +1062,10 @@ func parseMP4Ilst(f io.ReaderAt, start, end int64, out *AudioMeta, coverOut *[]b
 			case "\xa9ART":
 				if out != nil {
 					out.Artist = strings.TrimSpace(string(data))
+				}
+			case "aART":
+				if out != nil {
+					out.AlbumArtist = strings.TrimSpace(string(data))
 				}
 			case "\xa9alb":
 				if out != nil {

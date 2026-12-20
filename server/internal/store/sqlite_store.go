@@ -19,7 +19,8 @@ import (
 // SQLiteStore is a pure-Go SQLite persistence backend (CGO-free via modernc.org/sqlite)
 // with FTS5 full-text search indexing for large 50,000+ track libraries.
 type SQLiteStore struct {
-	db      *sql.DB
+	db      *sql.DB // serialized writer pool (MaxOpenConns=1)
+	readDB  *sql.DB // WAL read-only pool (MaxOpenConns=4)
 	dataDir string
 	mu      sync.RWMutex
 	hasFTS5 bool
@@ -47,18 +48,45 @@ func NewSQLiteStore(dataDir string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+
+	readDSN := dbPath + "?_pragma=query_only(1)&_pragma=busy_timeout(5000)"
+	readDB, err := sql.Open("sqlite", readDSN)
+	if err == nil {
+		readDB.SetMaxOpenConns(4)
+		if pingErr := readDB.Ping(); pingErr == nil {
+			s.readDB = readDB
+		} else {
+			_ = readDB.Close()
+		}
+	}
+
 	if err := s.autoMigrateFromJSON(); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, fmt.Errorf("migrate json to sqlite: %w", err)
 	}
 	return s, nil
 }
 
-func (s *SQLiteStore) Close() error {
-	if s.db != nil {
-		return s.db.Close()
+func (s *SQLiteStore) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
 	}
-	return nil
+	return s.db
+}
+
+func (s *SQLiteStore) Close() error {
+	var firstErr error
+	if s.readDB != nil {
+		if err := s.readDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *SQLiteStore) initSchema() error {
@@ -98,6 +126,7 @@ CREATE TABLE IF NOT EXISTS tracks (
 	title TEXT NOT NULL,
 	artist TEXT NOT NULL,
 	artist_id TEXT NOT NULL,
+	album_artist TEXT NOT NULL DEFAULT '',
 	album TEXT NOT NULL,
 	album_id TEXT NOT NULL,
 	genre TEXT NOT NULL DEFAULT '',
@@ -174,6 +203,53 @@ CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS track_overrides (
+	track_id TEXT PRIMARY KEY,
+	title TEXT,
+	artist TEXT,
+	album TEXT,
+	album_artist TEXT,
+	genre TEXT,
+	year INTEGER,
+	track_number INTEGER,
+	disc_number INTEGER,
+	cover_path TEXT,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS track_artists (
+	track_id TEXT NOT NULL,
+	artist_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	PRIMARY KEY (track_id, artist_id)
+);
+CREATE INDEX IF NOT EXISTS idx_track_artists_artist ON track_artists(artist_id);
+
+CREATE TABLE IF NOT EXISTS download_jobs (
+	id TEXT PRIMARY KEY,
+	token TEXT NOT NULL DEFAULT '',
+	stream_token TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	artist TEXT NOT NULL DEFAULT '',
+	album TEXT NOT NULL DEFAULT '',
+	quality TEXT NOT NULL DEFAULT '',
+	source_id TEXT NOT NULL DEFAULT '',
+	sub_dir TEXT NOT NULL DEFAULT '',
+	organize INTEGER NOT NULL DEFAULT 0,
+	save_lyrics INTEGER NOT NULL DEFAULT 0,
+	cover TEXT NOT NULL DEFAULT '',
+	duration INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'queued',
+	progress INTEGER NOT NULL DEFAULT 0,
+	bytes_done INTEGER NOT NULL DEFAULT 0,
+	bytes_total INTEGER NOT NULL DEFAULT 0,
+	relative_path TEXT NOT NULL DEFAULT '',
+	error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_created ON download_jobs(created_at DESC);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -187,6 +263,7 @@ CREATE TABLE IF NOT EXISTS meta (
 	migrations := []string{
 		`ALTER TABLE sources ADD COLUMN album_mode TEXT NOT NULL DEFAULT 'tags'`,
 		`ALTER TABLE sources ADD COLUMN filename_pattern TEXT NOT NULL DEFAULT 'title-artist'`,
+		`ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE tracks ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_tracks_canonical ON tracks(canonical_key)`,
 		`ALTER TABLE playlist_tracks ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''`,
@@ -212,7 +289,42 @@ CREATE TABLE IF NOT EXISTS meta (
 		_, _ = s.db.Exec(stmt)
 	}
 	s.backfillCanonicalKeys()
+	s.backfillTrackArtists()
 	return nil
+}
+
+func (s *SQLiteStore) backfillTrackArtists() {
+	rows, err := s.db.Query(`SELECT id, artist, artist_id FROM tracks WHERE id NOT IN (SELECT DISTINCT track_id FROM track_artists)`)
+	if err != nil {
+		return
+	}
+	var items []model.Track
+	for rows.Next() {
+		var tr model.Track
+		if rows.Scan(&tr.ID, &tr.Artist, &tr.ArtistID) == nil {
+			items = append(items, tr)
+		}
+	}
+	_ = rows.Close()
+	if len(items) == 0 {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO track_artists (track_id, artist_id, name) VALUES (?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	for _, tr := range items {
+		for _, ref := range splitTrackArtists(tr) {
+			_, _ = stmt.Exec(tr.ID, ref.ID, ref.Name)
+		}
+	}
+	_ = stmt.Close()
+	_ = tx.Commit()
 }
 
 func (s *SQLiteStore) backfillCanonicalKeys() {
@@ -361,7 +473,7 @@ func boolToInt(b bool) int {
 func (s *SQLiteStore) ListSources() []model.Source {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources ORDER BY type ASC, name ASC`)
+	rows, err := s.reader().Query(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources ORDER BY type ASC, name ASC`)
 	if err != nil {
 		return []model.Source{}
 	}
@@ -379,7 +491,7 @@ func (s *SQLiteStore) ListSources() []model.Source {
 func (s *SQLiteStore) GetSource(id string) (model.Source, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	row := s.db.QueryRow(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources WHERE id = ?`, id)
+	row := s.reader().QueryRow(`SELECT id, name, type, path, url, username, password, enabled, read_only, album_mode, filename_pattern, last_scan_at, track_count, created_at, updated_at FROM sources WHERE id = ?`, id)
 	src, err := scanSourceRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Source{}, ErrNotFound
@@ -467,6 +579,7 @@ func (s *SQLiteStore) DeleteSource(id string) error {
 	if s.hasFTS5 {
 		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id IN (SELECT id FROM tracks WHERE source_id = ?)`, id)
 	}
+	_, _ = tx.Exec(`DELETE FROM track_artists WHERE track_id IN (SELECT id FROM tracks WHERE source_id = ?)`, id)
 	if _, err := tx.Exec(`DELETE FROM tracks WHERE source_id = ?`, id); err != nil {
 		return err
 	}
@@ -474,6 +587,93 @@ func (s *SQLiteStore) DeleteSource(id string) error {
 }
 
 // --- Library ---
+
+func loadOverridesTx(tx *sql.Tx) map[string]model.TrackOverride {
+	out := make(map[string]model.TrackOverride)
+	rows, err := tx.Query(`SELECT track_id, title, artist, album, album_artist, genre, year, track_number, disc_number, cover_path, updated_at FROM track_overrides`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if ov, err := scanTrackOverride(rows); err == nil {
+			out[ov.TrackID] = ov
+		}
+	}
+	return out
+}
+
+func loadOverrideTx(tx *sql.Tx, trackID string) (model.TrackOverride, bool) {
+	row := tx.QueryRow(`SELECT track_id, title, artist, album, album_artist, genre, year, track_number, disc_number, cover_path, updated_at FROM track_overrides WHERE track_id = ?`, trackID)
+	ov, err := scanTrackOverride(row)
+	if err != nil {
+		return model.TrackOverride{}, false
+	}
+	return ov, true
+}
+
+func scanTrackOverride(r rowScanner) (model.TrackOverride, error) {
+	var ov model.TrackOverride
+	var title, artist, album, albumArtist, genre, coverPath sql.NullString
+	var year, trackNum, discNum sql.NullInt64
+	var updatedAt string
+	err := r.Scan(&ov.TrackID, &title, &artist, &album, &albumArtist, &genre, &year, &trackNum, &discNum, &coverPath, &updatedAt)
+	if err != nil {
+		return model.TrackOverride{}, err
+	}
+	if title.Valid {
+		v := title.String
+		ov.Title = &v
+	}
+	if artist.Valid {
+		v := artist.String
+		ov.Artist = &v
+	}
+	if album.Valid {
+		v := album.String
+		ov.Album = &v
+	}
+	if albumArtist.Valid {
+		v := albumArtist.String
+		ov.AlbumArtist = &v
+	}
+	if genre.Valid {
+		v := genre.String
+		ov.Genre = &v
+	}
+	if year.Valid {
+		v := int(year.Int64)
+		ov.Year = &v
+	}
+	if trackNum.Valid {
+		v := int(trackNum.Int64)
+		ov.TrackNumber = &v
+	}
+	if discNum.Valid {
+		v := int(discNum.Int64)
+		ov.DiscNumber = &v
+	}
+	if coverPath.Valid {
+		v := coverPath.String
+		ov.CoverPath = &v
+	}
+	ov.UpdatedAt = parseTime(updatedAt)
+	return ov, nil
+}
+
+func nullStringPtr(p *string) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func nullIntPtr(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
 
 func (s *SQLiteStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) error {
 	s.mu.Lock()
@@ -484,24 +684,33 @@ func (s *SQLiteStore) ReplaceSourceTracks(sourceID string, tracks []model.Track)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	overrides := loadOverridesTx(tx)
+
 	if s.hasFTS5 {
 		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id IN (SELECT id FROM tracks WHERE source_id = ?)`, sourceID)
 	}
+	_, _ = tx.Exec(`DELETE FROM track_artists WHERE track_id IN (SELECT id FROM tracks WHERE source_id = ?)`, sourceID)
 	if _, err := tx.Exec(`DELETE FROM tracks WHERE source_id = ?`, sourceID); err != nil {
 		return err
 	}
 
 	stmt, err := tx.Prepare(`
 INSERT OR REPLACE INTO tracks (
-	id, title, artist, artist_id, album, album_id, genre, year, track_number, disc_number,
+	id, title, artist, artist_id, album_artist, album, album_id, genre, year, track_number, disc_number,
 	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
 	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
 	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
+
+	arStmt, err := tx.Prepare(`INSERT OR REPLACE INTO track_artists (track_id, artist_id, name) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer arStmt.Close()
 
 	var ftsStmt *sql.Stmt
 	if s.hasFTS5 {
@@ -512,11 +721,14 @@ INSERT OR REPLACE INTO tracks (
 	}
 
 	for _, tr := range tracks {
+		if ov, hasOv := overrides[tr.ID]; hasOv {
+			ApplyTrackOverride(&tr, ov)
+		}
 		if tr.CanonicalKey == "" {
 			tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
 		}
 		if _, err := stmt.Exec(
-			tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.Album, tr.AlbumID, tr.Genre,
+			tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.AlbumArtist, tr.Album, tr.AlbumID, tr.Genre,
 			tr.Year, tr.TrackNumber, tr.DiscNumber, tr.Duration, tr.Size, tr.BitRate,
 			tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
 			tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
@@ -524,6 +736,9 @@ INSERT OR REPLACE INTO tracks (
 			tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
 		); err != nil {
 			return err
+		}
+		for _, ref := range splitTrackArtists(tr) {
+			_, _ = arStmt.Exec(tr.ID, ref.ID, ref.Name)
 		}
 		if ftsStmt != nil {
 			_, _ = ftsStmt.Exec(tr.ID, tr.Title, tr.Artist, tr.Album, tr.Genre)
@@ -535,26 +750,149 @@ INSERT OR REPLACE INTO tracks (
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) UpsertTrack(tr model.Track) error {
+func (s *SQLiteStore) SyncSourceTracks(sourceID string, tracks []model.Track) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if tr.CanonicalKey == "" {
-		tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`
+	// Load existing track IDs & added_at timestamps for this source.
+	existingAddedAt := make(map[string]time.Time)
+	rows, err := tx.Query(`SELECT id, added_at FROM tracks WHERE source_id = ?`, sourceID)
+	if err == nil {
+		for rows.Next() {
+			var id, addedStr string
+			if rows.Scan(&id, &addedStr) == nil {
+				existingAddedAt[id] = parseTime(addedStr)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	overrides := loadOverridesTx(tx)
+
+	incomingIDs := make(map[string]bool, len(tracks))
+	for _, tr := range tracks {
+		incomingIDs[tr.ID] = true
+	}
+
+	// Delete stale tracks no longer present in incoming slice.
+	for oldID := range existingAddedAt {
+		if !incomingIDs[oldID] {
+			if s.hasFTS5 {
+				_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id = ?`, oldID)
+			}
+			_, _ = tx.Exec(`DELETE FROM track_artists WHERE track_id = ?`, oldID)
+			_, _ = tx.Exec(`DELETE FROM tracks WHERE id = ?`, oldID)
+		}
+	}
+
+	upsertStmt, err := tx.Prepare(`
 INSERT OR REPLACE INTO tracks (
-	id, title, artist, artist_id, album, album_id, genre, year, track_number, disc_number,
+	id, title, artist, artist_id, album_artist, album, album_id, genre, year, track_number, disc_number,
 	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
 	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
 	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.Album, tr.AlbumID, tr.Genre,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer upsertStmt.Close()
+
+	delArStmt, err := tx.Prepare(`DELETE FROM track_artists WHERE track_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer delArStmt.Close()
+
+	insArStmt, err := tx.Prepare(`INSERT OR REPLACE INTO track_artists (track_id, artist_id, name) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer insArStmt.Close()
+
+	var delFtsStmt, insFtsStmt *sql.Stmt
+	if s.hasFTS5 {
+		delFtsStmt, _ = tx.Prepare(`DELETE FROM tracks_fts WHERE track_id = ?`)
+		if delFtsStmt != nil {
+			defer delFtsStmt.Close()
+		}
+		insFtsStmt, _ = tx.Prepare(`INSERT INTO tracks_fts (track_id, title, artist, album, genre) VALUES (?, ?, ?, ?, ?)`)
+		if insFtsStmt != nil {
+			defer insFtsStmt.Close()
+		}
+	}
+
+	for _, tr := range tracks {
+		if prevAdded, existed := existingAddedAt[tr.ID]; existed && !prevAdded.IsZero() {
+			tr.AddedAt = prevAdded
+		}
+		if ov, hasOv := overrides[tr.ID]; hasOv {
+			ApplyTrackOverride(&tr, ov)
+		}
+		if tr.CanonicalKey == "" {
+			tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+		}
+		if _, err := upsertStmt.Exec(
+			tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.AlbumArtist, tr.Album, tr.AlbumID, tr.Genre,
+			tr.Year, tr.TrackNumber, tr.DiscNumber, tr.Duration, tr.Size, tr.BitRate,
+			tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
+			tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
+			tr.LyricsPath, boolToInt(tr.HasLyrics), tr.ReplayGainTrack, tr.ReplayGainAlbum,
+			tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
+		); err != nil {
+			return err
+		}
+		_, _ = delArStmt.Exec(tr.ID)
+		for _, ref := range splitTrackArtists(tr) {
+			_, _ = insArStmt.Exec(tr.ID, ref.ID, ref.Name)
+		}
+		if delFtsStmt != nil && insFtsStmt != nil {
+			_, _ = delFtsStmt.Exec(tr.ID)
+			_, _ = insFtsStmt.Exec(tr.ID, tr.Title, tr.Artist, tr.Album, tr.Genre)
+		}
+	}
+
+	now := formatTime(time.Now())
+	_, _ = tx.Exec(`UPDATE sources SET last_scan_at = ?, track_count = ?, updated_at = ? WHERE id = ?`, now, len(tracks), now, sourceID)
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) UpsertTrack(tr model.Track) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if tr.AddedAt.IsZero() {
+		var prevAdded string
+		if err := tx.QueryRow(`SELECT added_at FROM tracks WHERE id = ?`, tr.ID).Scan(&prevAdded); err == nil {
+			if t := parseTime(prevAdded); !t.IsZero() {
+				tr.AddedAt = t
+			}
+		}
+	}
+	if ov, hasOv := loadOverrideTx(tx, tr.ID); hasOv {
+		ApplyTrackOverride(&tr, ov)
+	}
+	if tr.CanonicalKey == "" {
+		tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+	}
+
+	if _, err := tx.Exec(`
+INSERT OR REPLACE INTO tracks (
+	id, title, artist, artist_id, album_artist, album, album_id, genre, year, track_number, disc_number,
+	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
+	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
+	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.AlbumArtist, tr.Album, tr.AlbumID, tr.Genre,
 		tr.Year, tr.TrackNumber, tr.DiscNumber, tr.Duration, tr.Size, tr.BitRate,
 		tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
 		tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
@@ -562,6 +900,10 @@ INSERT OR REPLACE INTO tracks (
 		tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
 	); err != nil {
 		return err
+	}
+	_, _ = tx.Exec(`DELETE FROM track_artists WHERE track_id = ?`, tr.ID)
+	for _, ref := range splitTrackArtists(tr) {
+		_, _ = tx.Exec(`INSERT OR REPLACE INTO track_artists (track_id, artist_id, name) VALUES (?, ?, ?)`, tr.ID, ref.ID, ref.Name)
 	}
 	if s.hasFTS5 {
 		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id = ?`, tr.ID)
@@ -575,9 +917,123 @@ INSERT OR REPLACE INTO tracks (
 	return tx.Commit()
 }
 
+func (s *SQLiteStore) SaveTrackOverride(ov model.TrackOverride) (model.Track, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Track{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", ov.TrackID)
+	tr, err := scanTrackRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Track{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Track{}, err
+	}
+
+	existingOv, _ := loadOverrideTx(tx, ov.TrackID)
+	ov.UpdatedAt = time.Now()
+	merged := MergeTrackOverride(existingOv, ov)
+
+	if _, err := tx.Exec(`
+INSERT OR REPLACE INTO track_overrides (
+	track_id, title, artist, album, album_artist, genre, year, track_number, disc_number, cover_path, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		merged.TrackID, nullStringPtr(merged.Title), nullStringPtr(merged.Artist),
+		nullStringPtr(merged.Album), nullStringPtr(merged.AlbumArtist), nullStringPtr(merged.Genre),
+		nullIntPtr(merged.Year), nullIntPtr(merged.TrackNumber), nullIntPtr(merged.DiscNumber),
+		nullStringPtr(merged.CoverPath), formatTime(merged.UpdatedAt),
+	); err != nil {
+		return model.Track{}, err
+	}
+
+	ApplyTrackOverride(&tr, merged)
+	if _, err := tx.Exec(`
+UPDATE tracks SET
+	title = ?, artist = ?, artist_id = ?, album_artist = ?, album = ?, album_id = ?,
+	genre = ?, year = ?, track_number = ?, disc_number = ?,
+	cover_path = ?, has_cover = ?, canonical_key = ?
+WHERE id = ?`,
+		tr.Title, tr.Artist, tr.ArtistID, tr.AlbumArtist, tr.Album, tr.AlbumID,
+		tr.Genre, tr.Year, tr.TrackNumber, tr.DiscNumber,
+		tr.CoverPath, boolToInt(tr.HasCover), tr.CanonicalKey, tr.ID,
+	); err != nil {
+		return model.Track{}, err
+	}
+	_, _ = tx.Exec(`DELETE FROM track_artists WHERE track_id = ?`, tr.ID)
+	for _, ref := range splitTrackArtists(tr) {
+		_, _ = tx.Exec(`INSERT OR REPLACE INTO track_artists (track_id, artist_id, name) VALUES (?, ?, ?)`, tr.ID, ref.ID, ref.Name)
+	}
+	if s.hasFTS5 {
+		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id = ?`, tr.ID)
+		_, _ = tx.Exec(`INSERT INTO tracks_fts (track_id, title, artist, album, genre) VALUES (?, ?, ?, ?, ?)`,
+			tr.ID, tr.Title, tr.Artist, tr.Album, tr.Genre)
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Track{}, err
+	}
+	return tr, nil
+}
+
+func (s *SQLiteStore) DeleteTrack(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var sourceID string
+	err = tx.QueryRow(`SELECT source_id FROM tracks WHERE id = ?`, id).Scan(&sourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if s.hasFTS5 {
+		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id = ?`, id)
+	}
+	_, _ = tx.Exec(`DELETE FROM track_artists WHERE track_id = ?`, id)
+	_, _ = tx.Exec(`DELETE FROM track_overrides WHERE track_id = ?`, id)
+	if _, err := tx.Exec(`DELETE FROM tracks WHERE id = ?`, id); err != nil {
+		return err
+	}
+	var count int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM tracks WHERE source_id = ?`, sourceID).Scan(&count)
+	_, _ = tx.Exec(`UPDATE sources SET track_count = ?, updated_at = ? WHERE id = ?`, count, formatTime(time.Now()), sourceID)
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) ListDuplicateTracks() [][]model.Track {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.reader().Query("SELECT " + trackSelectCols + ` FROM tracks t WHERE t.canonical_key != '' AND t.canonical_key IN (SELECT canonical_key FROM tracks WHERE canonical_key != '' GROUP BY canonical_key HAVING COUNT(*) > 1)`)
+	if err != nil {
+		return [][]model.Track{}
+	}
+	defer rows.Close()
+	var tracks []model.Track
+	for rows.Next() {
+		if tr, err := scanTrack(rows); err == nil {
+			tracks = append(tracks, tr)
+		}
+	}
+	return buildDuplicateGroups(tracks)
+}
+
 func (s *SQLiteStore) resolveSnapshotLocked(snap model.TrackSnapshot) (model.Track, bool) {
+	return s.resolveSnapshotWith(s.db, snap)
+}
+
+func (s *SQLiteStore) resolveSnapshotWith(qdb *sql.DB, snap model.TrackSnapshot) (model.Track, bool) {
 	if snap.TrackID != "" {
-		row := s.db.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", snap.TrackID)
+		row := qdb.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", snap.TrackID)
 		if tr, err := scanTrackRow(row); err == nil {
 			return tr, true
 		}
@@ -587,7 +1043,7 @@ func (s *SQLiteStore) resolveSnapshotLocked(snap model.TrackSnapshot) (model.Tra
 		key = CanonicalTrackKey(snap.Artist, snap.Title)
 	}
 	if key != "" {
-		rows, err := s.db.Query("SELECT "+trackSelectCols+" FROM tracks t WHERE t.canonical_key = ?", key)
+		rows, err := qdb.Query("SELECT "+trackSelectCols+" FROM tracks t WHERE t.canonical_key = ?", key)
 		if err == nil {
 			var cands []model.Track
 			for rows.Next() {
@@ -615,8 +1071,8 @@ func (s *SQLiteStore) buildTrackWhere(q model.TrackQuery) (string, []any) {
 		args = append(args, q.AlbumID)
 	}
 	if q.ArtistID != "" {
-		conds = append(conds, "t.artist_id = ?")
-		args = append(args, q.ArtistID)
+		conds = append(conds, "(t.artist_id = ? OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ?))")
+		args = append(args, q.ArtistID, q.ArtistID)
 	}
 	if q.SourceID != "" {
 		conds = append(conds, "t.source_id = ?")
@@ -670,7 +1126,7 @@ func buildFTSPrefixQuery(q string) string {
 	return strings.Join(parts, " ")
 }
 
-const trackSelectCols = `t.id, t.title, t.artist, t.artist_id, t.album, t.album_id, t.genre, t.year, t.track_number, t.disc_number, t.duration, t.size, t.bit_rate, t.suffix, t.content_type, t.source_id, t.source_type, t.location, t.cover_path, t.embedded_cover, t.has_cover, t.lyrics_path, t.has_lyrics, t.replay_gain_track, t.replay_gain_album, t.canonical_key, t.added_at, t.modified_at`
+const trackSelectCols = `t.id, t.title, t.artist, t.artist_id, t.album_artist, t.album, t.album_id, t.genre, t.year, t.track_number, t.disc_number, t.duration, t.size, t.bit_rate, t.suffix, t.content_type, t.source_id, t.source_type, t.location, t.cover_path, t.embedded_cover, t.has_cover, t.lyrics_path, t.has_lyrics, t.replay_gain_track, t.replay_gain_album, t.canonical_key, t.added_at, t.modified_at`
 
 func (s *SQLiteStore) ListTracks(q model.TrackQuery) []model.Track {
 	s.mu.RLock()
@@ -697,7 +1153,7 @@ func (s *SQLiteStore) ListTracks(q model.TrackQuery) []model.Track {
 		sqlStr += fmt.Sprintf(" LIMIT -1 OFFSET %d", q.Offset)
 	}
 
-	rows, err := s.db.Query(sqlStr, args...)
+	rows, err := s.reader().Query(sqlStr, args...)
 	if err != nil {
 		return []model.Track{}
 	}
@@ -717,14 +1173,14 @@ func (s *SQLiteStore) CountTracks(q model.TrackQuery) int {
 	defer s.mu.RUnlock()
 	where, args := s.buildTrackWhere(q)
 	var count int
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM tracks t"+where, args...).Scan(&count)
+	_ = s.reader().QueryRow("SELECT COUNT(*) FROM tracks t"+where, args...).Scan(&count)
 	return count
 }
 
 func (s *SQLiteStore) GetTrack(id string) (model.Track, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	row := s.db.QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", id)
+	row := s.reader().QueryRow("SELECT "+trackSelectCols+" FROM tracks t WHERE t.id = ?", id)
 	tr, err := scanTrackRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Track{}, ErrNotFound
@@ -737,11 +1193,12 @@ func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 	tokens := TokenizeQuery(query)
 	albumMap := make(map[string]*model.Album)
 	albumArtists := make(map[string]map[string]bool)
+	albumAlbumArtists := make(map[string]map[string]string)
 	for _, tr := range tracks {
 		if tr.AlbumID == "" || tr.Album == "" {
 			continue
 		}
-		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.Genre) {
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.AlbumArtist, tr.Genre) {
 			continue
 		}
 		al, ok := albumMap[tr.AlbumID]
@@ -758,9 +1215,13 @@ func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 			}
 			albumMap[tr.AlbumID] = al
 			albumArtists[tr.AlbumID] = make(map[string]bool)
+			albumAlbumArtists[tr.AlbumID] = make(map[string]string)
 		}
 		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
 			albumArtists[tr.AlbumID][key] = true
+		}
+		if aa := strings.TrimSpace(tr.AlbumArtist); aa != "" {
+			albumAlbumArtists[tr.AlbumID][strings.ToLower(aa)] = aa
 		}
 		al.TrackCount++
 		al.Duration += tr.Duration
@@ -777,7 +1238,12 @@ func (s *SQLiteStore) ListAlbums(query, artistID, sortBy string) []model.Album {
 	}
 	albums := make([]model.Album, 0, len(albumMap))
 	for id, al := range albumMap {
-		if len(albumArtists[id]) > 1 {
+		if len(albumAlbumArtists[id]) == 1 {
+			for k, name := range albumAlbumArtists[id] {
+				al.Artist = name
+				al.ArtistID = stableStoreID("ar", k)
+			}
+		} else if len(albumArtists[id]) > 1 {
 			al.Artist = "Various Artists"
 			al.ArtistID = ""
 		}
@@ -821,9 +1287,13 @@ func (s *SQLiteStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 		CreatedAt:  first.ModifiedAt,
 	}
 	artistSet := make(map[string]bool)
+	albumArtistSet := make(map[string]string)
 	for _, tr := range tracks {
 		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
 			artistSet[key] = true
+		}
+		if aa := strings.TrimSpace(tr.AlbumArtist); aa != "" {
+			albumArtistSet[strings.ToLower(aa)] = aa
 		}
 		al.Duration += tr.Duration
 		if al.Year == 0 && tr.Year > 0 {
@@ -837,7 +1307,12 @@ func (s *SQLiteStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 			al.CoverID = tr.ID
 		}
 	}
-	if len(artistSet) > 1 {
+	if len(albumArtistSet) == 1 {
+		for k, name := range albumArtistSet {
+			al.Artist = name
+			al.ArtistID = stableStoreID("ar", k)
+		}
+	} else if len(artistSet) > 1 {
 		al.Artist = "Various Artists"
 		al.ArtistID = ""
 	}
@@ -848,28 +1323,43 @@ func (s *SQLiteStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 }
 
 func (s *SQLiteStore) ListArtists(query string) []model.Artist {
-	tracks := s.ListTracks(model.TrackQuery{})
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.reader().Query(`
+SELECT ta.artist_id, ta.name, t.id, t.album_id, t.album, t.has_cover
+FROM track_artists ta
+JOIN tracks t ON t.id = ta.track_id`)
+	if err != nil {
+		return []model.Artist{}
+	}
+	defer rows.Close()
+
 	tokens := TokenizeQuery(query)
 	artistMap := make(map[string]*model.Artist)
 	albumSeen := make(map[string]map[string]bool)
-	for _, tr := range tracks {
-		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Artist) {
+	for rows.Next() {
+		var arID, arName, trID, alID, alName string
+		var hasCoverInt int
+		if rows.Scan(&arID, &arName, &trID, &alID, &alName, &hasCoverInt) != nil {
 			continue
 		}
-		ar, ok := artistMap[tr.ArtistID]
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, arName) {
+			continue
+		}
+		ar, ok := artistMap[arID]
 		if !ok {
-			ar = &model.Artist{ID: tr.ArtistID, Name: tr.Artist, CoverID: tr.ID}
-			artistMap[tr.ArtistID] = ar
-			albumSeen[tr.ArtistID] = make(map[string]bool)
+			ar = &model.Artist{ID: arID, Name: arName, CoverID: trID}
+			artistMap[arID] = ar
+			albumSeen[arID] = make(map[string]bool)
 		}
 		ar.TrackCount++
-		if tr.AlbumID != "" && tr.Album != "" && !albumSeen[tr.ArtistID][tr.AlbumID] {
-			albumSeen[tr.ArtistID][tr.AlbumID] = true
+		if alID != "" && alName != "" && !albumSeen[arID][alID] {
+			albumSeen[arID][alID] = true
 			ar.AlbumCount++
 		}
-		if !ar.HasCover && tr.HasCover {
+		if !ar.HasCover && hasCoverInt != 0 {
 			ar.HasCover = true
-			ar.CoverID = tr.ID
+			ar.CoverID = trID
 		}
 	}
 	out := make([]model.Artist, 0, len(artistMap))
@@ -888,9 +1378,16 @@ func (s *SQLiteStore) GetArtist(id string) (model.Artist, []model.Album, []model
 		return model.Artist{}, nil, nil, ErrNotFound
 	}
 	albums := s.ListAlbums("", id, "name")
+	artistName := ""
+	s.mu.RLock()
+	_ = s.reader().QueryRow(`SELECT name FROM track_artists WHERE artist_id = ? LIMIT 1`, id).Scan(&artistName)
+	s.mu.RUnlock()
+	if artistName == "" {
+		artistName = tracks[0].Artist
+	}
 	ar := model.Artist{
 		ID:         id,
-		Name:       tracks[0].Artist,
+		Name:       artistName,
 		AlbumCount: len(albums),
 		TrackCount: len(tracks),
 		CoverID:    tracks[0].ID,
@@ -908,8 +1405,12 @@ func (s *SQLiteStore) GetArtist(id string) (model.Artist, []model.Album, []model
 func (s *SQLiteStore) Counts() (tracks, albums, artists, sources int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_ = s.db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT CASE WHEN album_id != '' AND album != '' THEN album_id END), COUNT(DISTINCT artist_id) FROM tracks`).Scan(&tracks, &albums, &artists)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sources`).Scan(&sources)
+	_ = s.reader().QueryRow(`SELECT COUNT(*), COUNT(DISTINCT CASE WHEN album_id != '' AND album != '' THEN album_id END) FROM tracks`).Scan(&tracks, &albums)
+	_ = s.reader().QueryRow(`SELECT COUNT(DISTINCT artist_id) FROM track_artists`).Scan(&artists)
+	if artists == 0 && tracks > 0 {
+		_ = s.reader().QueryRow(`SELECT COUNT(DISTINCT artist_id) FROM tracks`).Scan(&artists)
+	}
+	_ = s.reader().QueryRow(`SELECT COUNT(*) FROM sources`).Scan(&sources)
 	return
 }
 
@@ -918,7 +1419,8 @@ func (s *SQLiteStore) Counts() (tracks, albums, artists, sources int) {
 func (s *SQLiteStore) ListPlaylists() []model.Playlist {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT id, name, description, owner, created_at, updated_at FROM playlists ORDER BY updated_at DESC`)
+	qdb := s.reader()
+	rows, err := qdb.Query(`SELECT id, name, description, owner, created_at, updated_at FROM playlists ORDER BY updated_at DESC`)
 	if err != nil {
 		return []model.Playlist{}
 	}
@@ -934,13 +1436,11 @@ func (s *SQLiteStore) ListPlaylists() []model.Playlist {
 		pl.UpdatedAt = parseTime(updatedAt)
 		playlists = append(playlists, pl)
 	}
-	// Close the cursor before issuing nested queries: the pool is limited to a
-	// single connection (MaxOpenConns(1)), so querying while rows are open deadlocks.
 	_ = rows.Close()
 
 	out := make([]model.Playlist, 0, len(playlists))
 	for _, pl := range playlists {
-		tracks := s.playlistTracksLocked(pl.ID)
+		tracks := s.playlistTracksWith(qdb, pl.ID)
 		ids := make([]string, 0, len(tracks))
 		pl.CoverID = ""
 		for _, tr := range tracks {
@@ -957,7 +1457,11 @@ func (s *SQLiteStore) ListPlaylists() []model.Playlist {
 }
 
 func (s *SQLiteStore) playlistTracksLocked(playlistID string) []model.Track {
-	rows, err := s.db.Query(`SELECT track_id, canonical_key, title, artist, album, duration, cover_url FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC`, playlistID)
+	return s.playlistTracksWith(s.db, playlistID)
+}
+
+func (s *SQLiteStore) playlistTracksWith(qdb *sql.DB, playlistID string) []model.Track {
+	rows, err := qdb.Query(`SELECT track_id, canonical_key, title, artist, album, duration, cover_url FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC`, playlistID)
 	if err != nil {
 		return []model.Track{}
 	}
@@ -972,7 +1476,7 @@ func (s *SQLiteStore) playlistTracksLocked(playlistID string) []model.Track {
 
 	out := make([]model.Track, 0, len(snaps))
 	for _, snap := range snaps {
-		if tr, ok := s.resolveSnapshotLocked(snap); ok {
+		if tr, ok := s.resolveSnapshotWith(qdb, snap); ok {
 			out = append(out, tr)
 		}
 	}
@@ -991,9 +1495,10 @@ func (s *SQLiteStore) playlistTrackIDsLocked(playlistID string) []string {
 func (s *SQLiteStore) GetPlaylist(id string) (model.Playlist, []model.Track, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	qdb := s.reader()
 	var pl model.Playlist
 	var createdAt, updatedAt string
-	err := s.db.QueryRow(`SELECT id, name, description, owner, created_at, updated_at FROM playlists WHERE id = ?`, id).
+	err := qdb.QueryRow(`SELECT id, name, description, owner, created_at, updated_at FROM playlists WHERE id = ?`, id).
 		Scan(&pl.ID, &pl.Name, &pl.Description, &pl.Owner, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Playlist{}, nil, ErrNotFound
@@ -1004,7 +1509,7 @@ func (s *SQLiteStore) GetPlaylist(id string) (model.Playlist, []model.Track, err
 	pl.CreatedAt = parseTime(createdAt)
 	pl.UpdatedAt = parseTime(updatedAt)
 
-	tracks := s.playlistTracksLocked(id)
+	tracks := s.playlistTracksWith(qdb, id)
 	ids := make([]string, 0, len(tracks))
 	pl.CoverID = ""
 	for _, tr := range tracks {
@@ -1202,6 +1707,89 @@ func (s *SQLiteStore) RemoveTrackFromPlaylist(playlistID, trackID string) (model
 	return pl, nil
 }
 
+func (s *SQLiteStore) ReorderPlaylistTracks(playlistID string, trackIDs []string) (model.Playlist, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var exists int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM playlists WHERE id = ?`, playlistID).Scan(&exists); err != nil || exists == 0 {
+		return model.Playlist{}, ErrNotFound
+	}
+
+	rows, err := s.db.Query(`SELECT track_id, canonical_key, title, artist, album, duration, cover_url FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC`, playlistID)
+	if err != nil {
+		return model.Playlist{}, err
+	}
+	var existing []model.TrackSnapshot
+	for rows.Next() {
+		var snap model.TrackSnapshot
+		if rows.Scan(&snap.TrackID, &snap.CanonicalKey, &snap.Title, &snap.Artist, &snap.Album, &snap.Duration, &snap.CoverURL) == nil {
+			existing = append(existing, snap)
+		}
+	}
+	_ = rows.Close()
+
+	resolvedToStored := make(map[string]string, len(existing))
+	for _, snap := range existing {
+		resolvedToStored[snap.TrackID] = snap.TrackID
+		if tr, ok := s.resolveSnapshotLocked(snap); ok {
+			resolvedToStored[tr.ID] = snap.TrackID
+		}
+	}
+
+	orderedStored := make([]string, 0, len(existing))
+	used := make(map[string]bool, len(existing))
+	for _, reqID := range trackIDs {
+		if storedID, ok := resolvedToStored[reqID]; ok && !used[storedID] {
+			orderedStored = append(orderedStored, storedID)
+			used[storedID] = true
+		}
+	}
+	for _, snap := range existing {
+		if !used[snap.TrackID] {
+			orderedStored = append(orderedStored, snap.TrackID)
+			used[snap.TrackID] = true
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Playlist{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for idx, storedID := range orderedStored {
+		if _, err := tx.Exec(`UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?`, idx+1, playlistID, storedID); err != nil {
+			return model.Playlist{}, err
+		}
+	}
+	now := time.Now()
+	if _, err := tx.Exec(`UPDATE playlists SET updated_at = ? WHERE id = ?`, formatTime(now), playlistID); err != nil {
+		return model.Playlist{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Playlist{}, err
+	}
+
+	var pl model.Playlist
+	var createdAt, updatedAt string
+	_ = s.db.QueryRow(`SELECT id, name, description, owner, created_at, updated_at FROM playlists WHERE id = ?`, playlistID).
+		Scan(&pl.ID, &pl.Name, &pl.Description, &pl.Owner, &createdAt, &updatedAt)
+	pl.CreatedAt = parseTime(createdAt)
+	pl.UpdatedAt = parseTime(updatedAt)
+	tracks := s.playlistTracksLocked(playlistID)
+	ids := make([]string, 0, len(tracks))
+	pl.CoverID = ""
+	for _, tr := range tracks {
+		ids = append(ids, tr.ID)
+		if pl.CoverID == "" && !tr.Unavailable {
+			pl.CoverID = tr.ID
+		}
+	}
+	pl.TrackIDs = ids
+	pl.TrackCount = len(ids)
+	return pl, nil
+}
+
 // --- Starring ---
 
 func (s *SQLiteStore) StarTrack(username, trackID string) error {
@@ -1254,16 +1842,17 @@ func (s *SQLiteStore) UnstarTrack(username, trackID string) error {
 func (s *SQLiteStore) IsTrackStarred(username, trackID string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	qdb := s.reader()
 	u := normalizeUser(username)
 	var count int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND track_id = ?`, u, trackID).Scan(&count)
+	_ = qdb.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND track_id = ?`, u, trackID).Scan(&count)
 	if count > 0 {
 		return true
 	}
 	var key string
-	_ = s.db.QueryRow(`SELECT canonical_key FROM tracks WHERE id = ?`, trackID).Scan(&key)
+	_ = qdb.QueryRow(`SELECT canonical_key FROM tracks WHERE id = ?`, trackID).Scan(&key)
 	if key != "" {
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND canonical_key = ?`, u, key).Scan(&count)
+		_ = qdb.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND canonical_key = ?`, u, key).Scan(&count)
 		return count > 0
 	}
 	return false
@@ -1272,7 +1861,8 @@ func (s *SQLiteStore) IsTrackStarred(username, trackID string) bool {
 func (s *SQLiteStore) ListStarredTracks(username string) []model.Track {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT track_id, starred_at, canonical_key, title, artist, album, duration, cover_url FROM starred WHERE username = ? ORDER BY starred_at DESC`, normalizeUser(username))
+	qdb := s.reader()
+	rows, err := qdb.Query(`SELECT track_id, starred_at, canonical_key, title, artist, album, duration, cover_url FROM starred WHERE username = ? ORDER BY starred_at DESC`, normalizeUser(username))
 	if err != nil {
 		return []model.Track{}
 	}
@@ -1292,7 +1882,7 @@ func (s *SQLiteStore) ListStarredTracks(username string) []model.Track {
 	var out []model.Track
 	seen := make(map[string]bool)
 	for _, it := range items {
-		if tr, ok := s.resolveSnapshotLocked(it.snap); ok {
+		if tr, ok := s.resolveSnapshotWith(qdb, it.snap); ok {
 			if seen[tr.ID] {
 				continue
 			}
@@ -1346,7 +1936,7 @@ func (s *SQLiteStore) ListPlayHistory(username string, limit int) []model.PlayEv
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id, track_id, username, played_at, canonical_key, title, artist, album, duration, cover_url FROM play_history WHERE username = ? ORDER BY played_at DESC LIMIT ?`, normalizeUser(username), limit)
+	rows, err := s.reader().Query(`SELECT id, track_id, username, played_at, canonical_key, title, artist, album, duration, cover_url FROM play_history WHERE username = ? ORDER BY played_at DESC LIMIT ?`, normalizeUser(username), limit)
 	if err != nil {
 		return []model.PlayEvent{}
 	}
@@ -1366,10 +1956,11 @@ func (s *SQLiteStore) ListPlayHistory(username string, limit int) []model.PlayEv
 func (s *SQLiteStore) ListRecentTracks(username string, limit int) []model.Track {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	qdb := s.reader()
 	if limit <= 0 {
 		limit = 25
 	}
-	rows, err := s.db.Query(`
+	rows, err := qdb.Query(`
 SELECT track_id, canonical_key, title, artist, album, duration, cover_url, MAX(played_at) AS last_played, COUNT(id) AS play_count
 FROM play_history
 WHERE username = ?
@@ -1396,7 +1987,7 @@ LIMIT ?`, normalizeUser(username), limit)
 	var out []model.Track
 	seen := make(map[string]bool)
 	for _, it := range items {
-		if tr, ok := s.resolveSnapshotLocked(it.snap); ok && !seen[tr.ID] {
+		if tr, ok := s.resolveSnapshotWith(qdb, it.snap); ok && !seen[tr.ID] {
 			seen[tr.ID] = true
 			ts := parseTime(it.last)
 			tr.LastPlayedAt = &ts
@@ -1410,10 +2001,11 @@ LIMIT ?`, normalizeUser(username), limit)
 func (s *SQLiteStore) ListFrequentTracks(username string, limit int) []model.Track {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	qdb := s.reader()
 	if limit <= 0 {
 		limit = 25
 	}
-	rows, err := s.db.Query(`
+	rows, err := qdb.Query(`
 SELECT track_id, canonical_key, title, artist, album, duration, cover_url, MAX(played_at) AS last_played, COUNT(id) AS play_count
 FROM play_history
 WHERE username = ?
@@ -1440,7 +2032,7 @@ LIMIT ?`, normalizeUser(username), limit)
 	var out []model.Track
 	seen := make(map[string]bool)
 	for _, it := range items {
-		if tr, ok := s.resolveSnapshotLocked(it.snap); ok && !seen[tr.ID] {
+		if tr, ok := s.resolveSnapshotWith(qdb, it.snap); ok && !seen[tr.ID] {
 			seen[tr.ID] = true
 			ts := parseTime(it.last)
 			tr.LastPlayedAt = &ts
@@ -1451,12 +2043,162 @@ LIMIT ?`, normalizeUser(username), limit)
 	return out
 }
 
+func (s *SQLiteStore) GetListeningStats(username, rangeKey string) model.ListeningStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	qdb := s.reader()
+	_, cutoff := normalizeStatsRange(rangeKey)
+	var rows *sql.Rows
+	var err error
+	if cutoff.IsZero() {
+		rows, err = qdb.Query(`SELECT id, track_id, username, played_at, canonical_key, title, artist, album, duration, cover_url FROM play_history WHERE username = ?`, normalizeUser(username))
+	} else {
+		rows, err = qdb.Query(`SELECT id, track_id, username, played_at, canonical_key, title, artist, album, duration, cover_url FROM play_history WHERE username = ? AND played_at >= ?`, normalizeUser(username), formatTime(cutoff))
+	}
+	var events []model.PlayEvent
+	if err == nil {
+		for rows.Next() {
+			var ev model.PlayEvent
+			var ts string
+			if rows.Scan(&ev.ID, &ev.TrackID, &ev.Username, &ts, &ev.CanonicalKey, &ev.Title, &ev.Artist, &ev.Album, &ev.Duration, &ev.CoverURL) == nil {
+				ev.PlayedAt = parseTime(ts)
+				events = append(events, ev)
+			}
+		}
+		_ = rows.Close()
+	}
+	return buildListeningStats(rangeKey, events, func(snap model.TrackSnapshot) (model.Track, bool) {
+		return s.resolveSnapshotWith(qdb, snap)
+	})
+}
+
+// --- Download Jobs ---
+
+func (s *SQLiteStore) SaveDownloadJob(job model.DownloadJob) (model.DownloadJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if job.ID == "" {
+		job.ID = "dl-" + randID(6)
+		job.CreatedAt = now
+	} else {
+		var existingCreated string
+		if err := s.db.QueryRow(`SELECT created_at FROM download_jobs WHERE id = ?`, job.ID).Scan(&existingCreated); err == nil {
+			if job.CreatedAt.IsZero() {
+				job.CreatedAt = parseTime(existingCreated)
+			}
+		} else if job.CreatedAt.IsZero() {
+			job.CreatedAt = now
+		}
+	}
+	if job.Status == "" {
+		job.Status = "queued"
+	}
+	job.UpdatedAt = now
+	_, err := s.db.Exec(`
+INSERT INTO download_jobs (
+	id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
+	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
+	relative_path, error, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	token=excluded.token, stream_token=excluded.stream_token, title=excluded.title,
+	artist=excluded.artist, album=excluded.album, quality=excluded.quality,
+	source_id=excluded.source_id, sub_dir=excluded.sub_dir, organize=excluded.organize,
+	save_lyrics=excluded.save_lyrics, cover=excluded.cover, duration=excluded.duration,
+	status=excluded.status, progress=excluded.progress, bytes_done=excluded.bytes_done,
+	bytes_total=excluded.bytes_total, relative_path=excluded.relative_path,
+	error=excluded.error, updated_at=excluded.updated_at`,
+		job.ID, job.Token, job.StreamToken, job.Title, job.Artist, job.Album, job.Quality,
+		job.SourceID, job.SubDir, boolToInt(job.Organize), boolToInt(job.SaveLyrics),
+		job.Cover, job.Duration, job.Status, job.Progress, job.BytesDone, job.BytesTotal,
+		job.RelativePath, job.Error, formatTime(job.CreatedAt), formatTime(job.UpdatedAt),
+	)
+	if err != nil {
+		return model.DownloadJob{}, err
+	}
+	return job, nil
+}
+
+func (s *SQLiteStore) ListDownloadJobs(limit int) []model.DownloadJob {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.reader().Query(`
+SELECT id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
+	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
+	relative_path, error, created_at, updated_at
+FROM download_jobs ORDER BY created_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return []model.DownloadJob{}
+	}
+	defer rows.Close()
+	out := make([]model.DownloadJob, 0)
+	for rows.Next() {
+		if job, err := scanDownloadJob(rows); err == nil {
+			out = append(out, job)
+		}
+	}
+	return out
+}
+
+func (s *SQLiteStore) GetDownloadJob(id string) (model.DownloadJob, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	row := s.reader().QueryRow(`
+SELECT id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
+	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
+	relative_path, error, created_at, updated_at
+FROM download_jobs WHERE id = ?`, id)
+	job, err := scanDownloadJob(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.DownloadJob{}, ErrNotFound
+	}
+	return job, err
+}
+
+func (s *SQLiteStore) DeleteDownloadJob(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM download_jobs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanDownloadJob(r rowScanner) (model.DownloadJob, error) {
+	var job model.DownloadJob
+	var organize, saveLyrics int
+	var createdAt, updatedAt string
+	err := r.Scan(
+		&job.ID, &job.Token, &job.StreamToken, &job.Title, &job.Artist, &job.Album,
+		&job.Quality, &job.SourceID, &job.SubDir, &organize, &saveLyrics, &job.Cover,
+		&job.Duration, &job.Status, &job.Progress, &job.BytesDone, &job.BytesTotal,
+		&job.RelativePath, &job.Error, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return model.DownloadJob{}, err
+	}
+	job.Organize = organize != 0
+	job.SaveLyrics = saveLyrics != 0
+	job.CreatedAt = parseTime(createdAt)
+	job.UpdatedAt = parseTime(updatedAt)
+	return job, nil
+}
+
 // --- Users ---
 
 func (s *SQLiteStore) ListUsers() []model.User {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT username, password, role, created_at, updated_at FROM users ORDER BY LOWER(username) ASC`)
+	rows, err := s.reader().Query(`SELECT username, password, role, created_at, updated_at FROM users ORDER BY LOWER(username) ASC`)
 	if err != nil {
 		return []model.User{}
 	}
@@ -1480,7 +2222,7 @@ func (s *SQLiteStore) GetUser(username string) (model.User, error) {
 	defer s.mu.RUnlock()
 	var u model.User
 	var role, createdAt, updatedAt string
-	err := s.db.QueryRow(`SELECT username, password, role, created_at, updated_at FROM users WHERE LOWER(username) = LOWER(?)`, strings.TrimSpace(username)).
+	err := s.reader().QueryRow(`SELECT username, password, role, created_at, updated_at FROM users WHERE LOWER(username) = LOWER(?)`, strings.TrimSpace(username)).
 		Scan(&u.Username, &u.Password, &role, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.User{}, ErrNotFound
@@ -1554,7 +2296,7 @@ func (s *SQLiteStore) GetMeta(key string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var val string
-	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	err := s.reader().QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
 	if err != nil {
 		return "", false
 	}
@@ -1565,6 +2307,17 @@ func (s *SQLiteStore) SetMeta(key, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *SQLiteStore) BackupToFile(dstPath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	_ = os.Remove(dstPath)
+	_, err := s.db.Exec(`VACUUM INTO ?`, dstPath)
 	return err
 }
 
@@ -1610,7 +2363,7 @@ func scanTrack(r rowScanner) (model.Track, error) {
 	var srcType, addedAt, modifiedAt string
 	var embeddedCover, hasCover, hasLyrics int
 	err := r.Scan(
-		&tr.ID, &tr.Title, &tr.Artist, &tr.ArtistID, &tr.Album, &tr.AlbumID, &tr.Genre,
+		&tr.ID, &tr.Title, &tr.Artist, &tr.ArtistID, &tr.AlbumArtist, &tr.Album, &tr.AlbumID, &tr.Genre,
 		&tr.Year, &tr.TrackNumber, &tr.DiscNumber, &tr.Duration, &tr.Size, &tr.BitRate,
 		&tr.Suffix, &tr.ContentType, &tr.SourceID, &srcType, &tr.Location,
 		&tr.CoverPath, &embeddedCover, &hasCover, &tr.LyricsPath, &hasLyrics,

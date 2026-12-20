@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"openmusic/server/internal/model"
@@ -139,15 +141,34 @@ func (c *Client) Test(ctx context.Context, src model.Source) (int, error) {
 
 // Scan traverses a WebDAV source recursively and returns indexed tracks.
 func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, error) {
+	return c.ScanIncremental(ctx, src, nil, nil)
+}
+
+// ScanIncremental traverses a WebDAV source recursively, skips FetchHeadMeta for
+// entries whose (URL, Size, LastModified) match existing[URL] (preserving AddedAt),
+// and fetches metadata for new/changed files using a bounded 5-worker pool.
+func (c *Client) ScanIncremental(
+	ctx context.Context,
+	src model.Source,
+	existing map[string]model.Track,
+	onProgress func(done, total int, phase string),
+) ([]model.Track, error) {
 	if err := ValidateURL(src.URL); err != nil {
 		return nil, err
 	}
+	if onProgress != nil {
+		onProgress(0, 0, "discovering")
+	}
+
 	baseURL := strings.TrimRight(src.URL, "/") + "/"
 	visited := make(map[string]bool)
 	dirEntries := make(map[string][]Entry)
 
 	var walk func(current string, depth int) error
 	walk = func(current string, depth int) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if depth > c.MaxDepth {
 			return nil
 		}
@@ -167,6 +188,9 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 		for _, e := range entries {
 			if e.IsDir {
 				if err := walk(e.URL, depth+1); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
 					// Continue scanning sibling directories when one fails
 					continue
 				}
@@ -179,10 +203,23 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 		return nil, err
 	}
 
-	var tracks []model.Track
+	type audioJob struct {
+		idx       int
+		entry     Entry
+		ext       string
+		ct        string
+		dirURL    string
+		coverURL  string
+		lyricsURL string
+		prev      model.Track
+		hasPrev   bool
+	}
+
 	now := time.Now()
 	albumMode := model.NormalizeAlbumMode(src.AlbumMode)
 	filenamePattern := model.NormalizeFilenamePattern(src.FilenamePattern)
+
+	var jobs []audioJob
 	for dirURL, entries := range dirEntries {
 		folderCover := ""
 		lrcByStem := make(map[string]string)
@@ -217,116 +254,210 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 			}
 			stemRaw := strings.TrimSuffix(e.Name, path.Ext(e.Name))
 			stemLower := strings.ToLower(stemRaw)
-			title, artist, trackNum := scanner.ParseFilenameWithPattern(stemRaw, filenamePattern)
-			folderAlbum, folderArtist := inferFromWebDAVDir(baseURL, dirURL)
-			relDir := webDAVRelDir(baseURL, dirURL)
-			albumName := folderAlbum
-			if artist == "" && albumMode != model.AlbumModeFolder {
-				artist = folderArtist
-			}
-
-			year := 0
-			genre := ""
-			discNum := 0
-			duration := 0
-			bitRate := 0
-			rgTrack := 0.0
-			rgAlbum := 0.0
-			embeddedCover := false
-			if meta, ok := c.FetchHeadMeta(ctx, e.URL, src, ext, e.Size); ok {
-				if meta.Title != "" {
-					title = meta.Title
-				}
-				if meta.Artist != "" {
-					artist = meta.Artist
-				}
-				if albumMode != model.AlbumModeFolder && meta.Album != "" {
-					albumName = meta.Album
-				}
-				if meta.Year > 0 {
-					year = meta.Year
-				}
-				if meta.Genre != "" {
-					genre = meta.Genre
-				}
-				if meta.Track > 0 {
-					trackNum = meta.Track
-				}
-				if meta.Disc > 0 {
-					discNum = meta.Disc
-				}
-				if meta.Duration > 0 {
-					duration = meta.Duration
-				}
-				if meta.BitRate > 0 {
-					bitRate = meta.BitRate
-				}
-				rgTrack = meta.ReplayGainTrack
-				rgAlbum = meta.ReplayGainAlbum
-				embeddedCover = meta.HasEmbeddedArt
-			}
-
-			if albumMode == model.AlbumModeFolder {
-				albumName = folderAlbum
-			}
-			if title == "" {
-				title = stemRaw
-			}
-			if artist == "" {
-				artist = "Unknown Artist"
-			}
-
 			coverURL := imgByStem[stemLower]
 			if coverURL == "" {
 				coverURL = folderCover
 			}
 			lyricsURL := lrcByStem[stemLower]
-
-			mod := e.LastModified
-			if mod.IsZero() {
-				mod = now
+			var prev model.Track
+			var hasPrev bool
+			if existing != nil {
+				prev, hasPrev = existing[e.URL]
 			}
-			artistID := scanner.StableID("ar", strings.ToLower(artist))
-			albumID := ""
-			if albumName != "" {
-				if albumMode == model.AlbumModeFolder && relDir != "" {
-					albumID = scanner.StableID("al", src.ID+"|"+relDir)
-				} else {
-					albumID = scanner.StableID("al", strings.ToLower(artist)+"|"+strings.ToLower(albumName))
-				}
-			}
-			trackID := scanner.StableID("tr", src.ID+"|"+e.URL)
-
-			tracks = append(tracks, model.Track{
-				ID:              trackID,
-				Title:           title,
-				Artist:          artist,
-				ArtistID:        artistID,
-				Album:           albumName,
-				AlbumID:         albumID,
-				Genre:           genre,
-				Year:            year,
-				TrackNumber:     trackNum,
-				DiscNumber:      discNum,
-				Duration:        duration,
-				Size:            e.Size,
-				BitRate:         bitRate,
-				Suffix:          strings.TrimPrefix(ext, "."),
-				ContentType:     ct,
-				SourceID:        src.ID,
-				SourceType:      model.SourceWebDAV,
-				Location:        e.URL,
-				CoverPath:       coverURL,
-				EmbeddedCover:   embeddedCover,
-				HasCover:        coverURL != "" || embeddedCover,
-				LyricsPath:      lyricsURL,
-				HasLyrics:       lyricsURL != "",
-				ReplayGainTrack: rgTrack,
-				ReplayGainAlbum: rgAlbum,
-				AddedAt:         now,
-				ModifiedAt:      mod,
+			jobs = append(jobs, audioJob{
+				idx:       len(jobs),
+				entry:     e,
+				ext:       ext,
+				ct:        ct,
+				dirURL:    dirURL,
+				coverURL:  coverURL,
+				lyricsURL: lyricsURL,
+				prev:      prev,
+				hasPrev:   hasPrev,
 			})
 		}
+	}
+
+	total := len(jobs)
+	if onProgress != nil {
+		onProgress(0, total, "scanning")
+	}
+
+	tracks := make([]model.Track, total)
+	var doneCount atomic.Int64
+	var progressMu sync.Mutex
+	reportProgress := func() {
+		d := int(doneCount.Add(1))
+		if onProgress != nil {
+			progressMu.Lock()
+			onProgress(d, total, "scanning")
+			progressMu.Unlock()
+		}
+	}
+
+	var toFetch []audioJob
+	for _, job := range jobs {
+		if job.hasPrev && webdavEntryUnchanged(job.entry, job.prev) {
+			tr := job.prev
+			tr.SourceID = src.ID
+			tr.CoverPath = job.coverURL
+			tr.LyricsPath = job.lyricsURL
+			tr.HasCover = job.coverURL != "" || tr.EmbeddedCover
+			tr.HasLyrics = job.lyricsURL != ""
+			if tr.AddedAt.IsZero() {
+				tr.AddedAt = now
+			}
+			tracks[job.idx] = tr
+			reportProgress()
+			continue
+		}
+		toFetch = append(toFetch, job)
+	}
+
+	if len(toFetch) > 0 {
+		const maxWorkers = 5
+		workers := maxWorkers
+		if len(toFetch) < workers {
+			workers = len(toFetch)
+		}
+		jobCh := make(chan audioJob, len(toFetch))
+		for _, j := range toFetch {
+			jobCh <- j
+		}
+		close(jobCh)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for job := range jobCh {
+					e := job.entry
+					stemRaw := strings.TrimSuffix(e.Name, path.Ext(e.Name))
+					title, artist, trackNum := scanner.ParseFilenameWithPattern(stemRaw, filenamePattern)
+					folderAlbum, folderArtist := inferFromWebDAVDir(baseURL, job.dirURL)
+					relDir := webDAVRelDir(baseURL, job.dirURL)
+					albumName := folderAlbum
+					if artist == "" && albumMode != model.AlbumModeFolder {
+						artist = folderArtist
+					}
+
+					albumArtist := ""
+					year := 0
+					genre := ""
+					discNum := 0
+					duration := 0
+					bitRate := 0
+					rgTrack := 0.0
+					rgAlbum := 0.0
+					embeddedCover := false
+					if ctx.Err() == nil {
+						if meta, ok := c.FetchHeadMeta(ctx, e.URL, src, job.ext, e.Size); ok {
+							if meta.Title != "" {
+								title = meta.Title
+							}
+							if meta.Artist != "" {
+								artist = meta.Artist
+							}
+							if meta.AlbumArtist != "" {
+								albumArtist = meta.AlbumArtist
+							}
+							if albumMode != model.AlbumModeFolder && meta.Album != "" {
+								albumName = meta.Album
+							}
+							if meta.Year > 0 {
+								year = meta.Year
+							}
+							if meta.Genre != "" {
+								genre = meta.Genre
+							}
+							if meta.Track > 0 {
+								trackNum = meta.Track
+							}
+							if meta.Disc > 0 {
+								discNum = meta.Disc
+							}
+							if meta.Duration > 0 {
+								duration = meta.Duration
+							}
+							if meta.BitRate > 0 {
+								bitRate = meta.BitRate
+							}
+							rgTrack = meta.ReplayGainTrack
+							rgAlbum = meta.ReplayGainAlbum
+							embeddedCover = meta.HasEmbeddedArt
+						}
+					}
+
+					if albumMode == model.AlbumModeFolder {
+						albumName = folderAlbum
+					}
+					if title == "" {
+						title = stemRaw
+					}
+					if artist == "" {
+						artist = "Unknown Artist"
+					}
+
+					mod := e.LastModified
+					if mod.IsZero() {
+						mod = now
+					}
+					addedAt := now
+					if job.hasPrev && !job.prev.AddedAt.IsZero() {
+						addedAt = job.prev.AddedAt
+					}
+
+					artistID := scanner.StableID("ar", strings.ToLower(artist))
+					albumID := ""
+					if albumName != "" {
+						if albumMode == model.AlbumModeFolder && relDir != "" {
+							albumID = scanner.StableID("al", src.ID+"|"+relDir)
+						} else {
+							albumGroupArtist := albumArtist
+							if albumGroupArtist == "" {
+								albumGroupArtist = artist
+							}
+							albumID = scanner.StableID("al", strings.ToLower(albumGroupArtist)+"|"+strings.ToLower(albumName))
+						}
+					}
+					trackID := scanner.StableID("tr", src.ID+"|"+e.URL)
+
+					tracks[job.idx] = model.Track{
+						ID:              trackID,
+						Title:           title,
+						Artist:          artist,
+						ArtistID:        artistID,
+						AlbumArtist:     albumArtist,
+						Album:           albumName,
+						AlbumID:         albumID,
+						Genre:           genre,
+						Year:            year,
+						TrackNumber:     trackNum,
+						DiscNumber:      discNum,
+						Duration:        duration,
+						Size:            e.Size,
+						BitRate:         bitRate,
+						Suffix:          strings.TrimPrefix(job.ext, "."),
+						ContentType:     job.ct,
+						SourceID:        src.ID,
+						SourceType:      model.SourceWebDAV,
+						Location:        e.URL,
+						CoverPath:       job.coverURL,
+						EmbeddedCover:   embeddedCover,
+						HasCover:        job.coverURL != "" || embeddedCover,
+						LyricsPath:      job.lyricsURL,
+						HasLyrics:       job.lyricsURL != "",
+						ReplayGainTrack: rgTrack,
+						ReplayGainAlbum: rgAlbum,
+						AddedAt:         addedAt,
+						ModifiedAt:      mod,
+					}
+					reportProgress()
+				}
+			}()
+		}
+		wg.Wait()
 	}
 
 	sort.Slice(tracks, func(i, j int) bool {
@@ -339,6 +470,16 @@ func (c *Client) Scan(ctx context.Context, src model.Source) ([]model.Track, err
 		return tracks[i].Title < tracks[j].Title
 	})
 	return tracks, nil
+}
+
+func webdavEntryUnchanged(e Entry, prev model.Track) bool {
+	if prev.Location != e.URL || prev.Size != e.Size {
+		return false
+	}
+	if e.LastModified.IsZero() {
+		return false
+	}
+	return prev.ModifiedAt.Unix() == e.LastModified.Unix()
 }
 
 // Stream proxies an audio/image/lyrics resource from WebDAV with HTTP Range passthrough.
@@ -623,6 +764,26 @@ func (c *Client) PutFile(ctx context.Context, targetURL string, src model.Source
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("PUT %s returned status %d", targetURL, resp.StatusCode)
+	}
+	return nil
+}
+
+// DeleteFile deletes a file from WebDAV via HTTP DELETE with Basic Auth.
+func (c *Client) DeleteFile(ctx context.Context, targetURL string, src model.Source) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	if src.Username != "" || src.Password != "" {
+		req.SetBasicAuth(src.Username, src.Password)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("DELETE %s returned status %d", targetURL, resp.StatusCode)
 	}
 	return nil
 }

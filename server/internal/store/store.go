@@ -1,10 +1,12 @@
 package store
 
 import (
+	"archive/zip"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,10 +33,14 @@ type Store interface {
 
 	// Library
 	ReplaceSourceTracks(sourceID string, tracks []model.Track) error
+	SyncSourceTracks(sourceID string, tracks []model.Track) error
 	UpsertTrack(tr model.Track) error
+	SaveTrackOverride(ov model.TrackOverride) (model.Track, error)
+	DeleteTrack(id string) error
 	ListTracks(q model.TrackQuery) []model.Track
 	CountTracks(q model.TrackQuery) int
 	GetTrack(id string) (model.Track, error)
+	ListDuplicateTracks() [][]model.Track
 	ListAlbums(query, artistID, sortBy string) []model.Album
 	GetAlbum(id string) (model.Album, []model.Track, error)
 	ListArtists(query string) []model.Artist
@@ -50,6 +56,7 @@ type Store interface {
 	AddTrackToPlaylist(playlistID, trackID string) (model.Playlist, error)
 	AddTrackSnapshotToPlaylist(playlistID string, snap model.TrackSnapshot) (model.Playlist, error)
 	RemoveTrackFromPlaylist(playlistID, trackID string) (model.Playlist, error)
+	ReorderPlaylistTracks(playlistID string, trackIDs []string) (model.Playlist, error)
 
 	// Starring / Favorites
 	StarTrack(username, trackID string) error
@@ -58,12 +65,19 @@ type Store interface {
 	ListStarredTracks(username string) []model.Track
 	IsTrackStarred(username, trackID string) bool
 
-	// Play History / Scrobbling
+	// Play History / Scrobbling & Stats
 	RecordPlay(username, trackID string, playedAt time.Time) error
 	RecordPlaySnapshot(username string, snap model.TrackSnapshot, playedAt time.Time) error
 	ListRecentTracks(username string, limit int) []model.Track
 	ListFrequentTracks(username string, limit int) []model.Track
 	ListPlayHistory(username string, limit int) []model.PlayEvent
+	GetListeningStats(username, rangeKey string) model.ListeningStats
+
+	// Download Jobs
+	SaveDownloadJob(job model.DownloadJob) (model.DownloadJob, error)
+	ListDownloadJobs(limit int) []model.DownloadJob
+	GetDownloadJob(id string) (model.DownloadJob, error)
+	DeleteDownloadJob(id string) error
 
 	// Users (RBAC)
 	ListUsers() []model.User
@@ -71,9 +85,10 @@ type Store interface {
 	SaveUser(u model.User) (model.User, error)
 	DeleteUser(username string) error
 
-	// Metadata flags
+	// Metadata flags & Backup
 	GetMeta(key string) (string, bool)
 	SetMeta(key, value string) error
+	BackupToFile(dstPath string) error
 }
 
 type libraryFile struct {
@@ -113,17 +128,27 @@ type usersFile struct {
 	Users []model.User `json:"users"`
 }
 
+type overridesFile struct {
+	Overrides []model.TrackOverride `json:"overrides"`
+}
+
+type downloadJobsFile struct {
+	Jobs []model.DownloadJob `json:"jobs"`
+}
+
 // JSONStore is a thread-safe, atomically persisted JSON file store.
 type JSONStore struct {
-	mu        sync.RWMutex
-	dataDir   string
-	sources   map[string]model.Source
-	tracks    map[string]model.Track
-	playlists map[string]model.Playlist
-	starred   map[string]map[string]starredEntry // username -> trackID -> starredEntry
-	history   []model.PlayEvent
-	users     map[string]model.User
-	meta      map[string]string
+	mu           sync.RWMutex
+	dataDir      string
+	sources      map[string]model.Source
+	tracks       map[string]model.Track
+	overrides    map[string]model.TrackOverride
+	playlists    map[string]model.Playlist
+	starred      map[string]map[string]starredEntry // username -> trackID -> starredEntry
+	history      []model.PlayEvent
+	users        map[string]model.User
+	downloadJobs map[string]model.DownloadJob
+	meta         map[string]string
 }
 
 // NewJSONStore initializes the store directory and loads persisted files.
@@ -132,13 +157,15 @@ func NewJSONStore(dataDir string) (*JSONStore, error) {
 		return nil, err
 	}
 	s := &JSONStore{
-		dataDir:   dataDir,
-		sources:   make(map[string]model.Source),
-		tracks:    make(map[string]model.Track),
-		playlists: make(map[string]model.Playlist),
-		starred:   make(map[string]map[string]starredEntry),
-		users:     make(map[string]model.User),
-		meta:      make(map[string]string),
+		dataDir:      dataDir,
+		sources:      make(map[string]model.Source),
+		tracks:       make(map[string]model.Track),
+		overrides:    make(map[string]model.TrackOverride),
+		playlists:    make(map[string]model.Playlist),
+		starred:      make(map[string]map[string]starredEntry),
+		users:        make(map[string]model.User),
+		downloadJobs: make(map[string]model.DownloadJob),
+		meta:         make(map[string]string),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -240,6 +267,30 @@ func (s *JSONStore) load() error {
 			s.users[strings.ToLower(u.Username)] = u
 		}
 	}
+	var of overridesFile
+	if err := readJSON(filepath.Join(s.dataDir, "overrides.json"), &of); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		for _, ov := range of.Overrides {
+			s.overrides[ov.TrackID] = ov
+			if tr, ok := s.tracks[ov.TrackID]; ok {
+				ApplyTrackOverride(&tr, ov)
+				s.tracks[ov.TrackID] = tr
+			}
+		}
+	}
+	var df downloadJobsFile
+	if err := readJSON(filepath.Join(s.dataDir, "download_jobs.json"), &df); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		for _, job := range df.Jobs {
+			s.downloadJobs[job.ID] = job
+		}
+	}
 	return nil
 }
 
@@ -305,6 +356,28 @@ func (s *JSONStore) saveUsersLocked() error {
 		return strings.ToLower(list[i].Username) < strings.ToLower(list[j].Username)
 	})
 	return writeJSONAtomic(filepath.Join(s.dataDir, "users.json"), usersFile{Users: list}, 0o600)
+}
+
+func (s *JSONStore) saveOverridesLocked() error {
+	list := make([]model.TrackOverride, 0, len(s.overrides))
+	for _, ov := range s.overrides {
+		list = append(list, ov)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].TrackID < list[j].TrackID
+	})
+	return writeJSONAtomic(filepath.Join(s.dataDir, "overrides.json"), overridesFile{Overrides: list}, 0o644)
+}
+
+func (s *JSONStore) saveDownloadJobsLocked() error {
+	list := make([]model.DownloadJob, 0, len(s.downloadJobs))
+	for _, job := range s.downloadJobs {
+		list = append(list, job)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+	return writeJSONAtomic(filepath.Join(s.dataDir, "download_jobs.json"), downloadJobsFile{Jobs: list}, 0o644)
 }
 
 func normalizeUser(username string) string {
@@ -401,6 +474,9 @@ func (s *JSONStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) e
 		}
 	}
 	for _, tr := range tracks {
+		if ov, hasOv := s.overrides[tr.ID]; hasOv {
+			ApplyTrackOverride(&tr, ov)
+		}
 		if tr.CanonicalKey == "" {
 			tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
 		}
@@ -419,9 +495,56 @@ func (s *JSONStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) e
 	return s.saveLibraryLocked()
 }
 
+func (s *JSONStore) SyncSourceTracks(sourceID string, tracks []model.Track) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existingAddedAt := make(map[string]time.Time)
+	for tid, tr := range s.tracks {
+		if tr.SourceID == sourceID {
+			existingAddedAt[tid] = tr.AddedAt
+		}
+	}
+	incomingIDs := make(map[string]bool, len(tracks))
+	for _, tr := range tracks {
+		incomingIDs[tr.ID] = true
+		if prevAdded, ok := existingAddedAt[tr.ID]; ok && !prevAdded.IsZero() {
+			tr.AddedAt = prevAdded
+		}
+		if ov, hasOv := s.overrides[tr.ID]; hasOv {
+			ApplyTrackOverride(&tr, ov)
+		}
+		if tr.CanonicalKey == "" {
+			tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
+		}
+		s.tracks[tr.ID] = tr
+	}
+	for tid := range existingAddedAt {
+		if !incomingIDs[tid] {
+			delete(s.tracks, tid)
+		}
+	}
+	if src, ok := s.sources[sourceID]; ok {
+		now := time.Now()
+		src.LastScanAt = &now
+		src.TrackCount = len(tracks)
+		src.UpdatedAt = now
+		s.sources[sourceID] = src
+		if err := s.saveSourcesLocked(); err != nil {
+			return err
+		}
+	}
+	return s.saveLibraryLocked()
+}
+
 func (s *JSONStore) UpsertTrack(tr model.Track) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if prev, ok := s.tracks[tr.ID]; ok && !prev.AddedAt.IsZero() && tr.AddedAt.IsZero() {
+		tr.AddedAt = prev.AddedAt
+	}
+	if ov, hasOv := s.overrides[tr.ID]; hasOv {
+		ApplyTrackOverride(&tr, ov)
+	}
 	if tr.CanonicalKey == "" {
 		tr.CanonicalKey = CanonicalTrackKey(tr.Artist, tr.Title)
 	}
@@ -442,6 +565,64 @@ func (s *JSONStore) UpsertTrack(tr model.Track) error {
 		}
 	}
 	return s.saveLibraryLocked()
+}
+
+func (s *JSONStore) SaveTrackOverride(ov model.TrackOverride) (model.Track, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tr, ok := s.tracks[ov.TrackID]
+	if !ok {
+		return model.Track{}, ErrNotFound
+	}
+	ov.UpdatedAt = time.Now()
+	merged := MergeTrackOverride(s.overrides[ov.TrackID], ov)
+	s.overrides[ov.TrackID] = merged
+	ApplyTrackOverride(&tr, merged)
+	s.tracks[ov.TrackID] = tr
+	if err := s.saveOverridesLocked(); err != nil {
+		return model.Track{}, err
+	}
+	if err := s.saveLibraryLocked(); err != nil {
+		return model.Track{}, err
+	}
+	return tr, nil
+}
+
+func (s *JSONStore) DeleteTrack(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tr, ok := s.tracks[id]
+	if !ok {
+		return ErrNotFound
+	}
+	delete(s.tracks, id)
+	if _, hasOv := s.overrides[id]; hasOv {
+		delete(s.overrides, id)
+		_ = s.saveOverridesLocked()
+	}
+	if src, ok := s.sources[tr.SourceID]; ok {
+		count := 0
+		for _, item := range s.tracks {
+			if item.SourceID == tr.SourceID {
+				count++
+			}
+		}
+		src.TrackCount = count
+		src.UpdatedAt = time.Now()
+		s.sources[tr.SourceID] = src
+		_ = s.saveSourcesLocked()
+	}
+	return s.saveLibraryLocked()
+}
+
+func (s *JSONStore) ListDuplicateTracks() [][]model.Track {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	all := make([]model.Track, 0, len(s.tracks))
+	for _, tr := range s.tracks {
+		all = append(all, tr)
+	}
+	return buildDuplicateGroups(all)
 }
 
 func (s *JSONStore) resolveSnapshotLocked(trackID string, snap model.TrackSnapshot) (model.Track, bool) {
@@ -485,7 +666,7 @@ func (s *JSONStore) ListTracks(q model.TrackQuery) []model.Track {
 		if q.AlbumID != "" && tr.AlbumID != q.AlbumID {
 			continue
 		}
-		if q.ArtistID != "" && tr.ArtistID != q.ArtistID {
+		if q.ArtistID != "" && !trackHasArtistID(tr, q.ArtistID) {
 			continue
 		}
 		if q.SourceID != "" && tr.SourceID != q.SourceID {
@@ -542,7 +723,7 @@ func (s *JSONStore) CountTracks(q model.TrackQuery) int {
 		if q.AlbumID != "" && tr.AlbumID != q.AlbumID {
 			continue
 		}
-		if q.ArtistID != "" && tr.ArtistID != q.ArtistID {
+		if q.ArtistID != "" && !trackHasArtistID(tr, q.ArtistID) {
 			continue
 		}
 		if q.SourceID != "" && tr.SourceID != q.SourceID {
@@ -624,9 +805,13 @@ func (s *JSONStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 		CreatedAt:  first.ModifiedAt,
 	}
 	artistSet := make(map[string]bool)
+	albumArtistSet := make(map[string]string)
 	for _, tr := range tracks {
 		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
 			artistSet[key] = true
+		}
+		if aa := strings.TrimSpace(tr.AlbumArtist); aa != "" {
+			albumArtistSet[strings.ToLower(aa)] = aa
 		}
 		al.Duration += tr.Duration
 		if al.Year == 0 && tr.Year > 0 {
@@ -640,7 +825,12 @@ func (s *JSONStore) GetAlbum(id string) (model.Album, []model.Track, error) {
 			al.CoverID = tr.ID
 		}
 	}
-	if len(artistSet) > 1 {
+	if len(albumArtistSet) == 1 {
+		for k, name := range albumArtistSet {
+			al.Artist = name
+			al.ArtistID = stableStoreID("ar", k)
+		}
+	} else if len(artistSet) > 1 {
 		al.Artist = "Various Artists"
 		al.ArtistID = ""
 	}
@@ -658,27 +848,29 @@ func (s *JSONStore) ListArtists(query string) []model.Artist {
 	albumSeen := make(map[string]map[string]bool)
 
 	for _, tr := range s.tracks {
-		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Artist) {
-			continue
-		}
-		ar, ok := artistMap[tr.ArtistID]
-		if !ok {
-			ar = &model.Artist{
-				ID:      tr.ArtistID,
-				Name:    tr.Artist,
-				CoverID: tr.ID,
+		for _, ref := range splitTrackArtists(tr) {
+			if len(tokens) > 0 && !MatchesAllTokens(tokens, ref.Name) {
+				continue
 			}
-			artistMap[tr.ArtistID] = ar
-			albumSeen[tr.ArtistID] = make(map[string]bool)
-		}
-		ar.TrackCount++
-		if tr.AlbumID != "" && tr.Album != "" && !albumSeen[tr.ArtistID][tr.AlbumID] {
-			albumSeen[tr.ArtistID][tr.AlbumID] = true
-			ar.AlbumCount++
-		}
-		if !ar.HasCover && tr.HasCover {
-			ar.HasCover = true
-			ar.CoverID = tr.ID
+			ar, ok := artistMap[ref.ID]
+			if !ok {
+				ar = &model.Artist{
+					ID:      ref.ID,
+					Name:    ref.Name,
+					CoverID: tr.ID,
+				}
+				artistMap[ref.ID] = ar
+				albumSeen[ref.ID] = make(map[string]bool)
+			}
+			ar.TrackCount++
+			if tr.AlbumID != "" && tr.Album != "" && !albumSeen[ref.ID][tr.AlbumID] {
+				albumSeen[ref.ID][tr.AlbumID] = true
+				ar.AlbumCount++
+			}
+			if !ar.HasCover && tr.HasCover {
+				ar.HasCover = true
+				ar.CoverID = tr.ID
+			}
 		}
 	}
 
@@ -696,13 +888,25 @@ func (s *JSONStore) GetArtist(id string) (model.Artist, []model.Album, []model.T
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var tracks []model.Track
+	artistName := ""
 	for _, tr := range s.tracks {
-		if tr.ArtistID == id {
+		if trackHasArtistID(tr, id) {
 			tracks = append(tracks, tr)
+			if artistName == "" {
+				for _, ref := range splitTrackArtists(tr) {
+					if ref.ID == id {
+						artistName = ref.Name
+						break
+					}
+				}
+			}
 		}
 	}
 	if len(tracks) == 0 {
 		return model.Artist{}, nil, nil, ErrNotFound
+	}
+	if artistName == "" {
+		artistName = tracks[0].Artist
 	}
 	albums := s.aggregateAlbumsLocked("", id)
 	sort.Slice(albums, func(i, j int) bool {
@@ -713,7 +917,7 @@ func (s *JSONStore) GetArtist(id string) (model.Artist, []model.Album, []model.T
 	})
 	ar := model.Artist{
 		ID:         id,
-		Name:       tracks[0].Artist,
+		Name:       artistName,
 		AlbumCount: len(albums),
 		TrackCount: len(tracks),
 		CoverID:    tracks[0].ID,
@@ -737,7 +941,9 @@ func (s *JSONStore) Counts() (tracks, albums, artists, sources int) {
 		if tr.AlbumID != "" && tr.Album != "" {
 			alSet[tr.AlbumID] = true
 		}
-		arSet[tr.ArtistID] = true
+		for _, ref := range splitTrackArtists(tr) {
+			arSet[ref.ID] = true
+		}
 	}
 	return len(s.tracks), len(alSet), len(arSet), len(s.sources)
 }
@@ -942,6 +1148,54 @@ func (s *JSONStore) RemoveTrackFromPlaylist(playlistID, trackID string) (model.P
 	pl.CoverID = ""
 	for _, tid := range filtered {
 		if tr, ok := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); ok && !tr.Unavailable {
+			pl.CoverID = tr.ID
+			break
+		}
+	}
+	pl.UpdatedAt = time.Now()
+	s.playlists[playlistID] = pl
+	if err := s.savePlaylistsLocked(); err != nil {
+		return model.Playlist{}, err
+	}
+	return pl, nil
+}
+
+func (s *JSONStore) ReorderPlaylistTracks(playlistID string, trackIDs []string) (model.Playlist, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl, ok := s.playlists[playlistID]
+	if !ok {
+		return model.Playlist{}, ErrNotFound
+	}
+	// Map both stored track IDs and resolved active track IDs to their original stored ID.
+	resolvedToStored := make(map[string]string, len(pl.TrackIDs))
+	storedSet := make(map[string]bool, len(pl.TrackIDs))
+	for _, tid := range pl.TrackIDs {
+		storedSet[tid] = true
+		resolvedToStored[tid] = tid
+		if tr, exists := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); exists {
+			resolvedToStored[tr.ID] = tid
+		}
+	}
+	reordered := make([]string, 0, len(pl.TrackIDs))
+	used := make(map[string]bool, len(pl.TrackIDs))
+	for _, reqID := range trackIDs {
+		if storedID, exists := resolvedToStored[reqID]; exists && !used[storedID] {
+			reordered = append(reordered, storedID)
+			used[storedID] = true
+		}
+	}
+	for _, tid := range pl.TrackIDs {
+		if !used[tid] {
+			reordered = append(reordered, tid)
+			used[tid] = true
+		}
+	}
+	pl.TrackIDs = reordered
+	pl.TrackCount = len(reordered)
+	pl.CoverID = ""
+	for _, tid := range reordered {
+		if tr, exists := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); exists && !tr.Unavailable {
 			pl.CoverID = tr.ID
 			break
 		}
@@ -1254,6 +1508,90 @@ func (s *JSONStore) ListFrequentTracks(username string, limit int) []model.Track
 	return out
 }
 
+func (s *JSONStore) GetListeningStats(username, rangeKey string) model.ListeningStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u := normalizeUser(username)
+	var events []model.PlayEvent
+	for _, ev := range s.history {
+		if ev.Username == u {
+			events = append(events, ev)
+		}
+	}
+	return buildListeningStats(rangeKey, events, func(snap model.TrackSnapshot) (model.Track, bool) {
+		return s.resolveSnapshotLocked(snap.TrackID, snap)
+	})
+}
+
+// --- Download Jobs ---
+
+func (s *JSONStore) SaveDownloadJob(job model.DownloadJob) (model.DownloadJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if job.ID == "" {
+		job.ID = "dl-" + randID(6)
+		job.CreatedAt = now
+	} else if existing, ok := s.downloadJobs[job.ID]; ok {
+		if job.CreatedAt.IsZero() {
+			job.CreatedAt = existing.CreatedAt
+		}
+	} else if job.CreatedAt.IsZero() {
+		job.CreatedAt = now
+	}
+	if job.Status == "" {
+		job.Status = "queued"
+	}
+	job.UpdatedAt = now
+	s.downloadJobs[job.ID] = job
+	if err := s.saveDownloadJobsLocked(); err != nil {
+		return model.DownloadJob{}, err
+	}
+	return job, nil
+}
+
+func (s *JSONStore) ListDownloadJobs(limit int) []model.DownloadJob {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	out := make([]model.DownloadJob, 0, len(s.downloadJobs))
+	for _, job := range s.downloadJobs {
+		out = append(out, job)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (s *JSONStore) GetDownloadJob(id string) (model.DownloadJob, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	job, ok := s.downloadJobs[id]
+	if !ok {
+		return model.DownloadJob{}, ErrNotFound
+	}
+	return job, nil
+}
+
+func (s *JSONStore) DeleteDownloadJob(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.downloadJobs[id]; !ok {
+		return ErrNotFound
+	}
+	delete(s.downloadJobs, id)
+	return s.saveDownloadJobsLocked()
+}
+
 // --- Users (RBAC) ---
 
 func (s *JSONStore) ListUsers() []model.User {
@@ -1337,18 +1675,64 @@ func (s *JSONStore) SetMeta(key, value string) error {
 	return writeJSONAtomic(filepath.Join(s.dataDir, "meta.json"), s.meta, 0o600)
 }
 
+func (s *JSONStore) BackupToFile(dstPath string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	tmp := dstPath + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(f)
+	entries, err := os.ReadDir(s.dataDir)
+	if err != nil {
+		_ = zw.Close()
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		srcFile, err := os.Open(filepath.Join(s.dataDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		w, err := zw.Create(e.Name())
+		if err == nil {
+			_, _ = io.Copy(w, srcFile)
+		}
+		_ = srcFile.Close()
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dstPath)
+}
+
 func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album {
 	tokens := TokenizeQuery(query)
 	albumMap := make(map[string]*model.Album)
 	albumArtists := make(map[string]map[string]bool)
+	albumAlbumArtists := make(map[string]map[string]string)
 	for _, tr := range s.tracks {
 		if tr.AlbumID == "" || tr.Album == "" {
 			continue
 		}
-		if artistID != "" && tr.ArtistID != artistID {
+		if artistID != "" && !trackHasArtistID(tr, artistID) {
 			continue
 		}
-		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.Genre) {
+		if len(tokens) > 0 && !MatchesAllTokens(tokens, tr.Album, tr.Artist, tr.AlbumArtist, tr.Genre) {
 			continue
 		}
 		al, ok := albumMap[tr.AlbumID]
@@ -1365,9 +1749,13 @@ func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album 
 			}
 			albumMap[tr.AlbumID] = al
 			albumArtists[tr.AlbumID] = make(map[string]bool)
+			albumAlbumArtists[tr.AlbumID] = make(map[string]string)
 		}
 		if key := strings.ToLower(strings.TrimSpace(tr.Artist)); key != "" {
 			albumArtists[tr.AlbumID][key] = true
+		}
+		if aa := strings.TrimSpace(tr.AlbumArtist); aa != "" {
+			albumAlbumArtists[tr.AlbumID][strings.ToLower(aa)] = aa
 		}
 		al.TrackCount++
 		al.Duration += tr.Duration
@@ -1384,7 +1772,12 @@ func (s *JSONStore) aggregateAlbumsLocked(query, artistID string) []model.Album 
 	}
 	out := make([]model.Album, 0, len(albumMap))
 	for id, al := range albumMap {
-		if len(albumArtists[id]) > 1 {
+		if len(albumAlbumArtists[id]) == 1 {
+			for k, name := range albumAlbumArtists[id] {
+				al.Artist = name
+				al.ArtistID = stableStoreID("ar", k)
+			}
+		} else if len(albumArtists[id]) > 1 {
 			al.Artist = "Various Artists"
 			al.ArtistID = ""
 		}
