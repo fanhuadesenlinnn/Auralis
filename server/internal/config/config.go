@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds runtime settings loaded from environment variables.
@@ -18,6 +19,7 @@ type Config struct {
 	AdminPassword        string
 	PublicURL            string
 	ScanOnStart          bool
+	ScanInterval         time.Duration
 	APIAuthEnabled       bool
 	AuthSecret           string
 	SessionTTLHours      int
@@ -61,6 +63,7 @@ func Load() Config {
 		AdminPassword:        getEnv("ADMIN_PASSWORD", "openmusic"),
 		PublicURL:            strings.TrimRight(getEnv("PUBLIC_URL", "http://localhost:8080"), "/"),
 		ScanOnStart:          getBoolEnv("SCAN_ON_START", true),
+		ScanInterval:         getDurationEnv("SCAN_INTERVAL", 0),
 		APIAuthEnabled:       getBoolEnv("API_AUTH_ENABLED", false),
 		AuthSecret:           strings.TrimSpace(os.Getenv("AUTH_SECRET")),
 		SessionTTLHours:      ttlHours,
@@ -89,4 +92,25 @@ func getBoolEnv(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func getDurationEnv(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" || raw == "0" || strings.EqualFold(raw, "off") || strings.EqualFold(raw, "false") {
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d > 0 {
+			return d
+		}
+		return 0
+	}
+	// Allow plain integer minutes (e.g. "60" -> 60m)
+	if mins, err := strconv.Atoi(raw); err == nil {
+		if mins > 0 {
+			return time.Duration(mins) * time.Minute
+		}
+		return 0
+	}
+	return fallback
 }

@@ -55,6 +55,20 @@ type coverFlight struct {
 	ok   bool
 }
 
+// ScanState represents the live progress and last outcome of library scanning.
+type ScanState struct {
+	Running    bool              `json:"running"`
+	SourceID   string            `json:"sourceId,omitempty"`
+	SourceName string            `json:"sourceName,omitempty"`
+	Phase      string            `json:"phase,omitempty"`
+	Done       int               `json:"done"`
+	Total      int               `json:"total"`
+	StartedAt  *time.Time        `json:"startedAt,omitempty"`
+	FinishedAt *time.Time        `json:"finishedAt,omitempty"`
+	LastResult *model.ScanResult `json:"lastResult,omitempty"`
+	Error      string            `json:"error,omitempty"`
+}
+
 // Server exposes REST API endpoints, WebSocket Connect, and static Web UI.
 type Server struct {
 	Cfg            config.Config
@@ -65,8 +79,10 @@ type Server struct {
 	LX             *lxsource.Manager
 	Sessions       *auth.SessionManager
 	TranscodeCache *transcode.Cache
+	dlMgr          *downloadManager
 	scanMu         sync.Mutex
 	scanning       bool
+	scanState      ScanState
 	loginMu        sync.Mutex
 	loginFails     map[string][]time.Time
 	coverMu        sync.Mutex
@@ -90,7 +106,7 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 	if strings.TrimSpace(cfg.DataDir) != "" {
 		tcCache = transcode.NewCache(filepath.Join(cfg.DataDir, "transcode_cache"), transcode.DefaultCacheMaxBytes)
 	}
-	return &Server{
+	s := &Server{
 		Cfg:            cfg,
 		Store:          st,
 		WebDAV:         dav,
@@ -103,6 +119,15 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		coverFlights:   make(map[string]*coverFlight),
 		coverNeg:       make(map[string]time.Time),
 	}
+	s.dlMgr = newDownloadManager(s)
+	return s
+}
+
+// Close gracefully shuts down background workers owned by Server.
+func (s *Server) Close() {
+	if s.dlMgr != nil {
+		s.dlMgr.Close()
+	}
 }
 
 // IsScanning reports whether a library scan is currently running.
@@ -110,6 +135,29 @@ func (s *Server) IsScanning() bool {
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
 	return s.scanning
+}
+
+// GetScanState returns a thread-safe snapshot of the current/last library scan state.
+func (s *Server) GetScanState() ScanState {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	cp := s.scanState
+	if cp.StartedAt != nil {
+		t := *cp.StartedAt
+		cp.StartedAt = &t
+	}
+	if cp.FinishedAt != nil {
+		t := *cp.FinishedAt
+		cp.FinishedAt = &t
+	}
+	if cp.LastResult != nil {
+		lr := *cp.LastResult
+		if len(lr.Errors) > 0 {
+			lr.Errors = append([]string(nil), lr.Errors...)
+		}
+		cp.LastResult = &lr
+	}
+	return cp
 }
 
 func (s *Server) connectUsername(r *http.Request) string {
@@ -367,6 +415,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
+	mux.HandleFunc("/api/library/scan/status", s.protect(s.handleScanStatus))
+	mux.HandleFunc("/api/library/duplicates", s.protect(s.handleDuplicates))
+	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
+	mux.HandleFunc("/api/backup/export", s.requireAdmin(s.handleBackupExport))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
 	mux.HandleFunc("/api/tracks", s.protect(s.handleTracks))
 	mux.HandleFunc("/api/tracks/batch", s.protect(s.handleTracksBatch))
@@ -378,10 +430,13 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/artists", s.protect(s.handleArtists))
 	mux.HandleFunc("/api/artists/", s.protect(s.handleArtistByID))
 	mux.HandleFunc("/api/playlists", s.protect(s.handlePlaylists))
+	mux.HandleFunc("/api/playlists/import", s.protect(s.handlePlaylistImport))
 	mux.HandleFunc("/api/playlists/", s.protect(s.handlePlaylistByID))
 	mux.HandleFunc("/api/sources", s.protect(s.handleSources))
 	mux.HandleFunc("/api/sources/", s.protect(s.handleSourceByID))
 	mux.HandleFunc("/api/download-targets", s.protect(s.handleDownloadTargets))
+	mux.HandleFunc("/api/downloads", s.protect(s.handleDownloads))
+	mux.HandleFunc("/api/downloads/", s.protect(s.handleDownloadByID))
 	mux.HandleFunc("/api/users", s.requireAdmin(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.requireAdmin(s.handleUserByName))
 	mux.HandleFunc("/api/stream/", s.protect(s.handleStream))
@@ -542,56 +597,85 @@ func (s *Server) RegisterStatic(mux *http.ServeMux) {
 	})
 }
 
-// ScanAll scans all enabled local and WebDAV sources.
-func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
+func (s *Server) buildExistingTrackMap(sourceID string) map[string]model.Track {
+	prevTracks := s.Store.ListTracks(model.TrackQuery{SourceID: sourceID})
+	existing := make(map[string]model.Track, len(prevTracks))
+	for _, tr := range prevTracks {
+		if tr.Location != "" {
+			existing[tr.Location] = tr
+		}
+	}
+	return existing
+}
+
+func (s *Server) scanSingleSource(ctx context.Context, src model.Source) error {
 	s.scanMu.Lock()
-	if s.scanning {
-		s.scanMu.Unlock()
-		return model.ScanResult{}, errors.New("a library scan is already running")
-	}
-	s.scanning = true
+	s.scanState.SourceID = src.ID
+	s.scanState.SourceName = src.Name
+	s.scanState.Phase = "discovering"
+	s.scanState.Done = 0
+	s.scanState.Total = 0
 	s.scanMu.Unlock()
-	defer func() {
-		s.scanMu.Lock()
-		s.scanning = false
-		s.scanMu.Unlock()
-		s.clearCoverNegativeCache()
-	}()
 
-	start := time.Now()
-	sources := s.Store.ListSources()
-	var errs []string
-	for _, src := range sources {
-		if !src.Enabled {
-			continue
+	existing := s.buildExistingTrackMap(src.ID)
+	onProgress := func(done, total int, phase string) {
+		s.scanMu.Lock()
+		s.scanState.Done = done
+		s.scanState.Total = total
+		if phase != "" {
+			s.scanState.Phase = phase
 		}
-		switch src.Type {
-		case model.SourceLocal:
-			tracks, err := scanner.ScanLocalDirWithOptions(src.ID, src.Path, scanner.ScanOptions{
-				AlbumMode:       src.AlbumMode,
-				FilenamePattern: src.FilenamePattern,
-			})
-			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", src.Name, err))
-				continue
-			}
-			if err := s.Store.ReplaceSourceTracks(src.ID, tracks); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: save failed: %v", src.Name, err))
-			}
-		case model.SourceWebDAV:
-			tracks, err := s.WebDAV.Scan(ctx, src)
-			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", src.Name, err))
-				continue
-			}
-			if err := s.Store.ReplaceSourceTracks(src.ID, tracks); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: save failed: %v", src.Name, err))
-			}
-		}
+		s.scanMu.Unlock()
 	}
 
+	switch src.Type {
+	case model.SourceLocal:
+		tracks, err := scanner.ScanLocalDirIncremental(src.ID, src.Path, scanner.ScanOptions{
+			AlbumMode:       src.AlbumMode,
+			FilenamePattern: src.FilenamePattern,
+		}, existing, onProgress)
+		if err != nil {
+			return fmt.Errorf("%s: %v", src.Name, err)
+		}
+		s.scanMu.Lock()
+		s.scanState.Phase = "saving"
+		s.scanMu.Unlock()
+		if err := s.Store.SyncSourceTracks(src.ID, tracks); err != nil {
+			return fmt.Errorf("%s: save failed: %v", src.Name, err)
+		}
+	case model.SourceWebDAV:
+		tracks, err := s.WebDAV.ScanIncremental(ctx, src, existing, onProgress)
+		if err != nil {
+			return fmt.Errorf("%s: %v", src.Name, err)
+		}
+		s.scanMu.Lock()
+		s.scanState.Phase = "saving"
+		s.scanMu.Unlock()
+		if err := s.Store.SyncSourceTracks(src.ID, tracks); err != nil {
+			return fmt.Errorf("%s: save failed: %v", src.Name, err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) beginScanLocked(sourceID, sourceName string) time.Time {
+	now := time.Now()
+	s.scanning = true
+	s.scanState.Running = true
+	s.scanState.SourceID = sourceID
+	s.scanState.SourceName = sourceName
+	s.scanState.Phase = "discovering"
+	s.scanState.Done = 0
+	s.scanState.Total = 0
+	s.scanState.StartedAt = &now
+	s.scanState.FinishedAt = nil
+	s.scanState.Error = ""
+	return now
+}
+
+func (s *Server) finishScan(start time.Time, errs []string) model.ScanResult {
 	trCount, alCount, arCount, srcCount := s.Store.Counts()
-	return model.ScanResult{
+	res := model.ScanResult{
 		StartedAt:  start,
 		DurationMs: time.Since(start).Milliseconds(),
 		Tracks:     trCount,
@@ -599,7 +683,115 @@ func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
 		Artists:    arCount,
 		Sources:    srcCount,
 		Errors:     errs,
-	}, nil
+	}
+	fin := time.Now()
+	resCopy := res
+	s.scanMu.Lock()
+	s.scanning = false
+	s.scanState.Running = false
+	s.scanState.Phase = "done"
+	s.scanState.FinishedAt = &fin
+	s.scanState.LastResult = &resCopy
+	if len(errs) > 0 {
+		s.scanState.Error = strings.Join(errs, "; ")
+	} else {
+		s.scanState.Error = ""
+	}
+	s.scanMu.Unlock()
+	s.clearCoverNegativeCache()
+	return res
+}
+
+// ScanAll scans all enabled local and WebDAV sources incrementally.
+func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
+	s.scanMu.Lock()
+	if s.scanning {
+		s.scanMu.Unlock()
+		return model.ScanResult{}, errors.New("a library scan is already running")
+	}
+	start := s.beginScanLocked("", "")
+	s.scanMu.Unlock()
+
+	return s.runScanAll(ctx, start), nil
+}
+
+func (s *Server) runScanAll(ctx context.Context, start time.Time) model.ScanResult {
+	sources := s.Store.ListSources()
+	var errs []string
+	for _, src := range sources {
+		if !src.Enabled {
+			continue
+		}
+		if err := s.scanSingleSource(ctx, src); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	return s.finishScan(start, errs)
+}
+
+// ScanSource scans a single local or WebDAV source incrementally.
+func (s *Server) ScanSource(ctx context.Context, sourceID string) (model.ScanResult, error) {
+	src, err := s.Store.GetSource(sourceID)
+	if err != nil {
+		return model.ScanResult{}, err
+	}
+	s.scanMu.Lock()
+	if s.scanning {
+		s.scanMu.Unlock()
+		return model.ScanResult{}, errors.New("a library scan is already running")
+	}
+	start := s.beginScanLocked(src.ID, src.Name)
+	s.scanMu.Unlock()
+
+	return s.runScanSource(ctx, src, start), nil
+}
+
+func (s *Server) runScanSource(ctx context.Context, src model.Source, start time.Time) model.ScanResult {
+	var errs []string
+	if err := s.scanSingleSource(ctx, src); err != nil {
+		errs = append(errs, err.Error())
+	}
+	return s.finishScan(start, errs)
+}
+
+func (s *Server) startAsyncScanAll() (ScanState, error) {
+	s.scanMu.Lock()
+	if s.scanning {
+		s.scanMu.Unlock()
+		return ScanState{}, errors.New("a library scan is already running")
+	}
+	start := s.beginScanLocked("", "")
+	state := s.scanState
+	s.scanMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		s.runScanAll(ctx, start)
+	}()
+	return state, nil
+}
+
+func (s *Server) startAsyncScanSource(sourceID string) (ScanState, error) {
+	src, err := s.Store.GetSource(sourceID)
+	if err != nil {
+		return ScanState{}, err
+	}
+	s.scanMu.Lock()
+	if s.scanning {
+		s.scanMu.Unlock()
+		return ScanState{}, errors.New("a library scan is already running")
+	}
+	start := s.beginScanLocked(src.ID, src.Name)
+	state := s.scanState
+	s.scanMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		s.runScanSource(ctx, src, start)
+	}()
+	return state, nil
 }
 
 // StreamTrack serves a track stream with HTTP Range passthrough by default,
@@ -857,6 +1049,26 @@ func (s *Server) clearCoverNegativeCache() {
 	s.coverMu.Unlock()
 }
 
+func (s *Server) invalidateCoverCache(trackID string) {
+	if trackID == "" {
+		return
+	}
+	s.coverMu.Lock()
+	delete(s.coverNeg, trackID)
+	s.coverMu.Unlock()
+
+	dir := s.coverCacheDir()
+	if dir == "" {
+		return
+	}
+	hash := coverCacheKeyHash(trackID)
+	if matches, err := filepath.Glob(filepath.Join(dir, hash+"*")); err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+}
+
 func parseRequestedCoverSize(raw string) int {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1107,9 +1319,10 @@ func (s *Server) resolveTrackCover(ctx context.Context, target model.Track) (str
 	var mimeType string
 	var localSidecar string
 
-	// 1. Sidecar cover file (local or WebDAV)
+	// 1. Sidecar or custom cover file (local path or WebDAV URL)
 	if target.CoverPath != "" {
-		if target.SourceType == model.SourceWebDAV {
+		isRemoteURL := strings.HasPrefix(target.CoverPath, "http://") || strings.HasPrefix(target.CoverPath, "https://")
+		if isRemoteURL && target.SourceType == model.SourceWebDAV {
 			if src, err := s.Store.GetSource(target.SourceID); err == nil {
 				if rc, err := s.WebDAV.OpenStream(ctx, target.CoverPath, src); err == nil {
 					data, rerr := io.ReadAll(io.LimitReader(rc, 10*1024*1024))
@@ -1234,7 +1447,7 @@ func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 	s.writePlaceholderCover(w, candidates[0].Album, candidates[0].Artist)
 }
 
-// ResolveLyrics resolves lyrics for a track from sidecar file -> local cache -> optional online scraper.
+// ResolveLyrics resolves lyrics for a track from sidecar file -> embedded audio tags -> local cache/custom -> optional online scraper.
 func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape bool) model.LyricsResponse {
 	var raw, source string
 
@@ -1253,7 +1466,24 @@ func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape 
 		}
 	}
 
-	// 2. Cached scraped .lrc in DATA_DIR/lyrics_cache
+	// 2. Embedded lyrics inside audio file (ID3v2 USLT/ULT, FLAC/Ogg VorbisComment, MP4 ©lyr)
+	if raw == "" && tr.Location != "" {
+		if tr.SourceType == model.SourceLocal {
+			if text, ok := scanner.ExtractEmbeddedLyrics(tr.Location); ok && strings.TrimSpace(text) != "" {
+				raw = text
+				source = "embedded"
+			}
+		} else if tr.SourceType == model.SourceWebDAV && s.WebDAV != nil {
+			if src, err := s.Store.GetSource(tr.SourceID); err == nil {
+				if text, ok := s.extractWebDAVEmbeddedLyrics(ctx, tr.Location, src, tr.Suffix); ok && strings.TrimSpace(text) != "" {
+					raw = text
+					source = "embedded"
+				}
+			}
+		}
+	}
+
+	// 3. Cached/custom .lrc in DATA_DIR/lyrics_cache
 	if raw == "" {
 		if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok {
 			raw = cached
@@ -1261,7 +1491,7 @@ func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape 
 		}
 	}
 
-	// 3. Optional online LrcLib scraper with local cache writeback
+	// 4. Optional online LrcLib scraper with local cache writeback
 	if raw == "" && allowScrape && s.Scraper != nil {
 		if fetched, srcName, err := s.Scraper.Fetch(ctx, tr); err == nil && strings.TrimSpace(fetched) != "" {
 			raw = fetched
@@ -1285,6 +1515,40 @@ func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape 
 		parsed.Lines = []model.LyricLine{}
 	}
 	return parsed
+}
+
+func (s *Server) extractWebDAVEmbeddedLyrics(ctx context.Context, targetURL string, src model.Source, suffix string) (string, bool) {
+	if s.WebDAV == nil || s.WebDAV.HTTPClient == nil {
+		return "", false
+	}
+	const maxHead = 512 * 1024
+	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxHead-1))
+	if src.Username != "" || src.Password != "" {
+		req.SetBasicAuth(src.Username, src.Password)
+	}
+	resp, err := s.WebDAV.HTTPClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHead))
+	if err != nil && len(data) == 0 {
+		return "", false
+	}
+	ext := suffix
+	if ext == "" {
+		ext = filepath.Ext(targetURL)
+	}
+	return scanner.ExtractEmbeddedLyricsFromBytes(ext, data)
 }
 
 func (s *Server) writePlaceholderCover(w http.ResponseWriter, title, subtitle string) {
@@ -1338,12 +1602,86 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	asyncParam := strings.TrimSpace(r.URL.Query().Get("async"))
+	if asyncParam == "1" || strings.EqualFold(asyncParam, "true") {
+		state, err := s.startAsyncScanAll()
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, state)
+		return
+	}
 	res, err := s.ScanAll(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleScanStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.GetScanState())
+}
+
+func (s *Server) handleDuplicates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	groups := s.Store.ListDuplicateTracks()
+	if groups == nil {
+		groups = [][]model.Track{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rangeKey := r.URL.Query().Get("range")
+	stats := s.Store.GetListeningStats(s.currentUsername(r), rangeKey)
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tmpDir, err := os.MkdirTemp("", "auralis-backup-*")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create temp backup dir"})
+		return
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	filename := fmt.Sprintf("auralis-backup-%s.db", time.Now().Format("20060102"))
+	tmpPath := filepath.Join(tmpDir, filename)
+	if err := s.Store.BackupToFile(tmpPath); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "backup failed: " + err.Error()})
+		return
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read backup file"})
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	if fi, err := f.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }
 
 func (s *Server) annotateStarred(username string, tracks []model.Track) []model.Track {
@@ -1655,21 +1993,206 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// PUT /api/tracks/{id}/cover (admin only)
+	if len(parts) == 2 && parts[1] == "cover" {
+		if r.Method != http.MethodPut && r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.ensureAdmin(w, r) {
+			return
+		}
+		if _, err := s.Store.GetTrack(id); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+			return
+		}
+		const maxCoverUpload = 8 << 20 // 8 MiB
+		var imgData []byte
+		ctHeader := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if strings.HasPrefix(ctHeader, "multipart/form-data") {
+			r.Body = http.MaxBytesReader(w, r.Body, maxCoverUpload+128*1024)
+			if err := r.ParseMultipartForm(maxCoverUpload); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload or file exceeds 8 MiB"})
+				return
+			}
+			f, _, err := r.FormFile("file")
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing 'file' form field"})
+				return
+			}
+			defer f.Close()
+			data, err := io.ReadAll(io.LimitReader(f, maxCoverUpload+1))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read uploaded file"})
+				return
+			}
+			imgData = data
+		} else {
+			data, err := io.ReadAll(io.LimitReader(r.Body, maxCoverUpload+1))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read image body"})
+				return
+			}
+			imgData = data
+		}
+		if len(imgData) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty cover image"})
+			return
+		}
+		if len(imgData) > maxCoverUpload {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "cover image exceeds 8 MiB limit"})
+			return
+		}
+		detected := strings.ToLower(http.DetectContentType(imgData))
+		var ext string
+		switch detected {
+		case "image/jpeg":
+			ext = ".jpg"
+		case "image/png":
+			ext = ".png"
+		case "image/webp":
+			ext = ".webp"
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported image format; use JPEG, PNG, or WebP"})
+			return
+		}
+		coverDir := filepath.Join(s.Cfg.DataDir, "custom_covers")
+		if err := os.MkdirAll(coverDir, 0o755); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create custom covers directory"})
+			return
+		}
+		safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_", "\x00", "").Replace(strings.TrimSpace(id))
+		if safeID == "" {
+			safeID = "track"
+		}
+		// Remove any previous custom cover with a different extension
+		for _, oldExt := range []string{".jpg", ".png", ".webp"} {
+			if oldExt != ext {
+				_ = os.Remove(filepath.Join(coverDir, safeID+oldExt))
+			}
+		}
+		finalPath := filepath.Join(coverDir, safeID+ext)
+		tmpFile, err := os.CreateTemp(coverDir, ".custom-cover-*.tmp")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to write custom cover"})
+			return
+		}
+		tmpPath := tmpFile.Name()
+		if _, err := tmpFile.Write(imgData); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to write custom cover"})
+			return
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save custom cover"})
+			return
+		}
+		_ = os.Chmod(tmpPath, 0o644)
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			_ = os.Remove(tmpPath)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save custom cover"})
+			return
+		}
+		if _, err := s.Store.SaveTrackOverride(model.TrackOverride{
+			TrackID:   id,
+			CoverPath: &finalPath,
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		s.invalidateCoverCache(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
 	if len(parts) > 1 {
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method != http.MethodGet {
+
+	switch r.Method {
+	case http.MethodGet:
+		tr, err := s.Store.GetTrack(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+			return
+		}
+		tr.Starred = s.Store.IsTrackStarred(user, tr.ID)
+		writeJSON(w, http.StatusOK, tr)
+	case http.MethodPatch:
+		if !s.ensureAdmin(w, r) {
+			return
+		}
+		var body struct {
+			Title       *string `json:"title"`
+			Artist      *string `json:"artist"`
+			Album       *string `json:"album"`
+			AlbumArtist *string `json:"albumArtist"`
+			Genre       *string `json:"genre"`
+			Year        *int    `json:"year"`
+			TrackNumber *int    `json:"trackNumber"`
+			DiscNumber  *int    `json:"discNumber"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+			return
+		}
+		updated, err := s.Store.SaveTrackOverride(model.TrackOverride{
+			TrackID:     id,
+			Title:       body.Title,
+			Artist:      body.Artist,
+			Album:       body.Album,
+			AlbumArtist: body.AlbumArtist,
+			Genre:       body.Genre,
+			Year:        body.Year,
+			TrackNumber: body.TrackNumber,
+			DiscNumber:  body.DiscNumber,
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		updated.Starred = s.Store.IsTrackStarred(user, updated.ID)
+		writeJSON(w, http.StatusOK, updated)
+	case http.MethodDelete:
+		if !s.ensureAdmin(w, r) {
+			return
+		}
+		tr, err := s.Store.GetTrack(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+			return
+		}
+		if err := s.Store.DeleteTrack(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		s.invalidateCoverCache(id)
+		delFile := strings.TrimSpace(r.URL.Query().Get("deleteFile"))
+		fileDeleted := false
+		if delFile == "1" || strings.EqualFold(delFile, "true") {
+			if tr.SourceType == model.SourceLocal && tr.Location != "" {
+				if err := os.Remove(tr.Location); err == nil {
+					fileDeleted = true
+				}
+			} else if tr.SourceType == model.SourceWebDAV && tr.Location != "" && s.WebDAV != nil {
+				if src, err := s.Store.GetSource(tr.SourceID); err == nil {
+					if err := s.WebDAV.DeleteFile(r.Context(), tr.Location, src); err == nil {
+						fileDeleted = true
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id, "fileDeleted": fileDeleted})
+	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
 	}
-	tr, err := s.Store.GetTrack(id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
-		return
-	}
-	tr.Starred = s.Store.IsTrackStarred(user, tr.ID)
-	writeJSON(w, http.StatusOK, tr)
 }
 
 func (s *Server) handleStarred(w http.ResponseWriter, r *http.Request) {
@@ -1912,6 +2435,105 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "order" {
+		if r.Method != http.MethodPut {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			TrackIDs []string `json:"trackIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+			return
+		}
+		pl, err := s.Store.ReorderPlaylistTracks(id, body.TrackIDs)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, pl)
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "export" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		pl, tracks, err := s.Store.GetPlaylist(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist not found"})
+			return
+		}
+		format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+		if format == "" {
+			format = "m3u8"
+		}
+		safeName := sanitizePathSegment(pl.Name)
+		if safeName == "" {
+			safeName = pl.ID
+		}
+		if format == "json" {
+			type exportedTrack struct {
+				TrackID  string `json:"trackId,omitempty"`
+				Title    string `json:"title"`
+				Artist   string `json:"artist"`
+				Album    string `json:"album,omitempty"`
+				Duration int    `json:"duration,omitempty"`
+				Location string `json:"location,omitempty"`
+			}
+			items := make([]exportedTrack, 0, len(tracks))
+			for _, tr := range tracks {
+				items = append(items, exportedTrack{
+					TrackID:  tr.ID,
+					Title:    tr.Title,
+					Artist:   tr.Artist,
+					Album:    tr.Album,
+					Duration: tr.Duration,
+					Location: tr.Location,
+				})
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(safeName+".json"))
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":        pl.Name,
+				"description": pl.Description,
+				"exportedAt":  time.Now().UTC().Format(time.RFC3339),
+				"tracks":      items,
+			})
+			return
+		}
+		var b strings.Builder
+		b.WriteString("#EXTM3U\n")
+		for _, tr := range tracks {
+			dur := tr.Duration
+			if dur < 0 {
+				dur = 0
+			}
+			display := tr.Title
+			if strings.TrimSpace(tr.Artist) != "" {
+				display = tr.Artist + " - " + tr.Title
+			}
+			b.WriteString(fmt.Sprintf("#EXTINF:%d,%s\n", dur, display))
+			loc := tr.Location
+			if loc == "" {
+				loc = tr.ID
+			}
+			b.WriteString(loc + "\n")
+		}
+		w.Header().Set("Content-Type", "audio/x-mpegurl; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(safeName+".m3u8"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, b.String())
+		return
+	}
+
 	if len(parts) > 1 {
 		http.NotFound(w, r)
 		return
@@ -1958,6 +2580,215 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+type importedTrackEntry struct {
+	Title    string `json:"title"`
+	Artist   string `json:"artist"`
+	Album    string `json:"album"`
+	Duration int    `json:"duration"`
+	Location string `json:"location"`
+}
+
+func parseM3UEntries(content string) []importedTrackEntry {
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n"), "\n")
+	var out []importedTrackEntry
+	var pending *importedTrackEntry
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#EXTINF:") {
+			rest := strings.TrimPrefix(line, "#EXTINF:")
+			dur := 0
+			display := ""
+			if comma := strings.IndexByte(rest, ','); comma >= 0 {
+				if d, err := strconv.Atoi(strings.TrimSpace(rest[:comma])); err == nil && d > 0 {
+					dur = d
+				}
+				display = strings.TrimSpace(rest[comma+1:])
+			}
+			var artist, title string
+			if parts := strings.SplitN(display, " - ", 2); len(parts) == 2 {
+				artist = strings.TrimSpace(parts[0])
+				title = strings.TrimSpace(parts[1])
+			} else {
+				title = display
+			}
+			pending = &importedTrackEntry{
+				Title:    title,
+				Artist:   artist,
+				Duration: dur,
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if pending != nil {
+			pending.Location = line
+			if pending.Title == "" {
+				stem := strings.TrimSuffix(filepath.Base(line), filepath.Ext(line))
+				t, a, _ := scanner.ParseFilename(stem)
+				pending.Title = t
+				if pending.Artist == "" {
+					pending.Artist = a
+				}
+			}
+			out = append(out, *pending)
+			pending = nil
+		} else {
+			stem := strings.TrimSuffix(filepath.Base(line), filepath.Ext(line))
+			t, a, _ := scanner.ParseFilename(stem)
+			out = append(out, importedTrackEntry{
+				Title:    t,
+				Artist:   a,
+				Location: line,
+			})
+		}
+	}
+	if pending != nil && pending.Title != "" {
+		out = append(out, *pending)
+	}
+	return out
+}
+
+func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Name        string               `json:"name"`
+		Description string               `json:"description"`
+		Format      string               `json:"format"`
+		Content     string               `json:"content"`
+		Tracks      []importedTrackEntry `json:"tracks"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+
+	entries := body.Tracks
+	if len(entries) == 0 && strings.TrimSpace(body.Content) != "" {
+		fmtKey := strings.ToLower(strings.TrimSpace(body.Format))
+		trimmed := strings.TrimSpace(body.Content)
+		if fmtKey == "json" || (fmtKey == "" && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "["))) {
+			var obj struct {
+				Name        string               `json:"name"`
+				Description string               `json:"description"`
+				Tracks      []importedTrackEntry `json:"tracks"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj.Tracks) > 0 {
+				entries = obj.Tracks
+				if strings.TrimSpace(body.Name) == "" && strings.TrimSpace(obj.Name) != "" {
+					body.Name = obj.Name
+				}
+				if strings.TrimSpace(body.Description) == "" && strings.TrimSpace(obj.Description) != "" {
+					body.Description = obj.Description
+				}
+			} else {
+				var arr []importedTrackEntry
+				if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json playlist content"})
+					return
+				}
+				entries = arr
+			}
+		} else {
+			entries = parseM3UEntries(trimmed)
+		}
+	}
+
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = "Imported Playlist"
+	}
+	pl, err := s.Store.CreatePlaylist(name, strings.TrimSpace(body.Description))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	allTracks := s.Store.ListTracks(model.TrackQuery{})
+	byLocation := make(map[string]model.Track, len(allTracks))
+	byCanon := make(map[string][]model.Track, len(allTracks))
+	for _, tr := range allTracks {
+		if tr.Location != "" {
+			byLocation[tr.Location] = tr
+		}
+		ck := tr.CanonicalKey
+		if ck == "" {
+			ck = store.CanonicalTrackKey(tr.Artist, tr.Title)
+		}
+		if ck != "" {
+			byCanon[ck] = append(byCanon[ck], tr)
+		}
+	}
+
+	matchedCount := 0
+	unmatchedCount := 0
+	for _, entry := range entries {
+		title := strings.TrimSpace(entry.Title)
+		artist := strings.TrimSpace(entry.Artist)
+		album := strings.TrimSpace(entry.Album)
+		loc := strings.TrimSpace(entry.Location)
+		if title == "" && loc == "" {
+			continue
+		}
+
+		var matched model.Track
+		found := false
+		if loc != "" {
+			if tr, ok := byLocation[loc]; ok {
+				matched = tr
+				found = true
+			}
+		}
+		ck := store.CanonicalTrackKey(artist, title)
+		if !found && ck != "" {
+			if cands := byCanon[ck]; len(cands) > 0 {
+				if best, ok := store.PickBestTrack(cands, entry.Duration); ok {
+					matched = best
+					found = true
+				}
+			}
+		}
+
+		if found {
+			if updated, err := s.Store.AddTrackToPlaylist(pl.ID, matched.ID); err == nil {
+				pl = updated
+			}
+			matchedCount++
+		} else {
+			if title == "" {
+				title = loc
+			}
+			snapID := scanner.StableID("imp", ck+"|"+title+"|"+artist+"|"+album)
+			snap := model.TrackSnapshot{
+				TrackID:      snapID,
+				CanonicalKey: ck,
+				Title:        title,
+				Artist:       artist,
+				Album:        album,
+				Duration:     entry.Duration,
+				SourceType:   string(model.SourceOnline),
+			}
+			if updated, err := s.Store.AddTrackSnapshotToPlaylist(pl.ID, snap); err == nil {
+				pl = updated
+			}
+			unmatchedCount++
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"playlist":  pl,
+		"matched":   matchedCount,
+		"unmatched": unmatchedCount,
+		"total":     matchedCount + unmatchedCount,
+	})
 }
 
 func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
@@ -2072,6 +2903,41 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "WebDAV connection succeeded", "discoveredFiles": count})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "scan" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.ensureAdmin(w, r) {
+			return
+		}
+		if _, err := s.Store.GetSource(id); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+			return
+		}
+		asyncParam := strings.TrimSpace(r.URL.Query().Get("async"))
+		if asyncParam == "1" || strings.EqualFold(asyncParam, "true") {
+			state, err := s.startAsyncScanSource(id)
+			if err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusAccepted, state)
+			return
+		}
+		res, err := s.ScanSource(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "source not found"})
+				return
+			}
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 
@@ -2318,10 +3184,77 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// GET /api/lyrics/{id}/search searches candidate lyrics from LrcLib for manual picking
+	if len(parts) == 2 && parts[1] == "search" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		title := strings.TrimSpace(r.URL.Query().Get("title"))
+		artist := strings.TrimSpace(r.URL.Query().Get("artist"))
+		if q != "" && title == "" {
+			title = q
+		}
+		if title == "" && artist == "" {
+			if tr, err := s.Store.GetTrack(id); err == nil {
+				title = tr.Title
+				artist = tr.Artist
+			}
+		}
+		if title == "" && artist == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"candidates": []lyrics.Candidate{}})
+			return
+		}
+		type lyricsCandidateSearcher interface {
+			SearchCandidates(ctx context.Context, title, artist string) ([]lyrics.Candidate, error)
+		}
+		searcher, ok := s.Scraper.(lyricsCandidateSearcher)
+		if !ok || searcher == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"candidates": []lyrics.Candidate{}})
+			return
+		}
+		cands, err := searcher.SearchCandidates(r.Context(), title, artist)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		if cands == nil {
+			cands = []lyrics.Candidate{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"candidates": cands})
+		return
+	}
+
 	if len(parts) > 1 {
 		http.NotFound(w, r)
 		return
 	}
+
+	if r.Method == http.MethodPut {
+		var body struct {
+			Raw string `json:"raw"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+			return
+		}
+		if err := lyrics.SaveCustom(s.Cfg.DataDir, id, body.Raw); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		parsed := scanner.ParseLRC(body.Raw)
+		parsed.TrackID = id
+		if strings.TrimSpace(body.Raw) != "" {
+			parsed.Source = "custom"
+		}
+		if parsed.Lines == nil {
+			parsed.Lines = []model.LyricLine{}
+		}
+		writeJSON(w, http.StatusOK, parsed)
+		return
+	}
+
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return

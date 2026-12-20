@@ -29,7 +29,8 @@ export const api = {
   authLogin: (username, password) =>
     request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   authLogout: () => request('/api/auth/logout', { method: 'POST' }),
-  scanLibrary: () => request('/api/library/scan', { method: 'POST' }),
+  scanLibrary: (asyncScan = false) =>
+    request(`/api/library/scan${asyncScan ? '?async=1' : ''}`, { method: 'POST' }),
   tracks: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
     return request(`/api/tracks${qs ? `?${qs}` : ''}`);
@@ -55,6 +56,27 @@ export const api = {
   },
   updateTrack: (id, patch = {}) =>
     request(`/api/tracks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  uploadTrackCover: async (id, file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`/api/tracks/${encodeURIComponent(id)}/cover`, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      body: fd,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    if (!res.ok) {
+      if (res.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('auralis-auth-required'));
+      }
+      const err = new Error((data && data.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  },
   deleteTrack: (id, deleteFile = false) =>
     request(`/api/tracks/${encodeURIComponent(id)}${deleteFile ? '?deleteFile=1' : ''}`, { method: 'DELETE' }),
   starred: () => request('/api/starred'),
@@ -116,8 +138,8 @@ export const api = {
     request(`/api/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testSource: (id) =>
     request(`/api/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
-  scanSource: (id) =>
-    request(`/api/sources/${encodeURIComponent(id)}/scan`, { method: 'POST' }),
+  scanSource: (id, asyncScan = false) =>
+    request(`/api/sources/${encodeURIComponent(id)}/scan${asyncScan ? '?async=1' : ''}`, { method: 'POST' }),
   scanStatus: () => request('/api/library/scan/status'),
   duplicates: () => request('/api/library/duplicates'),
   stats: (range = 'all') => request(`/api/stats?range=${encodeURIComponent(range || 'all')}`),

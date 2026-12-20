@@ -44,11 +44,15 @@ func main() {
 
 	dav := webdav.NewClient()
 	apiSrv := api.NewServer(cfg, st, dav)
+	defer apiSrv.Close()
 	subSrv := opensubsonic.NewHandler(cfg, st, apiSrv)
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
 
 	if cfg.ScanOnStart {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			ctx, cancel := context.WithTimeout(bgCtx, 5*time.Minute)
 			defer cancel()
 			res, err := apiSrv.ScanAll(ctx)
 			if err != nil {
@@ -57,6 +61,30 @@ func main() {
 			}
 			log.Printf("initial scan done in %dms: %d tracks, %d albums, %d artists (%d errors)",
 				res.DurationMs, res.Tracks, res.Albums, res.Artists, len(res.Errors))
+		}()
+	}
+
+	if cfg.ScanInterval > 0 {
+		go func() {
+			ticker := time.NewTicker(cfg.ScanInterval)
+			defer ticker.Stop()
+			log.Printf("scheduled auto-scan enabled (interval=%s)", cfg.ScanInterval)
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-ticker.C:
+					ctx, cancel := context.WithTimeout(bgCtx, 10*time.Minute)
+					res, err := apiSrv.ScanAll(ctx)
+					cancel()
+					if err != nil {
+						log.Printf("scheduled scan skipped: %v", err)
+						continue
+					}
+					log.Printf("scheduled scan done in %dms: %d tracks, %d albums, %d artists (%d errors)",
+						res.DurationMs, res.Tracks, res.Albums, res.Artists, len(res.Errors))
+				}
+			}
 		}()
 	}
 
@@ -96,6 +124,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	log.Println("shutting down auralis...")
+	bgCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
@@ -247,7 +276,7 @@ func withCORS(allowed string, next http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
 		if r.Method == http.MethodOptions {

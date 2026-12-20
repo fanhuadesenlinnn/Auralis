@@ -2,6 +2,7 @@ package config
 
 import (
 	"testing"
+	"time"
 )
 
 func TestLoadDefaults(t *testing.T) {
@@ -119,5 +120,24 @@ func TestGetBoolEnv(t *testing.T) {
 	}
 	if got := getBoolEnv("TEST_BOOL", false); got {
 		t.Errorf("invalid bool should fall back to default false")
+	}
+}
+
+func TestScanIntervalEnv(t *testing.T) {
+	t.Setenv("SCAN_INTERVAL", "")
+	if got := Load().ScanInterval; got != 0 {
+		t.Fatalf("default ScanInterval = %v, want 0", got)
+	}
+	t.Setenv("SCAN_INTERVAL", "30m")
+	if got := Load().ScanInterval; got != 30*time.Minute {
+		t.Fatalf("ScanInterval(30m) = %v, want 30m", got)
+	}
+	t.Setenv("SCAN_INTERVAL", "45")
+	if got := Load().ScanInterval; got != 45*time.Minute {
+		t.Fatalf("ScanInterval(45) = %v, want 45m", got)
+	}
+	t.Setenv("SCAN_INTERVAL", "0")
+	if got := Load().ScanInterval; got != 0 {
+		t.Fatalf("ScanInterval(0) = %v, want 0", got)
 	}
 }
