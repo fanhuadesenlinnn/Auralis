@@ -43,6 +43,20 @@ export const api = {
     return request(`/api/search${qs ? `?${qs}` : ''}`, signal ? { signal } : {});
   },
   track: (id) => request(`/api/tracks/${encodeURIComponent(id)}`),
+  tracksBatch: (ids = []) =>
+    request('/api/tracks/batch', { method: 'POST', body: JSON.stringify({ ids: Array.isArray(ids) ? ids : [] }) }),
+  similarTracks: (id, excludeIds = []) => {
+    const qs = new URLSearchParams();
+    if (Array.isArray(excludeIds) && excludeIds.length) {
+      qs.set('exclude', excludeIds.filter(Boolean).join(','));
+    }
+    const qStr = qs.toString();
+    return request(`/api/tracks/${encodeURIComponent(id)}/similar${qStr ? `?${qStr}` : ''}`);
+  },
+  updateTrack: (id, patch = {}) =>
+    request(`/api/tracks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  deleteTrack: (id, deleteFile = false) =>
+    request(`/api/tracks/${encodeURIComponent(id)}${deleteFile ? '?deleteFile=1' : ''}`, { method: 'DELETE' }),
   starred: () => request('/api/starred'),
   starTrack: (id, snapshot = null) =>
     request(`/api/tracks/${encodeURIComponent(id)}/star`, {
@@ -83,6 +97,15 @@ export const api = {
     request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`, {
       method: 'DELETE',
     }),
+  reorderPlaylist: (id, trackIds = []) =>
+    request(`/api/playlists/${encodeURIComponent(id)}/order`, {
+      method: 'PUT',
+      body: JSON.stringify({ trackIds: Array.isArray(trackIds) ? trackIds : [] }),
+    }),
+  importPlaylist: (payload = {}) =>
+    request('/api/playlists/import', { method: 'POST', body: JSON.stringify(payload) }),
+  exportPlaylistUrl: (id, fmt = 'm3u8') =>
+    `/api/playlists/${encodeURIComponent(id)}/export?format=${encodeURIComponent(fmt || 'm3u8')}`,
   sources: () => request('/api/sources'),
   downloadTargets: () => request('/api/download-targets'),
   createSource: (payload) =>
@@ -93,6 +116,19 @@ export const api = {
     request(`/api/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testSource: (id) =>
     request(`/api/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  scanSource: (id) =>
+    request(`/api/sources/${encodeURIComponent(id)}/scan`, { method: 'POST' }),
+  scanStatus: () => request('/api/library/scan/status'),
+  duplicates: () => request('/api/library/duplicates'),
+  stats: (range = 'all') => request(`/api/stats?range=${encodeURIComponent(range || 'all')}`),
+  backupUrl: () => '/api/backup/export',
+  createDownload: (payload = {}) =>
+    request('/api/downloads', { method: 'POST', body: JSON.stringify(payload) }),
+  listDownloads: () => request('/api/downloads'),
+  retryDownload: (id) =>
+    request(`/api/downloads/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+  cancelDownload: (id) =>
+    request(`/api/downloads/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   users: () => request('/api/users'),
   createUser: (payload) =>
     request('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
@@ -116,6 +152,25 @@ export const api = {
     request(`/api/lyrics/${encodeURIComponent(id)}/fetch`, {
       method: 'POST',
       ...(payload ? { body: JSON.stringify(payload) } : {}),
+    }),
+  searchLyrics: (id, q = '') => {
+    const qs = new URLSearchParams();
+    if (typeof q === 'string') {
+      if (q.trim()) qs.set('q', q.trim());
+    } else if (q && typeof q === 'object') {
+      Object.entries(q).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && String(v).trim() !== '') {
+          qs.set(k, String(v).trim());
+        }
+      });
+    }
+    const qStr = qs.toString();
+    return request(`/api/lyrics/${encodeURIComponent(id)}/search${qStr ? `?${qStr}` : ''}`);
+  },
+  saveLyrics: (id, raw) =>
+    request(`/api/lyrics/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ raw: String(raw ?? '') }),
     }),
   connectDevices: () => request('/api/connect/devices'),
   subsonicInfo: () => request('/api/subsonic/info'),

@@ -485,7 +485,7 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 
 	// Branch: WebDAV write via MKCOL + PUT
 	if targetSrc.Type == model.SourceWebDAV {
-		tmpFile, err := os.CreateTemp("", ".auralis-dav-dl-*.tmp")
+		tmpFile, err := os.CreateTemp("", ".auralis-dav-dl-*"+ext)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建临时文件失败: " + err.Error()})
 			return
@@ -636,6 +636,12 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if !tr.HasCover && strings.TrimSpace(body.Cover) != "" {
+			if s.cacheExternalTrackCover(r.Context(), tr.ID, body.Cover) {
+				tr.HasCover = true
+			}
+		}
+
 		if err := s.Store.UpsertTrack(tr); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入曲库索引失败: " + err.Error()})
 			return
@@ -782,6 +788,12 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !tr.HasCover && strings.TrimSpace(body.Cover) != "" {
+		if s.cacheExternalTrackCover(r.Context(), tr.ID, body.Cover) {
+			tr.HasCover = true
+		}
+	}
+
 	if err := s.Store.UpsertTrack(tr); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入曲库索引失败: " + err.Error()})
 		return
@@ -850,3 +862,43 @@ func contentTypeForExt(ext string) string {
 
 // nodeAvailable tells the settings UI whether the server can spawn the JS host.
 func nodeAvailable() bool { _, err := exec.LookPath("node"); return err == nil }
+
+// cacheExternalTrackCover fetches a validated external cover image URL and saves it
+// into <DATA_DIR>/cover_cache/ so freshly downloaded LX tracks have covers immediately.
+func (s *Server) cacheExternalTrackCover(ctx context.Context, trackID, coverURL string) bool {
+	coverURL = strings.TrimSpace(coverURL)
+	if trackID == "" || coverURL == "" {
+		return false
+	}
+	if err := lxsource.ValidateExternalAudioURL(coverURL); err != nil {
+		return false
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, coverURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis cover fetcher)")
+	resp, err := lxStreamHTTPClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 5*1024*1024))
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "image/") {
+		ct = strings.ToLower(http.DetectContentType(data))
+	}
+	if !strings.HasPrefix(ct, "image/") {
+		return false
+	}
+	savedPath, err := s.SaveTrackCoverToCache(trackID, data, ct)
+	return err == nil && savedPath != ""
+}

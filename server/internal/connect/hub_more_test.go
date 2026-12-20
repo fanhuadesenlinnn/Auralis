@@ -260,3 +260,75 @@ func (w *writeBuf) Read(p []byte) (int, error) {
 	w.data = w.data[n:]
 	return n, nil
 }
+
+func TestHubUserPartitioningAndQueueSnapshot(t *testing.T) {
+	h := NewHub()
+	alice1, peerAlice1 := newPipeClient(t, "dev-a1")
+	alice1.user = "alice"
+	alice2, peerAlice2 := newPipeClient(t, "dev-a2")
+	alice2.user = "alice"
+	bob1, peerBob1 := newPipeClient(t, "dev-b1")
+	bob1.user = "bob"
+
+	h.register(alice1)
+	h.register(alice2)
+	h.register(bob1)
+	_ = readEnvelope(t, peerAlice1)
+	_ = readEnvelope(t, peerAlice1)
+	_ = readEnvelope(t, peerAlice2)
+	_ = readEnvelope(t, peerBob1)
+
+	if len(h.ListDevicesForUser("alice")) != 2 {
+		t.Fatalf("alice devices = %d, want 2", len(h.ListDevicesForUser("alice")))
+	}
+	if len(h.ListDevicesForUser("bob")) != 1 {
+		t.Fatalf("bob devices = %d, want 1", len(h.ListDevicesForUser("bob")))
+	}
+	if len(h.ListDevicesForUser("default")) != 0 {
+		t.Fatalf("default devices = %d, want 0", len(h.ListDevicesForUser("default")))
+	}
+
+	// Publish full queue + currentTrack snapshot from alice1
+	snap := json.RawMessage(`{"id":"lx-1","title":"Song X","sourceType":"online"}`)
+	h.handleEnvelope(alice1, Envelope{
+		Type: "state_update",
+		State: &PlaybackState{
+			TrackID:      "lx-1",
+			Title:        "Song X",
+			Artist:       "Artist Y",
+			Album:        "Album Z",
+			Playing:      true,
+			PositionMs:   12345,
+			Volume:       0.8,
+			Queue:        []string{"lx-1", "tr-2", "tr-3"},
+			CurrentTrack: snap,
+		},
+	})
+	env := readEnvelope(t, peerAlice2)
+	if env.Type != "state_update" || env.State == nil || len(env.State.Queue) != 3 || string(env.State.CurrentTrack) != string(snap) {
+		t.Fatalf("alice2 did not receive full queue/snapshot: %+v", env)
+	}
+
+	// Transfer playback to alice2: queue + currentTrack must survive transfer
+	h.handleEnvelope(alice1, Envelope{Type: "transfer_playback", TargetDeviceID: "dev-a2"})
+	trEnv1 := readEnvelope(t, peerAlice1)
+	trEnv2 := readEnvelope(t, peerAlice2)
+	if trEnv1.Type != "transfer_playback" || trEnv2.Type != "transfer_playback" {
+		t.Fatalf("unexpected transfer envs: %+v / %+v", trEnv1, trEnv2)
+	}
+	if trEnv2.State == nil || len(trEnv2.State.Queue) != 3 || string(trEnv2.State.CurrentTrack) != string(snap) {
+		t.Fatalf("queue/snapshot lost on transfer: %+v", trEnv2.State)
+	}
+	_ = readEnvelope(t, peerAlice1) // devices_update
+	_ = readEnvelope(t, peerAlice2) // devices_update
+
+	// Ghost device cleanup: close alice2's underlying conn and broadcast -> alice2 is auto-unregistered
+	_ = peerAlice2.Close()
+	h.handleEnvelope(alice1, Envelope{
+		Type:  "state_update",
+		State: &PlaybackState{TrackID: "lx-1", Playing: false},
+	})
+	if devs := h.ListDevicesForUser("alice"); len(devs) != 1 || devs[0].DeviceID != "dev-a1" {
+		t.Fatalf("ghost device not auto-unregistered: %+v", devs)
+	}
+}

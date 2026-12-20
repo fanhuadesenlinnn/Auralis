@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -577,5 +580,148 @@ func TestSmartPlaylistsMethodGuard(t *testing.T) {
 		if rec := doJSON(t, mux, tc.method, tc.path, "", "", ""); rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s %s = %d, want 405", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+func TestCoverCacheResizeAndETag(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.NewJSONStore(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a real 400x400 PNG cover
+	img := image.NewRGBA(image.Rect(0, 0, 400, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 400; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 128, A: 255})
+		}
+	}
+	coverPath := filepath.Join(tmp, "cover.png")
+	f, err := os.Create(coverPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	now := time.Now()
+	_ = st.ReplaceSourceTracks("src-1", []model.Track{{
+		ID: "tr-img", Title: "Art", Artist: "Painter", Album: "Canvas",
+		ArtistID: "ar-1", AlbumID: "al-1", SourceID: "src-1", SourceType: model.SourceLocal,
+		CoverPath: coverPath, HasCover: true, AddedAt: now, ModifiedAt: now,
+	}})
+
+	srv := NewServer(config.Config{
+		Version: "0.1.0-test", AdminUser: "admin", AdminPassword: "secret", DataDir: tmp,
+	}, st, webdav.NewClient())
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+
+	// Request resized thumbnail (?size=128)
+	rec := doJSON(t, mux, http.MethodGet, "/api/cover/tr-img?size=128", "", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resized cover status = %d", rec.Code)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("expected ETag header on resized cover")
+	}
+	decoded, format, err := image.Decode(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("failed to decode resized cover: %v", err)
+	}
+	if format != "jpeg" || decoded.Bounds().Dx() != 128 || decoded.Bounds().Dy() != 128 {
+		t.Fatalf("unexpected resized cover: format=%s bounds=%v", format, decoded.Bounds())
+	}
+
+	// Verify 304 Not Modified on matching If-None-Match
+	req304 := httptest.NewRequest(http.MethodGet, "/api/cover/tr-img?size=128", nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	mux.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", rec304.Code)
+	}
+}
+
+func TestStaticAssetFingerprintingAndImportMap(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.NewJSONStore(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webDir := filepath.Join(tmp, "web")
+	if err := os.MkdirAll(filepath.Join(webDir, "js"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	indexHTML := `<!DOCTYPE html><html><head><link rel="stylesheet" href="/styles.css?v=30" /></head><body><script type="module" src="/js/app.js?v=30"></script></body></html>`
+	_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte(indexHTML), 0o644)
+	_ = os.WriteFile(filepath.Join(webDir, "styles.css"), []byte("body{color:#fff}"), 0o644)
+	_ = os.WriteFile(filepath.Join(webDir, "sw.js"), []byte("const SHELL_CACHE = 'auralis-shell-v30';"), 0o644)
+	_ = os.WriteFile(filepath.Join(webDir, "js", "app.js"), []byte("import './api.js';"), 0o644)
+	_ = os.WriteFile(filepath.Join(webDir, "js", "api.js"), []byte("export const x = 1;"), 0o644)
+
+	srv := NewServer(config.Config{Version: "0.1.0-test", WebDir: webDir}, st, webdav.NewClient())
+	mux := http.NewServeMux()
+	srv.RegisterStatic(mux)
+
+	rec := doJSON(t, mux, http.MethodGet, "/", "", "", "")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("index status = %d", rec.Code)
+	}
+	if strings.Contains(body, "?v=30") {
+		t.Fatalf("expected ?v=30 to be replaced with computed hash, got: %s", body)
+	}
+	if !strings.Contains(body, `<script type="importmap">`) || !strings.Contains(body, `"./api.js":"/js/api.js?v=`) {
+		t.Fatalf("expected importmap with /js/ scope, got: %s", body)
+	}
+
+	swRec := doJSON(t, mux, http.MethodGet, "/sw.js", "", "", "")
+	if swRec.Code != http.StatusOK || strings.Contains(swRec.Body.String(), "auralis-shell-v30") || !strings.Contains(swRec.Body.String(), "auralis-shell-") {
+		t.Fatalf("expected fingerprinted sw.js shell cache name, got: %s", swRec.Body.String())
+	}
+}
+
+func TestTracksBatchAndSimilarEndpoints(t *testing.T) {
+	mux, st, _ := newTestAPI(t)
+	now := time.Now()
+	_ = st.ReplaceSourceTracks("src-1", []model.Track{
+		{ID: "tr-1", Title: "Alpha", Artist: "Aria", ArtistID: "ar-1", Album: "A1", AlbumID: "al-1", Genre: "Synth", Year: 2022, SourceID: "src-1", AddedAt: now, ModifiedAt: now},
+		{ID: "tr-2", Title: "Beta", Artist: "Aria", ArtistID: "ar-1", Album: "A1", AlbumID: "al-1", Genre: "Synth", Year: 2022, SourceID: "src-1", AddedAt: now, ModifiedAt: now},
+		{ID: "tr-3", Title: "Gamma", Artist: "Other", ArtistID: "ar-2", Album: "A2", AlbumID: "al-2", Genre: "Synth", Year: 2021, SourceID: "src-1", AddedAt: now, ModifiedAt: now},
+		{ID: "tr-4", Title: "Delta", Artist: "Jazzman", ArtistID: "ar-3", Album: "A3", AlbumID: "al-3", Genre: "Jazz", Year: 1995, SourceID: "src-1", AddedAt: now, ModifiedAt: now},
+	})
+
+	// POST /api/tracks/batch preserves requested order and skips missing IDs
+	rec := doJSON(t, mux, http.MethodPost, "/api/tracks/batch", `{"ids":["tr-3","missing","tr-1"]}`, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch status = %d %s", rec.Code, rec.Body.String())
+	}
+	var batchResp struct {
+		Tracks []model.Track `json:"tracks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &batchResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(batchResp.Tracks) != 2 || batchResp.Tracks[0].ID != "tr-3" || batchResp.Tracks[1].ID != "tr-1" {
+		t.Fatalf("unexpected batch order: %+v", batchResp.Tracks)
+	}
+
+	// GET /api/tracks/tr-1/similar ranks same artist+album+genre first, excludes seed and exclude param
+	simRec := doJSON(t, mux, http.MethodGet, "/api/tracks/tr-1/similar?exclude=tr-4", "", "", "")
+	if simRec.Code != http.StatusOK {
+		t.Fatalf("similar status = %d %s", simRec.Code, simRec.Body.String())
+	}
+	var simResp struct {
+		Tracks []model.Track `json:"tracks"`
+	}
+	if err := json.Unmarshal(simRec.Body.Bytes(), &simResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(simResp.Tracks) != 2 || simResp.Tracks[0].ID != "tr-2" || simResp.Tracks[1].ID != "tr-3" {
+		t.Fatalf("unexpected similar tracks: %+v", simResp.Tracks)
 	}
 }

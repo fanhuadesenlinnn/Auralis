@@ -16,7 +16,11 @@ import (
 	"time"
 )
 
-const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const (
+	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	defaultPingInterval = 30 * time.Second
+	defaultPongTimeout  = 60 * time.Second
+)
 
 // Device represents a connected OpenMusic client (Web UI or Flutter).
 type Device struct {
@@ -29,15 +33,34 @@ type Device struct {
 
 // PlaybackState is the synchronized cross-device playback state.
 type PlaybackState struct {
-	ActiveDeviceID string   `json:"activeDeviceId"`
-	TrackID        string   `json:"trackId,omitempty"`
-	Title          string   `json:"title,omitempty"`
-	Artist         string   `json:"artist,omitempty"`
-	PositionMs     int64    `json:"positionMs"`
-	Playing        bool     `json:"playing"`
-	Volume         float64  `json:"volume"`
-	Queue          []string `json:"queue,omitempty"`
-	UpdatedAt      int64    `json:"updatedAt"`
+	ActiveDeviceID string          `json:"activeDeviceId"`
+	TrackID        string          `json:"trackId,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	Artist         string          `json:"artist,omitempty"`
+	Album          string          `json:"album,omitempty"`
+	Cover          string          `json:"cover,omitempty"`
+	Duration       int             `json:"duration,omitempty"`
+	SourceType     string          `json:"sourceType,omitempty"`
+	CurrentTrack   json.RawMessage `json:"currentTrack,omitempty"`
+	PositionMs     int64           `json:"positionMs"`
+	Playing        bool            `json:"playing"`
+	Volume         float64         `json:"volume"`
+	Queue          []string        `json:"queue,omitempty"`
+	UpdatedAt      int64           `json:"updatedAt"`
+}
+
+func clonePlaybackState(st PlaybackState) PlaybackState {
+	if len(st.Queue) > 0 {
+		q := make([]string, len(st.Queue))
+		copy(q, st.Queue)
+		st.Queue = q
+	}
+	if len(st.CurrentTrack) > 0 {
+		ct := make(json.RawMessage, len(st.CurrentTrack))
+		copy(ct, st.CurrentTrack)
+		st.CurrentTrack = ct
+	}
+	return st
 }
 
 // Envelope is the JSON message format exchanged over /api/ws/connect.
@@ -56,6 +79,7 @@ type Envelope struct {
 
 type clientConn struct {
 	id       string
+	user     string
 	device   Device
 	conn     net.Conn
 	rw       *bufio.ReadWriter
@@ -85,21 +109,74 @@ func (c *clientConn) sendJSON(v any) error {
 	return c.rw.Flush()
 }
 
-// Hub coordinates connected devices and cross-device playback commands over WebSocket.
+func (c *clientConn) sendPing() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := writeWSFrame(c.rw, 0x9, nil); err != nil {
+		return err
+	}
+	return c.rw.Flush()
+}
+
+type userRoom struct {
+	clients map[string]*clientConn
+	state   PlaybackState
+}
+
+// Hub coordinates connected devices and cross-device playback commands over WebSocket,
+// partitioned by authenticated username.
 type Hub struct {
 	mu             sync.RWMutex
-	clients        map[string]*clientConn
-	state          PlaybackState
+	rooms          map[string]*userRoom
 	AllowedOrigins string
+	PingInterval   time.Duration
+	PongTimeout    time.Duration
 }
 
 // NewHub creates a new WebSocket Connect Hub.
 func NewHub() *Hub {
 	return &Hub{
-		clients:        make(map[string]*clientConn),
-		state:          PlaybackState{Volume: 0.85},
+		rooms:          make(map[string]*userRoom),
 		AllowedOrigins: "*",
+		PingInterval:   defaultPingInterval,
+		PongTimeout:    defaultPongTimeout,
 	}
+}
+
+func normalizeRoomUser(username string) string {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if u == "" {
+		return "default"
+	}
+	return u
+}
+
+func (h *Hub) getOrCreateRoomLocked(user string) *userRoom {
+	u := normalizeRoomUser(user)
+	r, ok := h.rooms[u]
+	if !ok {
+		r = &userRoom{
+			clients: make(map[string]*clientConn),
+			state:   PlaybackState{Volume: 0.85},
+		}
+		h.rooms[u] = r
+	}
+	return r
+}
+
+func (h *Hub) pingInterval() time.Duration {
+	if h.PingInterval > 0 {
+		return h.PingInterval
+	}
+	return defaultPingInterval
+}
+
+func (h *Hub) pongTimeout() time.Duration {
+	if h.PongTimeout > 0 {
+		return h.PongTimeout
+	}
+	return defaultPongTimeout
 }
 
 // ComputeAcceptKey computes the RFC 6455 Sec-WebSocket-Accept header value.
@@ -168,8 +245,14 @@ func matchOriginPattern(pattern, origin string) bool {
 	return len(origHost) > len(suffix) && strings.HasSuffix(origHost, suffix)
 }
 
-// ServeWS upgrades an HTTP connection to RFC 6455 WebSocket and registers the client.
+// ServeWS upgrades an HTTP connection to RFC 6455 WebSocket in the default user partition.
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	h.ServeWSForUser(w, r, "default")
+}
+
+// ServeWSForUser upgrades an HTTP connection to RFC 6455 WebSocket and registers the client
+// under the given authenticated username partition.
+func (h *Hub) ServeWSForUser(w http.ResponseWriter, r *http.Request, username string) {
 	if !h.isOriginAllowed(r.Header.Get("Origin")) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
@@ -221,7 +304,8 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cc := &clientConn{
-		id: devID,
+		id:   devID,
+		user: normalizeRoomUser(username),
 		device: Device{
 			DeviceID: devID,
 			Name:     name,
@@ -239,7 +323,27 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	// Send initial snapshot
 	h.sendSnapshot(cc)
 
+	// Periodic WebSocket Ping heartbeat to detect dead connections and eliminate ghost devices.
+	pingEvery := h.pingInterval()
+	pongWait := h.pongTimeout()
+	go func() {
+		ticker := time.NewTicker(pingEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if err := cc.sendPing(); err != nil {
+					cc.close()
+					return
+				}
+			case <-cc.closedCh:
+				return
+			}
+		}
+	}()
+
 	for {
+		_ = cc.conn.SetReadDeadline(time.Now().Add(pongWait))
 		op, payload, err := readWSFrame(cc.rw)
 		if err != nil {
 			return
@@ -249,10 +353,20 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 			return
 		case 0x9: // Ping -> Pong
 			cc.writeMu.Lock()
-			_ = writeWSFrame(cc.rw, 0xA, payload)
-			_ = cc.rw.Flush()
+			_ = cc.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err := writeWSFrame(cc.rw, 0xA, payload)
+			if err == nil {
+				err = cc.rw.Flush()
+			}
 			cc.writeMu.Unlock()
+			if err != nil {
+				return
+			}
+			h.touchLastSeen(cc)
+		case 0xA: // Pong
+			h.touchLastSeen(cc)
 		case 0x1: // Text JSON message
+			h.touchLastSeen(cc)
 			var env Envelope
 			if err := json.Unmarshal(payload, &env); err == nil {
 				h.handleEnvelope(cc, env)
@@ -261,37 +375,54 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) register(cc *clientConn) {
+func (h *Hub) touchLastSeen(cc *clientConn) {
 	h.mu.Lock()
-	if prev, ok := h.clients[cc.id]; ok {
+	cc.device.LastSeen = time.Now()
+	h.mu.Unlock()
+}
+
+func (h *Hub) register(cc *clientConn) {
+	u := normalizeRoomUser(cc.user)
+	cc.user = u
+	h.mu.Lock()
+	room := h.getOrCreateRoomLocked(u)
+	if prev, ok := room.clients[cc.id]; ok {
 		prev.close()
 	}
-	h.clients[cc.id] = cc
-	if h.state.ActiveDeviceID == "" {
-		h.state.ActiveDeviceID = cc.id
+	room.clients[cc.id] = cc
+	if room.state.ActiveDeviceID == "" {
+		room.state.ActiveDeviceID = cc.id
 	}
 	h.mu.Unlock()
-	h.broadcastDevices()
+	h.broadcastDevices(u)
 }
 
 func (h *Hub) unregister(cc *clientConn) {
 	cc.close()
+	u := normalizeRoomUser(cc.user)
+	removed := false
 	h.mu.Lock()
-	if cur, ok := h.clients[cc.id]; ok && cur == cc {
-		delete(h.clients, cc.id)
-	}
-	if h.state.ActiveDeviceID == cc.id {
-		h.state.ActiveDeviceID = ""
-		for id := range h.clients {
-			h.state.ActiveDeviceID = id
-			break
+	if room, ok := h.rooms[u]; ok {
+		if cur, exists := room.clients[cc.id]; exists && cur == cc {
+			delete(room.clients, cc.id)
+			removed = true
+		}
+		if room.state.ActiveDeviceID == cc.id {
+			room.state.ActiveDeviceID = ""
+			for id := range room.clients {
+				room.state.ActiveDeviceID = id
+				break
+			}
 		}
 	}
 	h.mu.Unlock()
-	h.broadcastDevices()
+	if removed {
+		h.broadcastDevices(u)
+	}
 }
 
 func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
+	u := normalizeRoomUser(cc.user)
 	switch env.Type {
 	case "register":
 		h.mu.Lock()
@@ -303,20 +434,29 @@ func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
 		}
 		cc.device.LastSeen = time.Now()
 		h.mu.Unlock()
-		h.broadcastDevices()
+		h.broadcastDevices(u)
 
 	case "state_update":
 		if env.State == nil {
 			return
 		}
 		h.mu.Lock()
-		st := *env.State
+		room := h.getOrCreateRoomLocked(u)
+		st := clonePlaybackState(*env.State)
+		// Preserve previous queue/currentTrack if the incoming update omitted them for the same track
+		if len(st.Queue) == 0 && len(room.state.Queue) > 0 && st.TrackID != "" && st.TrackID == room.state.TrackID {
+			st.Queue = append([]string(nil), room.state.Queue...)
+		}
+		if len(st.CurrentTrack) == 0 && len(room.state.CurrentTrack) > 0 && st.TrackID != "" && st.TrackID == room.state.TrackID {
+			st.CurrentTrack = append(json.RawMessage(nil), room.state.CurrentTrack...)
+		}
 		st.ActiveDeviceID = cc.id
 		st.UpdatedAt = time.Now().UnixMilli()
-		h.state = st
+		room.state = st
 		cc.device.LastSeen = time.Now()
+		broadcastState := clonePlaybackState(st)
 		h.mu.Unlock()
-		h.broadcastExcept(cc.id, Envelope{Type: "state_update", State: &st})
+		h.broadcastExcept(u, cc.id, Envelope{Type: "state_update", State: &broadcastState})
 
 	case "transfer_playback":
 		target := env.TargetDeviceID
@@ -324,82 +464,158 @@ func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
 			target = cc.id
 		}
 		h.mu.Lock()
-		h.state.ActiveDeviceID = target
-		h.state.UpdatedAt = time.Now().UnixMilli()
-		st := h.state
+		room := h.getOrCreateRoomLocked(u)
+		if env.State != nil {
+			incoming := clonePlaybackState(*env.State)
+			if incoming.TrackID != "" {
+				room.state.TrackID = incoming.TrackID
+				room.state.Title = incoming.Title
+				room.state.Artist = incoming.Artist
+				room.state.Album = incoming.Album
+				room.state.Cover = incoming.Cover
+				room.state.Duration = incoming.Duration
+				room.state.SourceType = incoming.SourceType
+				room.state.PositionMs = incoming.PositionMs
+				room.state.Playing = incoming.Playing
+				if incoming.Volume > 0 {
+					room.state.Volume = incoming.Volume
+				}
+			}
+			if len(incoming.Queue) > 0 {
+				room.state.Queue = incoming.Queue
+			}
+			if len(incoming.CurrentTrack) > 0 {
+				room.state.CurrentTrack = incoming.CurrentTrack
+			}
+		}
+		room.state.ActiveDeviceID = target
+		room.state.UpdatedAt = time.Now().UnixMilli()
+		st := clonePlaybackState(room.state)
 		h.mu.Unlock()
-		h.broadcastAll(Envelope{Type: "transfer_playback", TargetDeviceID: target, State: &st})
-		h.broadcastDevices()
+		h.broadcastAll(u, Envelope{Type: "transfer_playback", TargetDeviceID: target, State: &st})
+		h.broadcastDevices(u)
 
 	case "command_play", "command_pause", "command_seek", "command_next", "command_prev":
 		h.mu.RLock()
-		targetID := env.TargetDeviceID
-		if targetID == "" {
-			targetID = h.state.ActiveDeviceID
+		room := h.rooms[u]
+		var target *clientConn
+		if room != nil {
+			targetID := env.TargetDeviceID
+			if targetID == "" {
+				targetID = room.state.ActiveDeviceID
+			}
+			target = room.clients[targetID]
 		}
-		target := h.clients[targetID]
 		h.mu.RUnlock()
 		if target != nil {
-			_ = target.sendJSON(env)
+			if err := target.sendJSON(env); err != nil {
+				h.unregister(target)
+			}
 		}
 	}
 }
 
 func (h *Hub) sendSnapshot(cc *clientConn) {
+	u := normalizeRoomUser(cc.user)
 	h.mu.RLock()
-	st := h.state
-	devs := h.listDevicesLocked()
+	room := h.rooms[u]
+	var st PlaybackState
+	var devs []Device
+	if room != nil {
+		st = clonePlaybackState(room.state)
+		devs = h.listDevicesLocked(room)
+	}
 	h.mu.RUnlock()
-	_ = cc.sendJSON(Envelope{Type: "snapshot", DeviceID: cc.id, State: &st, Devices: devs})
+	if err := cc.sendJSON(Envelope{Type: "snapshot", DeviceID: cc.id, State: &st, Devices: devs}); err != nil {
+		h.unregister(cc)
+	}
 }
 
-func (h *Hub) broadcastDevices() {
+func (h *Hub) broadcastDevices(user string) {
+	u := normalizeRoomUser(user)
 	h.mu.RLock()
-	devs := h.listDevicesLocked()
+	room := h.rooms[u]
+	var devs []Device
+	if room != nil {
+		devs = h.listDevicesLocked(room)
+	} else {
+		devs = []Device{}
+	}
 	h.mu.RUnlock()
-	h.broadcastAll(Envelope{Type: "devices_update", Devices: devs})
+	h.broadcastAll(u, Envelope{Type: "devices_update", Devices: devs})
 }
 
-func (h *Hub) listDevicesLocked() []Device {
-	out := make([]Device, 0, len(h.clients))
-	for _, c := range h.clients {
+func (h *Hub) listDevicesLocked(room *userRoom) []Device {
+	if room == nil {
+		return []Device{}
+	}
+	out := make([]Device, 0, len(room.clients))
+	for _, c := range room.clients {
 		d := c.device
-		d.Active = (c.id == h.state.ActiveDeviceID)
+		d.Active = (c.id == room.state.ActiveDeviceID)
 		out = append(out, d)
 	}
 	return out
 }
 
-// ListDevices returns all currently connected devices.
+// ListDevices returns all currently connected devices in the default user partition.
 func (h *Hub) ListDevices() []Device {
+	return h.ListDevicesForUser("default")
+}
+
+// ListDevicesForUser returns all currently connected devices for a specific user partition.
+func (h *Hub) ListDevicesForUser(username string) []Device {
+	u := normalizeRoomUser(username)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.listDevicesLocked()
+	return h.listDevicesLocked(h.rooms[u])
 }
 
-func (h *Hub) broadcastAll(env Envelope) {
+func (h *Hub) broadcastAll(user string, env Envelope) {
+	u := normalizeRoomUser(user)
 	h.mu.RLock()
-	list := make([]*clientConn, 0, len(h.clients))
-	for _, c := range h.clients {
-		list = append(list, c)
-	}
-	h.mu.RUnlock()
-	for _, c := range list {
-		_ = c.sendJSON(env)
-	}
-}
-
-func (h *Hub) broadcastExcept(skipID string, env Envelope) {
-	h.mu.RLock()
-	list := make([]*clientConn, 0, len(h.clients))
-	for id, c := range h.clients {
-		if id != skipID {
+	room := h.rooms[u]
+	var list []*clientConn
+	if room != nil {
+		list = make([]*clientConn, 0, len(room.clients))
+		for _, c := range room.clients {
 			list = append(list, c)
 		}
 	}
 	h.mu.RUnlock()
+	var dead []*clientConn
 	for _, c := range list {
-		_ = c.sendJSON(env)
+		if err := c.sendJSON(env); err != nil {
+			dead = append(dead, c)
+		}
+	}
+	for _, c := range dead {
+		h.unregister(c)
+	}
+}
+
+func (h *Hub) broadcastExcept(user, skipID string, env Envelope) {
+	u := normalizeRoomUser(user)
+	h.mu.RLock()
+	room := h.rooms[u]
+	var list []*clientConn
+	if room != nil {
+		list = make([]*clientConn, 0, len(room.clients))
+		for id, c := range room.clients {
+			if id != skipID {
+				list = append(list, c)
+			}
+		}
+	}
+	h.mu.RUnlock()
+	var dead []*clientConn
+	for _, c := range list {
+		if err := c.sendJSON(env); err != nil {
+			dead = append(dead, c)
+		}
+	}
+	for _, c := range dead {
+		h.unregister(c)
 	}
 }
 

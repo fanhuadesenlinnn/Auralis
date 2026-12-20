@@ -1,12 +1,51 @@
-import { api } from './api.js?v=30';
-import { normalizeQualityId } from './quality.js?v=30';
+import { api } from './api.js';
+import { normalizeQualityId } from './quality.js';
+
+const LX_TICKET_MAX_AGE_MS = 20 * 60 * 1000;
+const AUTO_SKIP_DELAY_MS = 1500;
+const MAX_CONSECUTIVE_ERRORS = 3;
+const SLEEP_FADE_MS = 10000;
+
+export const EQ_BANDS = [60, 230, 910, 3600, 14000];
+export const EQ_PRESETS = {
+  flat: [0, 0, 0, 0, 0],
+  bass: [5, 3, 0, -1, 1],
+  vocal: [-2, 1, 4, 3, 0],
+  acoustic: [2, 1, 1, 3, 2],
+  electronic: [4, 2, -1, 2, 4],
+};
+
+function clampEQGains(gains) {
+  return EQ_BANDS.map((_, i) => {
+    const v = Number(gains?.[i]);
+    if (!Number.isFinite(v)) return 0;
+    return Math.max(-12, Math.min(12, Math.round(v * 10) / 10));
+  });
+}
+
+function detectPresetName(gains) {
+  for (const [name, preset] of Object.entries(EQ_PRESETS)) {
+    if (preset.every((v, i) => Math.abs((gains[i] || 0) - v) < 0.05)) {
+      return name;
+    }
+  }
+  return 'custom';
+}
+
+function extractUrl(resolved) {
+  if (typeof resolved === 'string') return resolved;
+  if (resolved && typeof resolved === 'object' && typeof resolved.url === 'string') {
+    return resolved.url;
+  }
+  return '';
+}
 
 /**
  * Audio playback controller with:
- * - Dual <audio> preloading for Gapless playback & optional Crossfade (0-8s)
- * - ReplayGain loudness normalization via Web Audio API GainNode
- * - Optional FFmpeg transcode quality selection
- * - Automatic scrobble reporting & OS Media Session API integration
+ * - Dual <audio> preloading for Gapless playback & optional Crossfade (0-8s, desktop)
+ * - ReplayGain loudness normalization + 5-band WebAudio EQ + Limiter (desktop-only)
+ * - LX stream auto-refresh, dead-track auto-skip with circuit breaker, unified quality switching
+ * - Accurate elapsed-time scrobbling, sleep timer fade-out, playback rate, queue undo, auto-continue
  */
 export class Player {
   constructor(primaryAudioEl, callbacks = {}) {
@@ -22,6 +61,19 @@ export class Player {
     this.volume = Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1 ? savedVol : 0.85;
     this.muted = localStorage.getItem('openmusic_muted') === 'true';
 
+    // Playback speed (0.75x - 2.0x)
+    const savedRate = Number(localStorage.getItem('openmusic_playback_rate'));
+    this.playbackRate = Number.isFinite(savedRate) && savedRate >= 0.75 && savedRate <= 2.0
+      ? Math.round(savedRate * 100) / 100
+      : 1;
+
+    // Auto-continue / Radio when queue ends
+    this.autoContinue = localStorage.getItem('openmusic_auto_continue') !== 'false';
+    this._fetchingAutoContinue = false;
+
+    // 1-step queue undo snapshot
+    this._prevQueueSnapshot = null;
+
     // Smart shuffle bag & back-history so shuffle never repeats immediately and prev() works
     this.shuffleBag = [];
     this.shuffleHistory = [];
@@ -29,10 +81,12 @@ export class Player {
     // Sleep timer state
     this._sleepTimerId = null;
     this._sleepTickId = null;
-    this.sleepEndsAt = 0;
+    this._sleepFadeTimerId = null;
+    this._sleepFading = false;
+    this._sleepEndsAt = 0;
     this.sleepAfterTrack = false;
 
-    // Phase 3 settings persisted in localStorage (unified across Local, WebDAV & Online)
+    // Playback quality & transition settings persisted in localStorage
     this.quality = normalizeQualityId(localStorage.getItem('openmusic_quality') || 'original');
     this.downloadQuality = normalizeQualityId(localStorage.getItem('openmusic_download_quality') || this.quality);
     this.gapless = localStorage.getItem('openmusic_gapless') !== 'false';
@@ -41,15 +95,30 @@ export class Player {
 
     this.preloadedTrackId = null;
     this.crossfading = false;
+    this._crossfadeTimer = null;
     this.scrobbledTrackId = null;
+    this._playedSec = 0;
+    this._lastPlayTickTs = 0;
+    this._lastValidTime = 0;
+
     this.deckBlobUrls = [null, null];
+    this._deckResolvedAt = [0, 0];
     this._restoringSession = false;
 
-    // Web Audio API graph for ReplayGain (desktop-only, lazily attached when needed so
-    // mobile & background playback stay on native <audio> without AudioContext suspension)
+    // Error recovery & circuit breaker state
+    this._consecutiveErrors = 0;
+    this._autoSkipTimer = null;
+    this._lxRefreshAttemptedFor = null;
+    this._lxRefreshing = false;
+
+    // Desktop-only Web Audio API graph: ReplayGain + 5-band EQ + Limiter
     this.audioCtx = null;
     this.gainNodes = [null, null];
+    this.eqFilters = [];
+    this.limiterNode = null;
     this.isMobile = this.detectMobileBrowser();
+    this._loadSavedEQ();
+
     this._lastPosSyncTs = 0;
     this._pendingRestorePos = 0;
     this._isBuffering = false;
@@ -57,11 +126,18 @@ export class Player {
     this.decks.forEach((el, idx) => {
       el.volume = this.volume;
       el.muted = this.muted;
+      el.playbackRate = this.playbackRate;
       el.preload = 'auto';
       el.playsInline = true;
       el.setAttribute('playsinline', '');
       el.setAttribute('webkit-playsinline', '');
       el.setAttribute('x-webkit-airplay', 'allow');
+
+      el.addEventListener('loadstart', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._setBuffering(true);
+        this.emitBufferUpdate(el);
+      });
       el.addEventListener('timeupdate', () => {
         if (idx !== this.activeDeckIdx) return;
         this.handleTimeUpdate(el);
@@ -69,6 +145,7 @@ export class Player {
       el.addEventListener('loadedmetadata', () => {
         if (idx !== this.activeDeckIdx) return;
         this._restoringSession = false;
+        el.playbackRate = this.playbackRate;
         this.applyPendingRestoreSeek(el, false);
         const reportTime = this._pendingRestorePos > 0 && (el.currentTime || 0) < 0.5
           ? Math.min(this._pendingRestorePos, el.duration || this._pendingRestorePos)
@@ -88,33 +165,44 @@ export class Player {
       });
       el.addEventListener('waiting', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._isBuffering = true;
+        this._flushPlayedElapsed();
+        this._setBuffering(true);
         this.emitBufferUpdate(el);
       });
       el.addEventListener('stalled', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._isBuffering = !el.paused;
+        this._flushPlayedElapsed();
+        this._setBuffering(!el.paused);
         this.emitBufferUpdate(el);
       });
       el.addEventListener('canplay', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._isBuffering = false;
+        this._setBuffering(false);
         this.applyPendingRestoreSeek(el, true);
         this.emitBufferUpdate(el);
       });
       el.addEventListener('playing', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._isBuffering = false;
+        this._consecutiveErrors = 0;
+        this._clearAutoSkipTimer();
+        this._lastPlayTickTs = Date.now();
+        this._setBuffering(false);
         this.emitBufferUpdate(el);
+      });
+      el.addEventListener('seeking', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._flushPlayedElapsed();
       });
       el.addEventListener('seeked', () => {
         if (idx !== this.activeDeckIdx) return;
+        if (!el.paused) this._lastPlayTickTs = Date.now();
         this.cb.onTimeUpdate?.(el.currentTime, el.duration);
         this.emitBufferUpdate(el);
         this.updatePositionState(el, true);
       });
       el.addEventListener('play', () => {
         if (idx !== this.activeDeckIdx) return;
+        el.playbackRate = this.playbackRate;
         this.applyPendingRestoreSeek(el, true);
         this.setMediaPlaybackState('playing');
         this.updatePositionState(el, true);
@@ -122,7 +210,8 @@ export class Player {
       });
       el.addEventListener('pause', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._isBuffering = false;
+        this._flushPlayedElapsed();
+        this._setBuffering(false);
         this.emitBufferUpdate(el);
         this.setMediaPlaybackState('paused');
         this.updatePositionState(el, true);
@@ -130,27 +219,16 @@ export class Player {
       });
       el.addEventListener('ended', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._isBuffering = false;
+        this._flushPlayedElapsed();
+        this._setBuffering(false);
         this.handleEnded();
       });
       el.addEventListener('error', () => {
         if (idx !== this.activeDeckIdx) return;
-        if (this._restoringSession) {
-          // A cross-reload auto-restore can point at an old/unavailable track. Do not
-          // show the generic user-facing audio error on every refresh: drop the
-          // stale session state instead.
-          this._restoringSession = false;
-          this.queue = [];
-          this.currentIndex = -1;
-          this.cb.onRestoreError?.();
-          return;
-        }
-        const cur = this.currentTrack();
-        if (cur && cur.sourceType === 'lx') {
-          this.cb.onError?.('LX 源接口返回的音频流无法播放（链接已失效、受平台/VIP 限制或源站不可用），请尝试其他平台结果或切换 LX 源');
-        } else {
-          this.cb.onError?.('音频加载失败，请检查文件或 WebDAV 连通性');
-        }
+        this._flushPlayedElapsed();
+        this._setBuffering(false);
+        this.emitBufferUpdate(el);
+        this._handleAudioError(el);
       });
     });
 
@@ -167,6 +245,14 @@ export class Player {
         }
       });
     }
+  }
+
+  get sleepEndsAt() {
+    return this._sleepEndsAt;
+  }
+
+  set sleepEndsAt(val) {
+    this._sleepEndsAt = Number(val) || 0;
   }
 
   detectMobileBrowser() {
@@ -188,6 +274,144 @@ export class Player {
     return el;
   }
 
+  _setBuffering(flag) {
+    const next = Boolean(flag);
+    if (this._isBuffering === next) return;
+    this._isBuffering = next;
+    this.cb.onBufferingChange?.(next);
+  }
+
+  _flushPlayedElapsed() {
+    if (this._lastPlayTickTs > 0) {
+      const delta = (Date.now() - this._lastPlayTickTs) / 1000;
+      if (delta > 0 && delta < 5) {
+        this._playedSec += delta;
+      }
+      this._lastPlayTickTs = 0;
+    }
+  }
+
+  _resetTrackPlayCounters() {
+    this.scrobbledTrackId = null;
+    this._playedSec = 0;
+    this._lastPlayTickTs = 0;
+    this._lastValidTime = 0;
+    this._lxRefreshAttemptedFor = null;
+  }
+
+  _clearAutoSkipTimer() {
+    if (this._autoSkipTimer) {
+      clearTimeout(this._autoSkipTimer);
+      this._autoSkipTimer = null;
+    }
+  }
+
+  cancelCrossfade() {
+    if (this._crossfadeTimer) {
+      clearInterval(this._crossfadeTimer);
+      this._crossfadeTimer = null;
+    }
+    if (this.crossfading) {
+      this.crossfading = false;
+      const standbyIdx = 1 - this.activeDeckIdx;
+      const standby = this.decks[standbyIdx];
+      if (standby) {
+        standby.pause();
+        standby.currentTime = 0;
+      }
+      const targetVol = this.muted ? 0 : this.volume;
+      this.decks.forEach((el) => {
+        el.volume = targetVol;
+      });
+    }
+  }
+
+  async _tryRefreshLxTrack(track, resumePos = 0, shouldPlay = true) {
+    if (!track || track.sourceType !== 'lx' || typeof this.cb.refreshTrackUrl !== 'function') {
+      return false;
+    }
+    if (this._lxRefreshing) return false;
+    this._lxRefreshing = true;
+    try {
+      const resolved = await this.cb.refreshTrackUrl(track, this.quality);
+      const url = extractUrl(resolved);
+      if (!url) return false;
+      if (this.currentTrack()?.id !== track.id) return false;
+      this.setDeckUrl(this.activeDeckIdx, url);
+      this.audio.volume = this.muted ? 0 : this.volume;
+      this.audio.playbackRate = this.playbackRate;
+      this.applyReplayGain(this.activeDeckIdx, track);
+      if (resumePos > 0.5) {
+        this._pendingRestorePos = resumePos;
+      }
+      this.audio.load();
+      if (shouldPlay) {
+        await this.audio.play();
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this._lxRefreshing = false;
+    }
+  }
+
+  async _handleAudioError(el) {
+    if (this._restoringSession) {
+      this._restoringSession = false;
+      this.queue = [];
+      this.currentIndex = -1;
+      this.cb.onRestoreError?.();
+      return;
+    }
+    const cur = this.currentTrack();
+    const resumePos = Math.max(
+      Number.isFinite(el?.currentTime) ? el.currentTime : 0,
+      this._lastValidTime || 0
+    );
+
+    // Attempt a single auto-refresh for expired/broken LX stream URLs.
+    if (
+      cur &&
+      cur.sourceType === 'lx' &&
+      typeof this.cb.refreshTrackUrl === 'function' &&
+      this._lxRefreshAttemptedFor !== cur.id
+    ) {
+      this._lxRefreshAttemptedFor = cur.id;
+      const recovered = await this._tryRefreshLxTrack(cur, resumePos, true);
+      if (recovered) {
+        return;
+      }
+    }
+
+    // Unrecoverable playback error: emit toast + auto-skip with 3-strike circuit breaker.
+    this._consecutiveErrors += 1;
+    const baseMsg = cur && cur.sourceType === 'lx'
+      ? 'LX 源接口返回的音频流无法播放（链接已失效、受平台/VIP 限制或源站不可用），请尝试其他平台结果或切换 LX 源'
+      : '音频加载失败，请检查文件或 WebDAV 连通性';
+
+    const nextIdx = this.peekNextIndex();
+    const canSkip = nextIdx >= 0 && nextIdx !== this.currentIndex;
+
+    if (this._consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+      this._clearAutoSkipTimer();
+      this.cb.onError?.(`${baseMsg}（连续 ${MAX_CONSECUTIVE_ERRORS} 首播放失败，已暂停自动跳过）`);
+      return;
+    }
+
+    if (canSkip) {
+      this.cb.onError?.(`${baseMsg}，1.5 秒后自动跳过`);
+      this._clearAutoSkipTimer();
+      this._autoSkipTimer = setTimeout(() => {
+        this._autoSkipTimer = null;
+        this.next(false);
+      }, AUTO_SKIP_DELAY_MS);
+    } else {
+      this.cb.onError?.(baseMsg);
+    }
+  }
+
+  // ── Quality & Playback Settings ────────────────────────────────────────────
   setQuality(q, { reloadCurrent = true } = {}) {
     const next = normalizeQualityId(q || 'original');
     const changed = next !== this.quality;
@@ -212,23 +436,35 @@ export class Player {
   }
 
   async reloadCurrentQuality() {
+    this.cancelCrossfade();
     const track = this.currentTrack();
-    if (!track || track.sourceType === 'lx') {
+    if (!track) {
       this.cb.onQualityChange?.(this.quality, track);
       return false;
     }
-    const pos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+    const pos = Math.max(
+      Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0,
+      this._lastValidTime || 0
+    );
     const wasPlaying = !this.audio.paused;
+
+    if (track.sourceType === 'lx') {
+      if (typeof this.cb.refreshTrackUrl !== 'function') {
+        this.cb.onQualityChange?.(this.quality, track);
+        return false;
+      }
+      const ok = await this._tryRefreshLxTrack(track, pos, wasPlaying);
+      this.cb.onQualityChange?.(this.quality, track);
+      return ok;
+    }
+
     const url = await this.resolveUrl(track);
     this.setDeckUrl(this.activeDeckIdx, url);
     this.audio.volume = this.muted ? 0 : this.volume;
+    this.audio.playbackRate = this.playbackRate;
     this.applyReplayGain(this.activeDeckIdx, track);
     if (pos > 0.5) {
-      const seekOnce = () => {
-        this.seekSeconds(pos);
-        this.audio.removeEventListener('loadedmetadata', seekOnce);
-      };
-      this.audio.addEventListener('loadedmetadata', seekOnce);
+      this._pendingRestorePos = pos;
     }
     this.audio.load();
     if (wasPlaying) {
@@ -250,32 +486,173 @@ export class Player {
     localStorage.setItem('openmusic_crossfade', String(this.crossfadeSec));
   }
 
+  setAutoContinue(enabled) {
+    this.autoContinue = Boolean(enabled);
+    localStorage.setItem('openmusic_auto_continue', String(this.autoContinue));
+  }
+
+  getPlaybackRate() {
+    return this.playbackRate;
+  }
+
+  setPlaybackRate(rate) {
+    const parsed = Number(rate);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(0.75, Math.min(2.0, Math.round(parsed * 100) / 100))
+      : 1;
+    this.playbackRate = clamped;
+    localStorage.setItem('openmusic_playback_rate', String(clamped));
+    this.decks.forEach((el) => {
+      el.playbackRate = clamped;
+    });
+    this.updatePositionState(this.audio, true);
+    this.cb.onPlaybackRateChange?.(clamped);
+    return clamped;
+  }
+
   setReplayGainMode(mode) {
     this.replayGainMode = mode || 'off';
     localStorage.setItem('openmusic_replaygain', this.replayGainMode);
+    this.ensureAudioGraph(this.currentTrack());
     this.applyReplayGain(this.activeDeckIdx, this.currentTrack());
   }
 
-  ensureAudioGraph(track = null) {
+  // ── Desktop 5-band WebAudio EQ + Limiter ───────────────────────────────────
+  _loadSavedEQ() {
+    this.eqGains = [...EQ_PRESETS.flat];
+    this.eqPreset = 'flat';
+    try {
+      const raw = JSON.parse(localStorage.getItem('openmusic_eq') || 'null');
+      if (raw && Array.isArray(raw.gains) && raw.gains.length === EQ_BANDS.length) {
+        this.eqGains = clampEQGains(raw.gains);
+        this.eqPreset = typeof raw.preset === 'string' && raw.preset
+          ? raw.preset
+          : detectPresetName(this.eqGains);
+      }
+    } catch {
+      // Keep default flat EQ
+    }
+  }
+
+  _hasActiveEQ() {
+    return this.eqGains.some((g) => Math.abs(g) >= 0.05);
+  }
+
+  getEQ() {
+    return {
+      preset: this.eqPreset,
+      gains: [...this.eqGains],
+      bands: [...EQ_BANDS],
+      presets: EQ_PRESETS,
+      supported: !this.isMobile,
+    };
+  }
+
+  setEQ(gainsOrPreset) {
+    let nextGains;
+    let nextPreset;
+    if (typeof gainsOrPreset === 'string' && EQ_PRESETS[gainsOrPreset]) {
+      nextPreset = gainsOrPreset;
+      nextGains = [...EQ_PRESETS[gainsOrPreset]];
+    } else if (Array.isArray(gainsOrPreset)) {
+      nextGains = clampEQGains(gainsOrPreset);
+      nextPreset = detectPresetName(nextGains);
+    } else if (gainsOrPreset && typeof gainsOrPreset === 'object') {
+      if (typeof gainsOrPreset.preset === 'string' && EQ_PRESETS[gainsOrPreset.preset] && !Array.isArray(gainsOrPreset.gains)) {
+        nextPreset = gainsOrPreset.preset;
+        nextGains = [...EQ_PRESETS[gainsOrPreset.preset]];
+      } else {
+        nextGains = clampEQGains(gainsOrPreset.gains || this.eqGains);
+        nextPreset = detectPresetName(nextGains);
+      }
+    } else {
+      return this.getEQ();
+    }
+
+    this.eqGains = nextGains;
+    this.eqPreset = nextPreset;
+    localStorage.setItem('openmusic_eq', JSON.stringify({ preset: this.eqPreset, gains: this.eqGains }));
+
+    if (!this.isMobile && this._hasActiveEQ()) {
+      this.ensureAudioGraph(this.currentTrack(), true);
+    }
+    this.applyEQ();
+    const state = this.getEQ();
+    this.cb.onEQChange?.(state);
+    return state;
+  }
+
+  applyEQ() {
+    if (!this.eqFilters.length) return;
+    this.eqFilters.forEach((filter, i) => {
+      filter.gain.value = this.eqGains[i] || 0;
+    });
+  }
+
+  ensureAudioGraph(track = null, forceForEQ = false) {
     // Never bind Web Audio MediaElementSource on mobile browsers: iOS/Android suspend
     // AudioContext in background/lock-screen, which silently kills audio playback.
     if (this.isMobile || this.audioCtx || typeof AudioContext === 'undefined') return;
-    if (this.replayGainMode === 'off') return;
-    if (!track || track.sourceType === 'lx') return;
-    const hasRg = Number(track.replayGainTrack || 0) !== 0 || Number(track.replayGainAlbum || 0) !== 0;
-    if (!hasRg) return;
+    if (track && track.sourceType === 'lx') return;
+
+    const needsEQ = forceForEQ || this._hasActiveEQ();
+    const hasRg = Boolean(
+      track &&
+      this.replayGainMode !== 'off' &&
+      (Number(track.replayGainTrack || 0) !== 0 || Number(track.replayGainAlbum || 0) !== 0)
+    );
+    if (!needsEQ && !hasRg) return;
+
     try {
-      this.audioCtx = new AudioContext();
+      const ctx = new AudioContext();
+      this.audioCtx = ctx;
+
+      // Build shared 5-band EQ chain: 60Hz (lowshelf), 230Hz/910Hz/3.6kHz (peaking), 14kHz (highshelf)
+      const filters = EQ_BANDS.map((freq, i) => {
+        const node = ctx.createBiquadFilter();
+        if (i === 0) {
+          node.type = 'lowshelf';
+        } else if (i === EQ_BANDS.length - 1) {
+          node.type = 'highshelf';
+        } else {
+          node.type = 'peaking';
+          node.Q.value = 1.0;
+        }
+        node.frequency.value = freq;
+        node.gain.value = this.eqGains[i] || 0;
+        return node;
+      });
+      for (let i = 0; i < filters.length - 1; i += 1) {
+        filters[i].connect(filters[i + 1]);
+      }
+
+      // Soft brickwall limiter prevents clipping when EQ boost + ReplayGain stack
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.0;
+      limiter.knee.value = 0.0;
+      limiter.ratio.value = 12.0;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.15;
+
+      filters[filters.length - 1].connect(limiter);
+      limiter.connect(ctx.destination);
+
+      this.eqFilters = filters;
+      this.limiterNode = limiter;
+
       this.decks.forEach((el, idx) => {
         el.crossOrigin = 'anonymous';
-        const src = this.audioCtx.createMediaElementSource(el);
-        const gain = this.audioCtx.createGain();
+        const src = ctx.createMediaElementSource(el);
+        const gain = ctx.createGain();
         src.connect(gain);
-        gain.connect(this.audioCtx.destination);
+        gain.connect(filters[0]);
         this.gainNodes[idx] = gain;
       });
     } catch {
       this.audioCtx = null;
+      this.eqFilters = [];
+      this.limiterNode = null;
+      this.gainNodes = [null, null];
     }
   }
 
@@ -294,6 +671,7 @@ export class Player {
     gainNode.gain.value = Math.pow(10, clamped / 20);
   }
 
+  // ── Queue & Shuffle Management ─────────────────────────────────────────────
   currentTrack() {
     if (this.currentIndex < 0 || this.currentIndex >= this.queue.length) return null;
     return this.queue[this.currentIndex];
@@ -302,7 +680,13 @@ export class Player {
   peekNextIndex() {
     if (!this.queue.length) return -1;
     if (this.repeat === 'one') return this.currentIndex;
-    if (this.shuffle && this.queue.length > 1) return -1;
+    if (this.shuffle && this.queue.length > 1) {
+      this.shuffleBag = this.shuffleBag.filter((i) => i >= 0 && i < this.queue.length && i !== this.currentIndex);
+      if (!this.shuffleBag.length) {
+        this._refillShuffleBag(this.currentIndex);
+      }
+      return this.shuffleBag.length ? this.shuffleBag[this.shuffleBag.length - 1] : -1;
+    }
     if (this.currentIndex + 1 < this.queue.length) return this.currentIndex + 1;
     if (this.repeat === 'all') return 0;
     return -1;
@@ -315,7 +699,9 @@ export class Player {
 
   _refillShuffleBag(excludeIdx = -1) {
     const pool = [];
-    for (let i = 0; i < this.queue.length; i += 1) { if (i !== excludeIdx) pool.push(i); }
+    for (let i = 0; i < this.queue.length; i += 1) {
+      if (i !== excludeIdx) pool.push(i);
+    }
     for (let i = pool.length - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
       [pool[i], pool[j]] = [pool[j], pool[i]];
@@ -332,8 +718,40 @@ export class Player {
     return this.shuffleBag.length ? this.shuffleBag.pop() : this.currentIndex;
   }
 
+  _saveQueueSnapshot() {
+    if (!this.queue.length) return;
+    this._prevQueueSnapshot = {
+      queue: [...this.queue],
+      currentIndex: this.currentIndex,
+    };
+  }
+
+  canUndoQueueChange() {
+    return Boolean(this._prevQueueSnapshot && this._prevQueueSnapshot.queue.length > 0);
+  }
+
+  undoQueueChange() {
+    if (!this.canUndoQueueChange()) return false;
+    const snap = this._prevQueueSnapshot;
+    this._prevQueueSnapshot = null;
+    const prevTrackId = this.currentTrack()?.id;
+    this.queue = [...snap.queue];
+    this.currentIndex = Math.max(0, Math.min(snap.currentIndex, this.queue.length - 1));
+    this.preloadedTrackId = null;
+    this.shuffleBag = [];
+    const nextTrack = this.currentTrack();
+    if (nextTrack && nextTrack.id !== prevTrackId) {
+      this.loadAndPlay(nextTrack, false);
+    }
+    this.cb.onQueueChange?.(this.queue, this.currentIndex);
+    return true;
+  }
+
   playQueue(tracks, startIndex = 0) {
     if (!tracks || !tracks.length) return;
+    this._saveQueueSnapshot();
+    this.cancelCrossfade();
+    this._clearAutoSkipTimer();
     this.queue = [...tracks];
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     this.resetShuffleState();
@@ -351,6 +769,7 @@ export class Player {
       return;
     }
     this.queue.splice(this.currentIndex + 1, 0, track);
+    this.shuffleBag = [];
     this.preloadedTrackId = null;
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
@@ -375,6 +794,7 @@ export class Player {
     if (index < this.currentIndex) {
       this.currentIndex -= 1;
     }
+    this.shuffleBag = [];
     this.preloadedTrackId = null;
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
@@ -394,17 +814,21 @@ export class Player {
     } else if (fromIdx > this.currentIndex && toIdx <= this.currentIndex) {
       this.currentIndex += 1;
     }
+    this.shuffleBag = [];
     this.preloadedTrackId = null;
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
 
   clearUpcoming() {
     if (this.currentIndex < 0 || this.currentIndex >= this.queue.length - 1) return;
+    this._saveQueueSnapshot();
     this.queue = this.queue.slice(0, this.currentIndex + 1);
+    this.shuffleBag = [];
     this.preloadedTrackId = null;
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
 
+  // ── Buffering & Session Restore ────────────────────────────────────────────
   getBufferedRatio(el = this.audio) {
     if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return 0;
     try {
@@ -448,11 +872,13 @@ export class Player {
 
   async restoreSession(tracks, startIndex = 0, positionSec = 0) {
     if (!tracks || !tracks.length) return;
-    this.crossfading = false;
+    this.cancelCrossfade();
+    this._clearAutoSkipTimer();
     this.preloadedTrackId = null;
     this.queue = [...tracks];
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     const track = this.queue[this.currentIndex];
+    this._resetTrackPlayCounters();
     this._restoringSession = true;
     const targetPos = Math.max(0, Number(positionSec) || 0);
     this._pendingRestorePos = targetPos;
@@ -470,6 +896,7 @@ export class Player {
     this.audio.preload = 'auto';
     this.setDeckUrl(this.activeDeckIdx, url);
     this.audio.volume = this.muted ? 0 : this.volume;
+    this.audio.playbackRate = this.playbackRate;
     this.applyReplayGain(this.activeDeckIdx, track);
     this.audio.load();
     if (this.audio.readyState >= 1) {
@@ -496,6 +923,7 @@ export class Player {
       URL.revokeObjectURL(prev);
     }
     this.deckBlobUrls[deckIdx] = url && url.startsWith('blob:') ? url : null;
+    this._deckResolvedAt[deckIdx] = Date.now();
     this.decks[deckIdx].src = url;
   }
 
@@ -505,11 +933,12 @@ export class Player {
       URL.revokeObjectURL(prev);
     }
     this.deckBlobUrls[deckIdx] = null;
+    this._deckResolvedAt[deckIdx] = 0;
     this.decks[deckIdx].removeAttribute('src');
   }
 
   async preloadNext() {
-    if (!this.gapless && this.crossfadeSec <= 0) return;
+    if (!this.gapless && (this.isMobile || this.crossfadeSec <= 0)) return;
     const nextIdx = this.peekNextIndex();
     if (nextIdx < 0 || nextIdx === this.currentIndex) return;
     const nextTrack = this.queue[nextIdx];
@@ -519,12 +948,15 @@ export class Player {
     const standby = this.decks[standbyIdx];
     const url = await this.resolveUrl(nextTrack);
     this.setDeckUrl(standbyIdx, url);
+    standby.playbackRate = this.playbackRate;
     standby.load();
     this.preloadedTrackId = nextTrack.id;
   }
 
   async loadAndPlay(track, usePreloadedStandby = false) {
     if (!track) return;
+    this.cancelCrossfade();
+    this._clearAutoSkipTimer();
     this._restoringSession = false;
     this._pendingRestorePos = 0;
     this.ensureAudioGraph(track);
@@ -532,13 +964,17 @@ export class Player {
       this.audioCtx.resume().catch(() => {});
     }
 
-    this.scrobbledTrackId = null;
-    this.crossfading = false;
+    this._resetTrackPlayCounters();
 
-    if (usePreloadedStandby && this.preloadedTrackId === track.id) {
+    const standbyIdx = 1 - this.activeDeckIdx;
+    const standbyExpiredLx = track.sourceType === 'lx' &&
+      this._deckResolvedAt[standbyIdx] > 0 &&
+      Date.now() - this._deckResolvedAt[standbyIdx] > LX_TICKET_MAX_AGE_MS;
+
+    if (usePreloadedStandby && this.preloadedTrackId === track.id && !standbyExpiredLx) {
       const oldIdx = this.activeDeckIdx;
       const oldAudio = this.audio;
-      this.activeDeckIdx = 1 - this.activeDeckIdx;
+      this.activeDeckIdx = standbyIdx;
       this.audio = this.decks[this.activeDeckIdx];
       this.preloadedTrackId = null;
 
@@ -546,12 +982,12 @@ export class Player {
       oldAudio.currentTime = 0;
       this.clearDeckUrl(oldIdx);
       this.audio.volume = this.muted ? 0 : this.volume;
+      this.audio.playbackRate = this.playbackRate;
       this.applyReplayGain(this.activeDeckIdx, track);
       this.audio.play().catch((err) => {
         this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
       });
     } else {
-      const standbyIdx = 1 - this.activeDeckIdx;
       const standby = this.decks[standbyIdx];
       standby.pause();
       this.clearDeckUrl(standbyIdx);
@@ -560,6 +996,7 @@ export class Player {
       const url = await this.resolveUrl(track);
       this.setDeckUrl(this.activeDeckIdx, url);
       this.audio.volume = this.muted ? 0 : this.volume;
+      this.audio.playbackRate = this.playbackRate;
       this.applyReplayGain(this.activeDeckIdx, track);
       this.audio.play().catch((err) => {
         this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
@@ -573,15 +1010,43 @@ export class Player {
   handleTimeUpdate(el) {
     const cur = el.currentTime;
     const dur = el.duration;
+    if (Number.isFinite(cur) && cur > 0) {
+      this._lastValidTime = cur;
+    }
     this.cb.onTimeUpdate?.(cur, dur);
     this.emitBufferUpdate(el);
+
+    // Check sleep timer inside timeupdate to prevent mobile background timer drift
+    if (this._sleepEndsAt > 0) {
+      const now = Date.now();
+      const remMs = this._sleepEndsAt - now;
+      if (remMs <= 0) {
+        this._fireSleepTimer();
+        return;
+      }
+      if (!this.isMobile && remMs <= SLEEP_FADE_MS && !this._sleepFading) {
+        this._startSleepFadeOut();
+      }
+    }
 
     const track = this.currentTrack();
     if (!track) return;
 
-    // Scrobble once after 30s or 50% of track (supports both local/WebDAV and online tracks via snapshot)
+    // Accumulate real elapsed playback seconds for accurate scrobbling
+    if (!el.paused && !this._isBuffering) {
+      const now = Date.now();
+      if (this._lastPlayTickTs > 0) {
+        const delta = (now - this._lastPlayTickTs) / 1000;
+        if (delta > 0 && delta < 5) {
+          this._playedSec += delta;
+        }
+      }
+      this._lastPlayTickTs = now;
+    }
+
+    // Scrobble once after 30s or 50% of REAL elapsed playback (seeking to 0:31 will not falsely scrobble)
     if (this.scrobbledTrackId !== track.id && Number.isFinite(dur) && dur > 5) {
-      if (cur >= 30 || cur >= dur * 0.5) {
+      if (this._playedSec >= 30 || this._playedSec >= dur * 0.5) {
         this.scrobbledTrackId = track.id;
         api.scrobble(track.id, {
           title: track.title || '',
@@ -601,32 +1066,58 @@ export class Player {
       this.preloadNext();
     }
 
-    // Crossfade trigger when enabled (skip while tab is hidden so background timer throttling never stalls track switch)
+    // Crossfade trigger (desktop only, visible tab only, gated on incoming.readyState >= 3)
     const isHidden = typeof document !== 'undefined' && document.hidden;
-    if (!isHidden && this.crossfadeSec > 0 && !this.crossfading && Number.isFinite(dur) && dur > this.crossfadeSec + 2) {
+    if (!this.isMobile && !isHidden && this.crossfadeSec > 0 && !this.crossfading && Number.isFinite(dur) && dur > this.crossfadeSec + 2) {
       const remaining = dur - cur;
       const nextIdx = this.peekNextIndex();
-      if (remaining <= this.crossfadeSec && nextIdx >= 0 && nextIdx !== this.currentIndex && this.preloadedTrackId === this.queue[nextIdx].id) {
+      const standby = this.decks[1 - this.activeDeckIdx];
+      if (
+        remaining <= this.crossfadeSec &&
+        nextIdx >= 0 &&
+        nextIdx !== this.currentIndex &&
+        this.preloadedTrackId === this.queue[nextIdx].id &&
+        standby &&
+        standby.readyState >= 3
+      ) {
         this.startCrossfade(nextIdx, remaining);
       }
     }
   }
 
   startCrossfade(nextIdx, durationSec) {
+    if (this.isMobile) return;
+    this.cancelCrossfade();
+    const incomingIdx = 1 - this.activeDeckIdx;
+    const incoming = this.decks[incomingIdx];
+    if (!incoming || incoming.readyState < 3) return;
+
     this.crossfading = true;
     const nextTrack = this.queue[nextIdx];
     const outgoingIdx = this.activeDeckIdx;
     const outgoing = this.audio;
-    const incomingIdx = 1 - this.activeDeckIdx;
-    const incoming = this.decks[incomingIdx];
+
+    // Keep shuffle history & bag consistent when crossfading in shuffle mode
+    if (this.shuffle && this.queue.length > 1) {
+      if (this.currentIndex >= 0) {
+        this.shuffleHistory.push(this.currentIndex);
+        if (this.shuffleHistory.length > 100) this.shuffleHistory.shift();
+      }
+      if (this.shuffleBag.length && this.shuffleBag[this.shuffleBag.length - 1] === nextIdx) {
+        this.shuffleBag.pop();
+      } else {
+        this.shuffleBag = this.shuffleBag.filter((i) => i !== nextIdx);
+      }
+    }
 
     this.currentIndex = nextIdx;
     this.activeDeckIdx = incomingIdx;
     this.audio = incoming;
     this.preloadedTrackId = null;
-    this.scrobbledTrackId = null;
+    this._resetTrackPlayCounters();
 
     incoming.volume = 0;
+    incoming.playbackRate = this.playbackRate;
     this.applyReplayGain(incomingIdx, nextTrack);
     incoming.play().catch(() => {});
 
@@ -637,14 +1128,15 @@ export class Player {
     const steps = 20;
     const stepMs = Math.max(50, (durationSec * 1000) / steps);
     let step = 0;
-    const timer = setInterval(() => {
+    this._crossfadeTimer = setInterval(() => {
       step += 1;
       const ratio = Math.min(1, step / steps);
       const targetVol = this.muted ? 0 : this.volume;
       incoming.volume = targetVol * ratio;
       outgoing.volume = targetVol * (1 - ratio);
       if (step >= steps) {
-        clearInterval(timer);
+        clearInterval(this._crossfadeTimer);
+        this._crossfadeTimer = null;
         outgoing.pause();
         outgoing.currentTime = 0;
         outgoing.volume = targetVol;
@@ -655,10 +1147,32 @@ export class Player {
   }
 
   togglePlay() {
-    if (!this.currentTrack()) return;
+    const cur = this.currentTrack();
+    if (!cur) return;
     if (this.audio.paused) {
+      // Auto-refresh expired LX stream ticket (> 20 min) before resuming
+      const resolvedAt = this._deckResolvedAt[this.activeDeckIdx] || 0;
+      if (
+        cur.sourceType === 'lx' &&
+        resolvedAt > 0 &&
+        Date.now() - resolvedAt > LX_TICKET_MAX_AGE_MS &&
+        typeof this.cb.refreshTrackUrl === 'function'
+      ) {
+        const resumePos = Math.max(
+          Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0,
+          this._lastValidTime || 0
+        );
+        this._tryRefreshLxTrack(cur, resumePos, true).then((ok) => {
+          if (!ok) this.audio.play().catch(() => {});
+        });
+        return;
+      }
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume().catch(() => {});
+      }
       this.audio.play().catch(() => {});
     } else {
+      this._clearAutoSkipTimer();
       this.audio.pause();
     }
   }
@@ -696,11 +1210,13 @@ export class Player {
   toggleShuffle() {
     this.shuffle = !this.shuffle;
     this.resetShuffleState();
+    this.preloadedTrackId = null;
     return this.shuffle;
   }
 
   cycleRepeat() {
     this.repeat = this.repeat === 'off' ? 'all' : this.repeat === 'all' ? 'one' : 'off';
+    this.preloadedTrackId = null;
     return this.repeat;
   }
 
@@ -709,27 +1225,93 @@ export class Player {
     if (this.sleepAfterTrack) {
       return { active: true, mode: 'track', label: '本曲后停', remainingMin: 0 };
     }
-    if (this.sleepEndsAt > Date.now()) {
-      const remMs = this.sleepEndsAt - Date.now();
+    if (this._sleepEndsAt > Date.now()) {
+      const remMs = this._sleepEndsAt - Date.now();
       const mins = Math.max(1, Math.ceil(remMs / 60000));
       return { active: true, mode: 'duration', label: `${mins}m`, remainingMin: mins };
     }
     return { active: false, mode: 'off', label: '', remainingMin: 0 };
   }
 
+  _stopSleepFade(restoreVolume = true) {
+    if (this._sleepFadeTimerId) {
+      clearInterval(this._sleepFadeTimerId);
+      this._sleepFadeTimerId = null;
+    }
+    this._sleepFading = false;
+    if (restoreVolume && this.audio) {
+      this.audio.volume = this.muted ? 0 : this.volume;
+    }
+  }
+
+  _startSleepFadeOut() {
+    if (this.isMobile || this._sleepFading) return;
+    this._sleepFading = true;
+    const startVol = this.muted ? 0 : this.audio.volume;
+    const tick = () => {
+      if (!this._sleepFading || this._sleepEndsAt <= 0) {
+        this._stopSleepFade(false);
+        return;
+      }
+      const remMs = this._sleepEndsAt - Date.now();
+      if (remMs <= 0) {
+        this._fireSleepTimer();
+        return;
+      }
+      const ratio = Math.max(0, Math.min(1, remMs / SLEEP_FADE_MS));
+      this.audio.volume = startVol * ratio;
+    };
+    tick();
+    this._sleepFadeTimerId = setInterval(tick, 250);
+  }
+
+  _fireSleepTimer() {
+    this.audio.pause();
+    this._stopSleepFade(true);
+    this.cancelSleepTimer();
+    this.cb.onSleepTimerFired?.();
+  }
+
+  _armSleepTimers() {
+    if (this._sleepTimerId) clearTimeout(this._sleepTimerId);
+    if (this._sleepTickId) clearInterval(this._sleepTickId);
+    const remMs = Math.max(0, this._sleepEndsAt - Date.now());
+    this._sleepTimerId = setTimeout(() => {
+      this._fireSleepTimer();
+    }, remMs);
+    this._sleepTickId = setInterval(() => {
+      const left = this._sleepEndsAt - Date.now();
+      if (left <= 0) {
+        this._fireSleepTimer();
+        return;
+      }
+      if (!this.isMobile && left <= SLEEP_FADE_MS && !this._sleepFading) {
+        this._startSleepFadeOut();
+      }
+      this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+    }, 5000);
+  }
+
   setSleepTimer(minutes) {
     this.cancelSleepTimer({ silent: true });
     const ms = Math.max(1, Number(minutes) || 0) * 60000;
-    this.sleepEndsAt = Date.now() + ms;
-    this._sleepTimerId = setTimeout(() => {
-      this.audio.pause();
-      this.cancelSleepTimer();
-      this.cb.onSleepTimerFired?.();
-    }, ms);
-    this._sleepTickId = setInterval(() => {
-      this.cb.onSleepTimerChange?.(this.getSleepTimerState());
-    }, 15000);
+    this._sleepEndsAt = Date.now() + ms;
+    this._armSleepTimers();
     this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+  }
+
+  extendSleepTimer(extraMin = 15) {
+    const addMs = Math.max(1, Number(extraMin) || 0) * 60000;
+    this.sleepAfterTrack = false;
+    this._stopSleepFade(true);
+    if (this._sleepEndsAt > Date.now()) {
+      this._sleepEndsAt += addMs;
+    } else {
+      this._sleepEndsAt = Date.now() + addMs;
+    }
+    this._armSleepTimers();
+    this.cb.onSleepTimerChange?.(this.getSleepTimerState());
+    return this.getSleepTimerState();
   }
 
   setSleepAfterTrack() {
@@ -741,15 +1323,44 @@ export class Player {
   cancelSleepTimer({ silent = false } = {}) {
     if (this._sleepTimerId) clearTimeout(this._sleepTimerId);
     if (this._sleepTickId) clearInterval(this._sleepTickId);
+    this._stopSleepFade(true);
     this._sleepTimerId = null;
     this._sleepTickId = null;
-    this.sleepEndsAt = 0;
+    this._sleepEndsAt = 0;
     this.sleepAfterTrack = false;
     if (!silent) this.cb.onSleepTimerChange?.(this.getSleepTimerState());
   }
 
+  // ── Transport & Auto-Continue ──────────────────────────────────────────────
+  _triggerQueueExhausted() {
+    const cur = this.currentTrack();
+    if (!this.autoContinue || !cur || typeof this.cb.onQueueExhausted !== 'function' || this._fetchingAutoContinue) {
+      return;
+    }
+    this._fetchingAutoContinue = true;
+    const prevLen = this.queue.length;
+    Promise.resolve(this.cb.onQueueExhausted(cur))
+      .then((added) => {
+        if (Array.isArray(added) && added.length > 0 && this.queue.length === prevLen) {
+          this.queue.push(...added);
+          this.cb.onQueueChange?.(this.queue, this.currentIndex);
+        }
+        if (this.queue.length > prevLen && this.currentIndex + 1 < this.queue.length) {
+          this.currentIndex += 1;
+          this.loadAndPlay(this.queue[this.currentIndex], false);
+          this.cb.onQueueChange?.(this.queue, this.currentIndex);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this._fetchingAutoContinue = false;
+      });
+  }
+
   next(preferPreloaded = false) {
     if (!this.queue.length) return;
+    this.cancelCrossfade();
+    this._clearAutoSkipTimer();
     if (this.shuffle && this.queue.length > 1) {
       if (this.currentIndex >= 0) {
         this.shuffleHistory.push(this.currentIndex);
@@ -761,6 +1372,7 @@ export class Player {
     } else if (this.repeat === 'all') {
       this.currentIndex = 0;
     } else {
+      this._triggerQueueExhausted();
       return;
     }
     this.loadAndPlay(this.queue[this.currentIndex], preferPreloaded);
@@ -769,6 +1381,8 @@ export class Player {
 
   prev() {
     if (!this.queue.length) return;
+    this.cancelCrossfade();
+    this._clearAutoSkipTimer();
     if (this.audio.currentTime > 3) {
       this.audio.currentTime = 0;
       return;
@@ -803,6 +1417,7 @@ export class Player {
       return;
     }
     if (this.repeat === 'one') {
+      this._resetTrackPlayCounters();
       this.audio.currentTime = 0;
       this.audio.play().catch(() => {});
       return;
@@ -810,6 +1425,7 @@ export class Player {
     this.next(this.gapless);
   }
 
+  // ── OS Media Session API ───────────────────────────────────────────────────
   bindMediaSession() {
     if (!('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
@@ -864,7 +1480,7 @@ export class Player {
     try {
       navigator.mediaSession.setPositionState({
         duration: el.duration,
-        playbackRate: el.playbackRate || 1,
+        playbackRate: el.playbackRate || this.playbackRate || 1,
         position,
       });
     } catch {}

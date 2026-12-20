@@ -48,7 +48,7 @@ func newSubsonicTestEnv(t *testing.T) *subsonicTestEnv {
 	_ = st.ReplaceSourceTracks("src-1", []model.Track{
 		{
 			ID: "tr-1", Title: "Blue Sky", Artist: "Aria", ArtistID: "ar-1",
-			Album: "Horizons", AlbumID: "al-1", TrackNumber: 1, Suffix: "mp3",
+			Album: "Horizons", AlbumID: "al-1", Genre: "Synthwave", Year: 2022, TrackNumber: 1, Suffix: "mp3",
 			ContentType: "audio/mpeg", Size: int64(len(payload)), SourceID: "src-1",
 			SourceType: model.SourceLocal, Location: audioPath,
 			CoverPath: coverPath, HasCover: true, LyricsPath: lrcPath, HasLyrics: true,
@@ -56,7 +56,13 @@ func newSubsonicTestEnv(t *testing.T) *subsonicTestEnv {
 		},
 		{
 			ID: "tr-2", Title: "Night Drive", Artist: "Aria", ArtistID: "ar-1",
-			Album: "Horizons", AlbumID: "al-1", TrackNumber: 2, Suffix: "mp3",
+			Album: "Horizons", AlbumID: "al-1", Genre: "Synthwave", Year: 2022, TrackNumber: 2, Suffix: "mp3",
+			ContentType: "audio/mpeg", SourceID: "src-1", SourceType: model.SourceLocal,
+			Location: audioPath, AddedAt: now, ModifiedAt: now,
+		},
+		{
+			ID: "tr-3", Title: "Silent Echo", Artist: "Boreal", ArtistID: "ar-2",
+			Album: "Zero Cover", AlbumID: "al-2", Genre: "Ambient", Year: 2020, TrackNumber: 1, Suffix: "mp3",
 			ContentType: "audio/mpeg", SourceID: "src-1", SourceType: model.SourceLocal,
 			Location: audioPath, AddedAt: now, ModifiedAt: now,
 		},
@@ -268,7 +274,13 @@ func TestOpenSubsonicExtraEndpoints(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Body.String() != "cover-bytes" {
 		t.Errorf("getCoverArt = %d %q", rec.Code, rec.Body.String())
 	}
-	if rec := e.get(t, "getCoverArt", url.Values{"id": {"tr-2"}}); rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "svg") {
+	// tr-2 shares AlbumID al-1 with tr-1 and inherits sibling album cover art.
+	rec = e.get(t, "getCoverArt", url.Values{"id": {"tr-2"}})
+	if rec.Code != http.StatusOK || rec.Body.String() != "cover-bytes" {
+		t.Errorf("getCoverArt sibling cover = %d %q", rec.Code, rec.Body.String())
+	}
+	// tr-3 is in separate coverless album al-2 and returns SVG placeholder.
+	if rec := e.get(t, "getCoverArt", url.Values{"id": {"tr-3"}}); rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "svg") {
 		t.Errorf("getCoverArt placeholder = %d %s", rec.Code, rec.Header().Get("Content-Type"))
 	}
 	if rec := e.get(t, "getCoverArt", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "svg") {
@@ -293,5 +305,76 @@ func TestOpenSubsonicDownloadSetsAttachmentHeader(t *testing.T) {
 	}
 	if rec.Body.Len() == 0 {
 		t.Fatal("download body is empty")
+	}
+}
+
+func TestOpenSubsonicWave1MultiClientEndpoints(t *testing.T) {
+	e := newSubsonicTestEnv(t)
+
+	// getUser
+	if rec := e.get(t, "getUser", nil); !strings.Contains(rec.Body.String(), `"username":"admin"`) || !strings.Contains(rec.Body.String(), `"adminRole":true`) {
+		t.Errorf("getUser json: %s", rec.Body.String())
+	}
+	if rec := e.get(t, "getUser", url.Values{"f": {"xml"}}); !strings.Contains(rec.Body.String(), `username="admin"`) {
+		t.Errorf("getUser xml: %s", rec.Body.String())
+	}
+
+	// getGenres & getSongsByGenre
+	if rec := e.get(t, "getGenres", nil); !strings.Contains(rec.Body.String(), "Synthwave") || !strings.Contains(rec.Body.String(), "Ambient") {
+		t.Errorf("getGenres: %s", rec.Body.String())
+	}
+	if rec := e.get(t, "getSongsByGenre", url.Values{"genre": {"Synthwave"}, "count": {"1"}, "offset": {"1"}}); !strings.Contains(rec.Body.String(), "Night Drive") {
+		t.Errorf("getSongsByGenre: %s", rec.Body.String())
+	}
+
+	// getRandomSongs
+	if rec := e.get(t, "getRandomSongs", url.Values{"size": {"2"}, "genre": {"Synthwave"}}); !strings.Contains(rec.Body.String(), "randomSongs") {
+		t.Errorf("getRandomSongs: %s", rec.Body.String())
+	}
+
+	// getAlbumList (v1) & getStarred (v1)
+	if rec := e.get(t, "getAlbumList", url.Values{"type": {"alphabeticalByName"}}); !strings.Contains(rec.Body.String(), `"albumList"`) {
+		t.Errorf("getAlbumList: %s", rec.Body.String())
+	}
+	_ = e.get(t, "star", url.Values{"id": {"tr-1"}})
+	if rec := e.get(t, "getStarred", nil); !strings.Contains(rec.Body.String(), `"starred"`) || !strings.Contains(rec.Body.String(), "Blue Sky") {
+		t.Errorf("getStarred: %s", rec.Body.String())
+	}
+
+	// getArtistInfo2 & getAlbumInfo2
+	if rec := e.get(t, "getArtistInfo2", url.Values{"id": {"ar-1"}}); !strings.Contains(rec.Body.String(), `"artistInfo2"`) || !strings.Contains(rec.Body.String(), "Boreal") {
+		t.Errorf("getArtistInfo2: %s", rec.Body.String())
+	}
+	if rec := e.get(t, "getAlbumInfo2", url.Values{"id": {"al-1"}}); !strings.Contains(rec.Body.String(), `"albumInfo"`) {
+		t.Errorf("getAlbumInfo2: %s", rec.Body.String())
+	}
+
+	// getScanStatus & startScan
+	if rec := e.get(t, "getScanStatus", nil); !strings.Contains(rec.Body.String(), `"count":3`) {
+		t.Errorf("getScanStatus: %s", rec.Body.String())
+	}
+	if rec := e.get(t, "startScan", nil); !strings.Contains(rec.Body.String(), `"scanning":true`) {
+		t.Errorf("startScan: %s", rec.Body.String())
+	}
+
+	// savePlayQueue & getPlayQueue
+	if rec := e.get(t, "savePlayQueue", url.Values{"id": {"tr-1", "tr-2"}, "current": {"tr-1"}, "position": {"15000"}, "c": {"Feishin"}}); !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Errorf("savePlayQueue: %s", rec.Body.String())
+	}
+	if rec := e.get(t, "getPlayQueue", nil); !strings.Contains(rec.Body.String(), `"current":"tr-1"`) || !strings.Contains(rec.Body.String(), `"position":15000`) || !strings.Contains(rec.Body.String(), "Night Drive") {
+		t.Errorf("getPlayQueue: %s", rec.Body.String())
+	}
+
+	// getSimilarSongs2 & getTopSongs
+	if rec := e.get(t, "getSimilarSongs2", url.Values{"id": {"tr-1"}, "count": {"5"}}); !strings.Contains(rec.Body.String(), `"similarSongs2"`) || !strings.Contains(rec.Body.String(), "Night Drive") {
+		t.Errorf("getSimilarSongs2: %s", rec.Body.String())
+	}
+	if rec := e.get(t, "getTopSongs", url.Values{"artist": {"Aria"}, "count": {"5"}}); !strings.Contains(rec.Body.String(), `"topSongs"`) || !strings.Contains(rec.Body.String(), "Blue Sky") {
+		t.Errorf("getTopSongs: %s", rec.Body.String())
+	}
+
+	// search3 empty-query "" sync + offsets
+	if rec := e.get(t, "search3", url.Values{"query": {`""`}, "songCount": {"1"}, "songOffset": {"1"}, "artistCount": {"1"}, "artistOffset": {"1"}}); !strings.Contains(rec.Body.String(), "Boreal") {
+		t.Errorf("search3 empty query with offsets: %s", rec.Body.String())
 	}
 }

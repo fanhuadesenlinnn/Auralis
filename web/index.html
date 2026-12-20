@@ -26,7 +26,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=30" />
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="ambient-aurora" aria-hidden="true"></div>
@@ -210,7 +210,7 @@
   </div>
 
   <!-- Bottom Sticky Player Bar -->
-  <footer class="player-bar" role="region" aria-label="播放器">
+  <footer id="playerBar" class="player-bar is-idle" role="region" aria-label="播放器">
     <div class="player-left">
       <div class="player-cover-wrap" id="playerCoverWrap" title="点击打开沉浸式全屏舞台 (F)">
         <img id="playerCover" src="/icons/icon.svg" alt="" class="player-cover" />
@@ -220,6 +220,7 @@
         <div id="playerTitle" class="player-title">未在播放</div>
         <div id="playerArtist" class="player-artist">选择一首歌曲开始聆听</div>
       </div>
+      <button id="playerIdleShuffleBtn" class="player-idle-btn" type="button" title="随机播放曲库">随机播放曲库</button>
       <button id="playerStarBtn" class="ctrl-btn" title="收藏当前歌曲" type="button">♡</button>
     </div>
 
@@ -416,6 +417,6 @@
   </div>
 
   <audio id="audioEl" preload="auto" playsinline webkit-playsinline x-webkit-airplay="allow"></audio>
-  <script type="module" src="/js/app.js?v=30"></script>
+  <script type="module" src="/js/app.js"></script>
 </body>
 </html>

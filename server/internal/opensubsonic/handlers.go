@@ -1,6 +1,7 @@
 package opensubsonic
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"math/rand"
@@ -67,23 +68,41 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		h.handleGetLicense(w, format)
 	case "getMusicFolders":
 		h.handleGetMusicFolders(w, format)
+	case "getUser":
+		h.handleGetUser(w, r, user, format)
+	case "getGenres":
+		h.handleGetGenres(w, format)
+	case "getSongsByGenre":
+		h.handleGetSongsByGenre(w, r, format)
+	case "getRandomSongs":
+		h.handleGetRandomSongs(w, r, format)
 	case "getArtists":
 		h.handleGetArtists(w, format)
 	case "getArtist":
 		h.handleGetArtist(w, r, format)
+	case "getArtistInfo2":
+		h.handleGetArtistInfo2(w, r, format)
+	case "getAlbumList":
+		h.handleGetAlbumList(w, r, format, false)
 	case "getAlbumList2":
-		h.handleGetAlbumList2(w, r, format)
+		h.handleGetAlbumList(w, r, format, true)
 	case "getAlbum":
 		h.handleGetAlbum(w, r, format)
+	case "getAlbumInfo2":
+		h.handleGetAlbumInfo2(w, r, format)
 	case "getSong":
 		h.handleGetSong(w, r, format)
+	case "getSimilarSongs2":
+		h.handleGetSimilarSongs2(w, r, user.Username, format)
+	case "getTopSongs":
+		h.handleGetTopSongs(w, r, format)
 	case "stream":
 		id := r.FormValue("id")
 		if id == "" {
 			h.writeError(w, format, 10, "Required parameter is missing: id")
 			return
 		}
-		// StreamTrack automatically honors format & maxBitRate query/form params
+		// StreamTrack automatically honors format, maxBitRate, and timeOffset query/form params
 		h.API.StreamTrack(w, r, id)
 	case "download":
 		id := r.FormValue("id")
@@ -107,18 +126,28 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		h.handleStar(w, r, user.Username, format, true)
 	case "unstar":
 		h.handleStar(w, r, user.Username, format, false)
+	case "getStarred":
+		h.handleGetStarred(w, user.Username, format, false)
 	case "getStarred2":
-		h.handleGetStarred2(w, user.Username, format)
+		h.handleGetStarred(w, user.Username, format, true)
 	case "getPlaylists":
-		h.handleGetPlaylists(w, user.Username, format)
+		h.handleGetPlaylists(w, r, user, format)
 	case "getPlaylist":
-		h.handleGetPlaylist(w, r, format)
+		h.handleGetPlaylist(w, r, user, format)
 	case "createPlaylist":
-		h.handleCreatePlaylist(w, r, format)
+		h.handleCreatePlaylist(w, r, user, format)
 	case "updatePlaylist":
 		h.handleUpdatePlaylist(w, r, format)
 	case "deletePlaylist":
 		h.handleDeletePlaylist(w, r, format)
+	case "getPlayQueue":
+		h.handleGetPlayQueue(w, user.Username, format)
+	case "savePlayQueue":
+		h.handleSavePlayQueue(w, r, user.Username, format)
+	case "getScanStatus":
+		h.handleGetScanStatus(w, format)
+	case "startScan":
+		h.handleStartScan(w, user, format)
 	case "getLyrics":
 		h.handleGetLyrics(w, r, format)
 	case "getLyricsBySongId":
@@ -350,7 +379,7 @@ func (h *Handler) handleGetArtist(w http.ResponseWriter, r *http.Request, format
 	})
 }
 
-func (h *Handler) handleGetAlbumList2(w http.ResponseWriter, r *http.Request, format string) {
+func (h *Handler) handleGetAlbumList(w http.ResponseWriter, r *http.Request, format string, v2 bool) {
 	listType := r.FormValue("type")
 	size, _ := strconv.Atoi(r.FormValue("size"))
 	if size <= 0 {
@@ -370,6 +399,44 @@ func (h *Handler) handleGetAlbumList2(w http.ResponseWriter, r *http.Request, fo
 		rng.Shuffle(len(albums), func(i, j int) {
 			albums[i], albums[j] = albums[j], albums[i]
 		})
+	} else if listType == "byGenre" {
+		genre := strings.TrimSpace(r.FormValue("genre"))
+		if genre != "" {
+			filtered := make([]model.Album, 0, len(albums))
+			for _, al := range albums {
+				if strings.EqualFold(strings.TrimSpace(al.Genre), genre) {
+					filtered = append(filtered, al)
+				}
+			}
+			albums = filtered
+		}
+	} else if listType == "byYear" {
+		fromY, _ := strconv.Atoi(r.FormValue("fromYear"))
+		toY, _ := strconv.Atoi(r.FormValue("toYear"))
+		if fromY > 0 || toY > 0 {
+			lo, hi := fromY, toY
+			reverse := false
+			if lo > hi && hi > 0 {
+				lo, hi = hi, lo
+				reverse = true
+			}
+			filtered := make([]model.Album, 0, len(albums))
+			for _, al := range albums {
+				if lo > 0 && al.Year < lo {
+					continue
+				}
+				if hi > 0 && al.Year > hi {
+					continue
+				}
+				filtered = append(filtered, al)
+			}
+			if reverse {
+				sort.Slice(filtered, func(i, j int) bool { return filtered[i].Year > filtered[j].Year })
+			} else {
+				sort.Slice(filtered, func(i, j int) bool { return filtered[i].Year < filtered[j].Year })
+			}
+			albums = filtered
+		}
 	}
 	if offset >= len(albums) {
 		albums = []model.Album{}
@@ -380,13 +447,17 @@ func (h *Handler) handleGetAlbumList2(w http.ResponseWriter, r *http.Request, fo
 		}
 	}
 
+	key := "albumList"
+	if v2 {
+		key = "albumList2"
+	}
 	if format == "json" {
 		list := make([]map[string]any, 0, len(albums))
 		for _, al := range albums {
 			list = append(list, albumToMap(al))
 		}
 		h.writeJSON(w, map[string]any{
-			"albumList2": map[string]any{"album": list},
+			key: map[string]any{"album": list},
 		})
 		return
 	}
@@ -394,18 +465,19 @@ func (h *Handler) handleGetAlbumList2(w http.ResponseWriter, r *http.Request, fo
 	for _, al := range albums {
 		xAlbums = append(xAlbums, toXMLAlbum(al))
 	}
-	type albumList2XML struct {
-		Album []xmlAlbum `xml:"album"`
+	type albumListXML struct {
+		XMLName xml.Name
+		Album   []xmlAlbum `xml:"album"`
 	}
 	h.writeXML(w, struct {
-		XMLName       xml.Name      `xml:"subsonic-response"`
-		Xmlns         string        `xml:"xmlns,attr"`
-		Status        string        `xml:"status,attr"`
-		Version       string        `xml:"version,attr"`
-		Type          string        `xml:"type,attr"`
-		ServerVersion string        `xml:"serverVersion,attr"`
-		OpenSubsonic  bool          `xml:"openSubsonic,attr"`
-		AlbumList2    albumList2XML `xml:"albumList2"`
+		XMLName       xml.Name     `xml:"subsonic-response"`
+		Xmlns         string       `xml:"xmlns,attr"`
+		Status        string       `xml:"status,attr"`
+		Version       string       `xml:"version,attr"`
+		Type          string       `xml:"type,attr"`
+		ServerVersion string       `xml:"serverVersion,attr"`
+		OpenSubsonic  bool         `xml:"openSubsonic,attr"`
+		List          albumListXML `xml:",any"`
 	}{
 		Xmlns:         subsonicNS,
 		Status:        "ok",
@@ -413,7 +485,7 @@ func (h *Handler) handleGetAlbumList2(w http.ResponseWriter, r *http.Request, fo
 		Type:          serverType,
 		ServerVersion: h.Cfg.Version,
 		OpenSubsonic:  true,
-		AlbumList2:    albumList2XML{Album: xAlbums},
+		List:          albumListXML{XMLName: xml.Name{Local: key}, Album: xAlbums},
 	})
 }
 
@@ -506,22 +578,45 @@ func (h *Handler) handleGetSong(w http.ResponseWriter, r *http.Request, format s
 
 func (h *Handler) handleSearch3(w http.ResponseWriter, r *http.Request, format string) {
 	query := strings.TrimSpace(r.FormValue("query"))
+	// Subsonic/OpenSubsonic clients send "" or `""` for full library sync.
+	if query == `""` || query == `''` {
+		query = ""
+	}
 	artistCount := parseCount(r.FormValue("artistCount"), 20)
+	artistOffset := parseOffset(r.FormValue("artistOffset"))
 	albumCount := parseCount(r.FormValue("albumCount"), 20)
+	albumOffset := parseOffset(r.FormValue("albumOffset"))
 	songCount := parseCount(r.FormValue("songCount"), 20)
+	songOffset := parseOffset(r.FormValue("songOffset"))
 
-	artists := h.Store.ListArtists(query)
-	if len(artists) > artistCount {
-		artists = artists[:artistCount]
+	var artists []model.Artist
+	if artistCount > 0 {
+		allArtists := h.Store.ListArtists(query)
+		if artistOffset < len(allArtists) {
+			artists = allArtists[artistOffset:]
+			if len(artists) > artistCount {
+				artists = artists[:artistCount]
+			}
+		}
 	}
-	albums := h.Store.ListAlbums(query, "", "name")
-	if len(albums) > albumCount {
-		albums = albums[:albumCount]
+	var albums []model.Album
+	if albumCount > 0 {
+		allAlbums := h.Store.ListAlbums(query, "", "name")
+		if albumOffset < len(allAlbums) {
+			albums = allAlbums[albumOffset:]
+			if len(albums) > albumCount {
+				albums = albums[:albumCount]
+			}
+		}
 	}
-	tracks := h.Store.ListTracks(model.TrackQuery{
-		Query: query,
-		Limit: songCount,
-	})
+	var tracks []model.Track
+	if songCount > 0 {
+		tracks = h.Store.ListTracks(model.TrackQuery{
+			Query:  query,
+			Limit:  songCount,
+			Offset: songOffset,
+		})
+	}
 
 	if format == "json" {
 		jArtists := make([]map[string]any, 0, len(artists))
@@ -616,15 +711,19 @@ func (h *Handler) handleStar(w http.ResponseWriter, r *http.Request, username, f
 	h.writeOK(w, format, "star", nil)
 }
 
-func (h *Handler) handleGetStarred2(w http.ResponseWriter, username, format string) {
+func (h *Handler) handleGetStarred(w http.ResponseWriter, username, format string, v2 bool) {
 	tracks := h.Store.ListStarredTracks(username)
+	key := "starred"
+	if v2 {
+		key = "starred2"
+	}
 	if format == "json" {
 		songs := make([]map[string]any, 0, len(tracks))
 		for _, tr := range tracks {
 			songs = append(songs, songToMap(tr))
 		}
 		h.writeJSON(w, map[string]any{
-			"starred2": map[string]any{
+			key: map[string]any{
 				"artist": []any{},
 				"album":  []any{},
 				"song":   songs,
@@ -636,18 +735,19 @@ func (h *Handler) handleGetStarred2(w http.ResponseWriter, username, format stri
 	for _, tr := range tracks {
 		xSongs = append(xSongs, toXMLSong(tr))
 	}
-	type starred2XML struct {
-		Song []xmlSong `xml:"song"`
+	type starredXML struct {
+		XMLName xml.Name
+		Song    []xmlSong `xml:"song"`
 	}
 	h.writeXML(w, struct {
-		XMLName       xml.Name    `xml:"subsonic-response"`
-		Xmlns         string      `xml:"xmlns,attr"`
-		Status        string      `xml:"status,attr"`
-		Version       string      `xml:"version,attr"`
-		Type          string      `xml:"type,attr"`
-		ServerVersion string      `xml:"serverVersion,attr"`
-		OpenSubsonic  bool        `xml:"openSubsonic,attr"`
-		Starred2      starred2XML `xml:"starred2"`
+		XMLName       xml.Name   `xml:"subsonic-response"`
+		Xmlns         string     `xml:"xmlns,attr"`
+		Status        string     `xml:"status,attr"`
+		Version       string     `xml:"version,attr"`
+		Type          string     `xml:"type,attr"`
+		ServerVersion string     `xml:"serverVersion,attr"`
+		OpenSubsonic  bool       `xml:"openSubsonic,attr"`
+		Starred       starredXML `xml:",any"`
 	}{
 		Xmlns:         subsonicNS,
 		Status:        "ok",
@@ -655,18 +755,32 @@ func (h *Handler) handleGetStarred2(w http.ResponseWriter, username, format stri
 		Type:          serverType,
 		ServerVersion: h.Cfg.Version,
 		OpenSubsonic:  true,
-		Starred2:      starred2XML{Song: xSongs},
+		Starred:       starredXML{XMLName: xml.Name{Local: key}, Song: xSongs},
 	})
 }
 
 // --- Playlists ---
 
-func (h *Handler) handleGetPlaylists(w http.ResponseWriter, username, format string) {
-	pls := h.Store.ListPlaylists()
+func (h *Handler) handleGetPlaylists(w http.ResponseWriter, r *http.Request, user model.User, format string) {
+	targetUser := strings.TrimSpace(r.FormValue("username"))
+	if targetUser == "" || user.Role != model.RoleAdmin {
+		targetUser = user.Username
+	}
+	allPls := h.Store.ListPlaylists()
+	pls := make([]model.Playlist, 0, len(allPls))
+	for _, pl := range allPls {
+		if pl.Owner != "" && !strings.EqualFold(pl.Owner, targetUser) && user.Role != model.RoleAdmin {
+			continue
+		}
+		if pl.Owner != "" && r.FormValue("username") != "" && !strings.EqualFold(pl.Owner, targetUser) {
+			continue
+		}
+		pls = append(pls, pl)
+	}
 	if format == "json" {
 		list := make([]map[string]any, 0, len(pls))
 		for _, pl := range pls {
-			list = append(list, playlistToMap(pl, username))
+			list = append(list, playlistToMap(pl, targetUser))
 		}
 		h.writeJSON(w, map[string]any{
 			"playlists": map[string]any{"playlist": list},
@@ -675,7 +789,7 @@ func (h *Handler) handleGetPlaylists(w http.ResponseWriter, username, format str
 	}
 	xPls := make([]xmlPlaylist, 0, len(pls))
 	for _, pl := range pls {
-		xPls = append(xPls, toXMLPlaylist(pl, username))
+		xPls = append(xPls, toXMLPlaylist(pl, targetUser))
 	}
 	type playlistsXML struct {
 		Playlist []xmlPlaylist `xml:"playlist"`
@@ -700,7 +814,7 @@ func (h *Handler) handleGetPlaylists(w http.ResponseWriter, username, format str
 	})
 }
 
-func (h *Handler) handleGetPlaylist(w http.ResponseWriter, r *http.Request, format string) {
+func (h *Handler) handleGetPlaylist(w http.ResponseWriter, r *http.Request, user model.User, format string) {
 	id := r.FormValue("id")
 	if id == "" {
 		h.writeError(w, format, 10, "Required parameter is missing: id")
@@ -712,7 +826,7 @@ func (h *Handler) handleGetPlaylist(w http.ResponseWriter, r *http.Request, form
 		return
 	}
 	if format == "json" {
-		m := playlistToMap(pl, h.Cfg.AdminUser)
+		m := playlistToMap(pl, user.Username)
 		entries := make([]map[string]any, 0, len(tracks))
 		for _, tr := range tracks {
 			entries = append(entries, songToMap(tr))
@@ -746,13 +860,13 @@ func (h *Handler) handleGetPlaylist(w http.ResponseWriter, r *http.Request, form
 		ServerVersion: h.Cfg.Version,
 		OpenSubsonic:  true,
 		Playlist: playlistDetailXML{
-			xmlPlaylist: toXMLPlaylist(pl, h.Cfg.AdminUser),
+			xmlPlaylist: toXMLPlaylist(pl, user.Username),
 			Entry:       xEntries,
 		},
 	})
 }
 
-func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request, format string) {
+func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request, user model.User, format string) {
 	playlistID := r.FormValue("playlistId")
 	name := strings.TrimSpace(r.FormValue("name"))
 	songIDs := r.Form["songId"]
@@ -782,7 +896,7 @@ func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request, f
 		}
 	}
 	if format == "json" {
-		h.writeJSON(w, map[string]any{"playlist": playlistToMap(pl, h.Cfg.AdminUser)})
+		h.writeJSON(w, map[string]any{"playlist": playlistToMap(pl, user.Username)})
 		return
 	}
 	h.writeXML(w, struct {
@@ -801,7 +915,7 @@ func (h *Handler) handleCreatePlaylist(w http.ResponseWriter, r *http.Request, f
 		Type:          serverType,
 		ServerVersion: h.Cfg.Version,
 		OpenSubsonic:  true,
-		Playlist:      toXMLPlaylist(pl, h.Cfg.AdminUser),
+		Playlist:      toXMLPlaylist(pl, user.Username),
 	})
 }
 
@@ -1339,4 +1453,619 @@ func parseCount(raw string, fallback int) int {
 		return 500
 	}
 	return n
+}
+
+func parseOffset(raw string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// --- Additional OpenSubsonic Standard Endpoints ---
+
+func (h *Handler) handleGetUser(w http.ResponseWriter, r *http.Request, caller model.User, format string) {
+	targetName := strings.TrimSpace(r.FormValue("username"))
+	target := caller
+	if targetName != "" && !strings.EqualFold(targetName, caller.Username) {
+		if caller.Role != model.RoleAdmin {
+			h.writeError(w, format, 50, "User is not authorized for the given operation.")
+			return
+		}
+		if u, ok := h.API.LookupUser(targetName); ok {
+			target = u
+		} else {
+			h.writeError(w, format, 70, "User not found.")
+			return
+		}
+	}
+	isAdmin := target.Role == model.RoleAdmin
+	sources := h.Store.ListSources()
+	folders := make([]int, 0, len(sources))
+	for i := range sources {
+		folders = append(folders, i+1)
+	}
+	if format == "json" {
+		h.writeJSON(w, map[string]any{
+			"user": map[string]any{
+				"username":          target.Username,
+				"scrobblingEnabled": true,
+				"adminRole":         isAdmin,
+				"settingsRole":      isAdmin,
+				"downloadRole":      true,
+				"uploadRole":        isAdmin,
+				"playlistRole":      true,
+				"coverArtRole":      true,
+				"commentRole":       false,
+				"podcastRole":       false,
+				"streamRole":        true,
+				"jukeboxRole":       false,
+				"shareRole":         false,
+				"folder":            folders,
+			},
+		})
+		return
+	}
+	type userXML struct {
+		Username          string `xml:"username,attr"`
+		ScrobblingEnabled bool   `xml:"scrobblingEnabled,attr"`
+		AdminRole         bool   `xml:"adminRole,attr"`
+		SettingsRole      bool   `xml:"settingsRole,attr"`
+		DownloadRole      bool   `xml:"downloadRole,attr"`
+		UploadRole        bool   `xml:"uploadRole,attr"`
+		PlaylistRole      bool   `xml:"playlistRole,attr"`
+		CoverArtRole      bool   `xml:"coverArtRole,attr"`
+		CommentRole       bool   `xml:"commentRole,attr"`
+		PodcastRole       bool   `xml:"podcastRole,attr"`
+		StreamRole        bool   `xml:"streamRole,attr"`
+		JukeboxRole       bool   `xml:"jukeboxRole,attr"`
+		ShareRole         bool   `xml:"shareRole,attr"`
+		Folder            []int  `xml:"folder"`
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name `xml:"subsonic-response"`
+		Xmlns         string   `xml:"xmlns,attr"`
+		Status        string   `xml:"status,attr"`
+		Version       string   `xml:"version,attr"`
+		Type          string   `xml:"type,attr"`
+		ServerVersion string   `xml:"serverVersion,attr"`
+		OpenSubsonic  bool     `xml:"openSubsonic,attr"`
+		User          userXML  `xml:"user"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		User: userXML{
+			Username:          target.Username,
+			ScrobblingEnabled: true,
+			AdminRole:         isAdmin,
+			SettingsRole:      isAdmin,
+			DownloadRole:      true,
+			UploadRole:        isAdmin,
+			PlaylistRole:      true,
+			CoverArtRole:      true,
+			StreamRole:        true,
+			Folder:            folders,
+		},
+	})
+}
+
+func (h *Handler) handleGetGenres(w http.ResponseWriter, format string) {
+	tracks := h.Store.ListTracks(model.TrackQuery{})
+	type genreAgg struct {
+		name      string
+		songCount int
+		albums    map[string]bool
+	}
+	byKey := make(map[string]*genreAgg)
+	for _, tr := range tracks {
+		g := strings.TrimSpace(tr.Genre)
+		if g == "" {
+			continue
+		}
+		key := strings.ToLower(g)
+		agg, ok := byKey[key]
+		if !ok {
+			agg = &genreAgg{name: g, albums: make(map[string]bool)}
+			byKey[key] = agg
+		}
+		agg.songCount++
+		if tr.AlbumID != "" {
+			agg.albums[tr.AlbumID] = true
+		}
+	}
+	list := make([]*genreAgg, 0, len(byKey))
+	for _, a := range byKey {
+		list = append(list, a)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return strings.ToLower(list[i].name) < strings.ToLower(list[j].name)
+	})
+
+	if format == "json" {
+		genres := make([]map[string]any, 0, len(list))
+		for _, g := range list {
+			genres = append(genres, map[string]any{
+				"value":      g.name,
+				"songCount":  g.songCount,
+				"albumCount": len(g.albums),
+			})
+		}
+		h.writeJSON(w, map[string]any{
+			"genres": map[string]any{"genre": genres},
+		})
+		return
+	}
+	type genreXML struct {
+		SongCount  int    `xml:"songCount,attr"`
+		AlbumCount int    `xml:"albumCount,attr"`
+		Value      string `xml:",chardata"`
+	}
+	type genresXML struct {
+		Genre []genreXML `xml:"genre"`
+	}
+	xGenres := make([]genreXML, 0, len(list))
+	for _, g := range list {
+		xGenres = append(xGenres, genreXML{SongCount: g.songCount, AlbumCount: len(g.albums), Value: g.name})
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name  `xml:"subsonic-response"`
+		Xmlns         string    `xml:"xmlns,attr"`
+		Status        string    `xml:"status,attr"`
+		Version       string    `xml:"version,attr"`
+		Type          string    `xml:"type,attr"`
+		ServerVersion string    `xml:"serverVersion,attr"`
+		OpenSubsonic  bool      `xml:"openSubsonic,attr"`
+		Genres        genresXML `xml:"genres"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		Genres:        genresXML{Genre: xGenres},
+	})
+}
+
+func (h *Handler) handleGetSongsByGenre(w http.ResponseWriter, r *http.Request, format string) {
+	genre := strings.TrimSpace(r.FormValue("genre"))
+	if genre == "" {
+		h.writeError(w, format, 10, "Required parameter is missing: genre")
+		return
+	}
+	count := parseCount(r.FormValue("count"), 10)
+	offset := parseOffset(r.FormValue("offset"))
+
+	all := h.Store.ListTracks(model.TrackQuery{})
+	matched := make([]model.Track, 0)
+	for _, tr := range all {
+		if strings.EqualFold(strings.TrimSpace(tr.Genre), genre) {
+			matched = append(matched, tr)
+		}
+	}
+	if offset >= len(matched) {
+		matched = []model.Track{}
+	} else {
+		matched = matched[offset:]
+		if count < len(matched) {
+			matched = matched[:count]
+		}
+	}
+	h.writeSongList(w, format, "songsByGenre", matched)
+}
+
+func (h *Handler) handleGetRandomSongs(w http.ResponseWriter, r *http.Request, format string) {
+	size := parseCount(r.FormValue("size"), 10)
+	genre := strings.TrimSpace(r.FormValue("genre"))
+	fromYear, _ := strconv.Atoi(r.FormValue("fromYear"))
+	toYear, _ := strconv.Atoi(r.FormValue("toYear"))
+
+	all := h.Store.ListTracks(model.TrackQuery{})
+	filtered := make([]model.Track, 0, len(all))
+	for _, tr := range all {
+		if genre != "" && !strings.EqualFold(strings.TrimSpace(tr.Genre), genre) {
+			continue
+		}
+		if fromYear > 0 && tr.Year < fromYear {
+			continue
+		}
+		if toYear > 0 && (tr.Year == 0 || tr.Year > toYear) {
+			continue
+		}
+		filtered = append(filtered, tr)
+	}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	rng.Shuffle(len(filtered), func(i, j int) {
+		filtered[i], filtered[j] = filtered[j], filtered[i]
+	})
+	if size < len(filtered) {
+		filtered = filtered[:size]
+	}
+	h.writeSongList(w, format, "randomSongs", filtered)
+}
+
+func (h *Handler) handleGetArtistInfo2(w http.ResponseWriter, r *http.Request, format string) {
+	id := r.FormValue("id")
+	if id == "" {
+		h.writeError(w, format, 10, "Required parameter is missing: id")
+		return
+	}
+	count := parseCount(r.FormValue("count"), 20)
+	ar, _, _, err := h.Store.GetArtist(id)
+	if err != nil {
+		h.writeError(w, format, 70, "Artist not found.")
+		return
+	}
+	allArtists := h.Store.ListArtists("")
+	similar := make([]model.Artist, 0)
+	for _, cand := range allArtists {
+		if cand.ID != ar.ID {
+			similar = append(similar, cand)
+			if len(similar) >= count {
+				break
+			}
+		}
+	}
+	if format == "json" {
+		simList := make([]map[string]any, 0, len(similar))
+		for _, sAr := range similar {
+			simList = append(simList, artistToMap(sAr))
+		}
+		h.writeJSON(w, map[string]any{
+			"artistInfo2": map[string]any{
+				"biography":      "",
+				"musicBrainzId":  "",
+				"lastFmUrl":      "",
+				"smallImageUrl":  "",
+				"mediumImageUrl": "",
+				"largeImageUrl":  "",
+				"similarArtist":  simList,
+			},
+		})
+		return
+	}
+	type simArtistXML struct {
+		ID         string `xml:"id,attr"`
+		Name       string `xml:"name,attr"`
+		CoverArt   string `xml:"coverArt,attr,omitempty"`
+		AlbumCount int    `xml:"albumCount,attr"`
+	}
+	type artistInfo2XML struct {
+		Biography     string         `xml:"biography,omitempty"`
+		SimilarArtist []simArtistXML `xml:"similarArtist"`
+	}
+	xSim := make([]simArtistXML, 0, len(similar))
+	for _, sAr := range similar {
+		xSim = append(xSim, simArtistXML{ID: sAr.ID, Name: sAr.Name, CoverArt: sAr.CoverID, AlbumCount: sAr.AlbumCount})
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name       `xml:"subsonic-response"`
+		Xmlns         string         `xml:"xmlns,attr"`
+		Status        string         `xml:"status,attr"`
+		Version       string         `xml:"version,attr"`
+		Type          string         `xml:"type,attr"`
+		ServerVersion string         `xml:"serverVersion,attr"`
+		OpenSubsonic  bool           `xml:"openSubsonic,attr"`
+		ArtistInfo2   artistInfo2XML `xml:"artistInfo2"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		ArtistInfo2:   artistInfo2XML{SimilarArtist: xSim},
+	})
+}
+
+func (h *Handler) handleGetAlbumInfo2(w http.ResponseWriter, r *http.Request, format string) {
+	id := r.FormValue("id")
+	if id == "" {
+		h.writeError(w, format, 10, "Required parameter is missing: id")
+		return
+	}
+	if _, _, err := h.Store.GetAlbum(id); err != nil {
+		h.writeError(w, format, 70, "Album not found.")
+		return
+	}
+	if format == "json" {
+		h.writeJSON(w, map[string]any{
+			"albumInfo": map[string]any{
+				"notes":          "",
+				"musicBrainzId":  "",
+				"lastFmUrl":      "",
+				"smallImageUrl":  "",
+				"mediumImageUrl": "",
+				"largeImageUrl":  "",
+			},
+		})
+		return
+	}
+	type albumInfoXML struct {
+		Notes string `xml:"notes,omitempty"`
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name     `xml:"subsonic-response"`
+		Xmlns         string       `xml:"xmlns,attr"`
+		Status        string       `xml:"status,attr"`
+		Version       string       `xml:"version,attr"`
+		Type          string       `xml:"type,attr"`
+		ServerVersion string       `xml:"serverVersion,attr"`
+		OpenSubsonic  bool         `xml:"openSubsonic,attr"`
+		AlbumInfo     albumInfoXML `xml:"albumInfo"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		AlbumInfo:     albumInfoXML{},
+	})
+}
+
+func (h *Handler) handleGetScanStatus(w http.ResponseWriter, format string) {
+	tracks, _, _, _ := h.Store.Counts()
+	scanning := h.API != nil && h.API.IsScanning()
+	h.writeScanStatus(w, format, scanning, tracks)
+}
+
+func (h *Handler) handleStartScan(w http.ResponseWriter, user model.User, format string) {
+	if user.Role != model.RoleAdmin {
+		h.writeError(w, format, 50, "User is not authorized for the given operation.")
+		return
+	}
+	if h.API != nil && !h.API.IsScanning() {
+		go func() {
+			_, _ = h.API.ScanAll(context.Background())
+		}()
+	}
+	tracks, _, _, _ := h.Store.Counts()
+	h.writeScanStatus(w, format, true, tracks)
+}
+
+func (h *Handler) writeScanStatus(w http.ResponseWriter, format string, scanning bool, count int) {
+	if format == "json" {
+		h.writeJSON(w, map[string]any{
+			"scanStatus": map[string]any{
+				"scanning": scanning,
+				"count":    count,
+			},
+		})
+		return
+	}
+	type scanStatusXML struct {
+		Scanning bool `xml:"scanning,attr"`
+		Count    int  `xml:"count,attr"`
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name      `xml:"subsonic-response"`
+		Xmlns         string        `xml:"xmlns,attr"`
+		Status        string        `xml:"status,attr"`
+		Version       string        `xml:"version,attr"`
+		Type          string        `xml:"type,attr"`
+		ServerVersion string        `xml:"serverVersion,attr"`
+		OpenSubsonic  bool          `xml:"openSubsonic,attr"`
+		ScanStatus    scanStatusXML `xml:"scanStatus"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		ScanStatus:    scanStatusXML{Scanning: scanning, Count: count},
+	})
+}
+
+type storedPlayQueue struct {
+	Current   string   `json:"current"`
+	Position  int64    `json:"position"`
+	Username  string   `json:"username"`
+	Changed   string   `json:"changed"`
+	ChangedBy string   `json:"changedBy"`
+	EntryIDs  []string `json:"entryIds"`
+}
+
+func playQueueMetaKey(username string) string {
+	return "subsonic_playqueue_" + strings.ToLower(strings.TrimSpace(username))
+}
+
+func (h *Handler) handleSavePlayQueue(w http.ResponseWriter, r *http.Request, username, format string) {
+	ids := r.Form["id"]
+	current := strings.TrimSpace(r.FormValue("current"))
+	pos, _ := strconv.ParseInt(r.FormValue("position"), 10, 64)
+	if pos < 0 {
+		pos = 0
+	}
+	changedBy := strings.TrimSpace(r.FormValue("c"))
+	if changedBy == "" {
+		changedBy = "auralis"
+	}
+	pq := storedPlayQueue{
+		Current:   current,
+		Position:  pos,
+		Username:  username,
+		Changed:   time.Now().UTC().Format(time.RFC3339),
+		ChangedBy: changedBy,
+		EntryIDs:  ids,
+	}
+	raw, err := json.Marshal(pq)
+	if err != nil {
+		h.writeError(w, format, 0, err.Error())
+		return
+	}
+	if err := h.Store.SetMeta(playQueueMetaKey(username), string(raw)); err != nil {
+		h.writeError(w, format, 0, err.Error())
+		return
+	}
+	h.writeOK(w, format, "savePlayQueue", nil)
+}
+
+func (h *Handler) handleGetPlayQueue(w http.ResponseWriter, username, format string) {
+	raw, ok := h.Store.GetMeta(playQueueMetaKey(username))
+	if !ok || strings.TrimSpace(raw) == "" {
+		h.writeOK(w, format, "getPlayQueue", nil)
+		return
+	}
+	var pq storedPlayQueue
+	if err := json.Unmarshal([]byte(raw), &pq); err != nil {
+		h.writeOK(w, format, "getPlayQueue", nil)
+		return
+	}
+	tracks := make([]model.Track, 0, len(pq.EntryIDs))
+	for _, tid := range pq.EntryIDs {
+		if tr, err := h.Store.GetTrack(tid); err == nil {
+			tracks = append(tracks, tr)
+		}
+	}
+	if format == "json" {
+		entries := make([]map[string]any, 0, len(tracks))
+		for _, tr := range tracks {
+			entries = append(entries, songToMap(tr))
+		}
+		h.writeJSON(w, map[string]any{
+			"playQueue": map[string]any{
+				"current":   pq.Current,
+				"position":  pq.Position,
+				"username":  pq.Username,
+				"changed":   pq.Changed,
+				"changedBy": pq.ChangedBy,
+				"entry":     entries,
+			},
+		})
+		return
+	}
+	xEntries := make([]xmlSong, 0, len(tracks))
+	for _, tr := range tracks {
+		xEntries = append(xEntries, toXMLSong(tr))
+	}
+	type playQueueXML struct {
+		Current   string    `xml:"current,attr,omitempty"`
+		Position  int64     `xml:"position,attr,omitempty"`
+		Username  string    `xml:"username,attr"`
+		Changed   string    `xml:"changed,attr"`
+		ChangedBy string    `xml:"changedBy,attr"`
+		Entry     []xmlSong `xml:"entry"`
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name     `xml:"subsonic-response"`
+		Xmlns         string       `xml:"xmlns,attr"`
+		Status        string       `xml:"status,attr"`
+		Version       string       `xml:"version,attr"`
+		Type          string       `xml:"type,attr"`
+		ServerVersion string       `xml:"serverVersion,attr"`
+		OpenSubsonic  bool         `xml:"openSubsonic,attr"`
+		PlayQueue     playQueueXML `xml:"playQueue"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		PlayQueue: playQueueXML{
+			Current:   pq.Current,
+			Position:  pq.Position,
+			Username:  pq.Username,
+			Changed:   pq.Changed,
+			ChangedBy: pq.ChangedBy,
+			Entry:     xEntries,
+		},
+	})
+}
+
+func (h *Handler) handleGetSimilarSongs2(w http.ResponseWriter, r *http.Request, username, format string) {
+	id := r.FormValue("id")
+	if id == "" {
+		h.writeError(w, format, 10, "Required parameter is missing: id")
+		return
+	}
+	count := parseCount(r.FormValue("count"), 50)
+	seedID := id
+	if strings.HasPrefix(id, "ar-") {
+		if _, _, tracks, err := h.Store.GetArtist(id); err == nil && len(tracks) > 0 {
+			seedID = tracks[0].ID
+		}
+	} else if strings.HasPrefix(id, "al-") {
+		if _, tracks, err := h.Store.GetAlbum(id); err == nil && len(tracks) > 0 {
+			seedID = tracks[0].ID
+		}
+	}
+	tracks, err := h.API.SimilarTracks(username, seedID, count, nil)
+	if err != nil {
+		h.writeError(w, format, 70, "Song not found.")
+		return
+	}
+	h.writeSongList(w, format, "similarSongs2", tracks)
+}
+
+func (h *Handler) handleGetTopSongs(w http.ResponseWriter, r *http.Request, format string) {
+	artist := strings.TrimSpace(r.FormValue("artist"))
+	if artist == "" {
+		h.writeError(w, format, 10, "Required parameter is missing: artist")
+		return
+	}
+	count := parseCount(r.FormValue("count"), 50)
+	all := h.Store.ListTracks(model.TrackQuery{})
+	matched := make([]model.Track, 0)
+	for _, tr := range all {
+		if strings.EqualFold(strings.TrimSpace(tr.Artist), artist) {
+			matched = append(matched, tr)
+		}
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].PlayCount != matched[j].PlayCount {
+			return matched[i].PlayCount > matched[j].PlayCount
+		}
+		return matched[i].TrackNumber < matched[j].TrackNumber
+	})
+	if count < len(matched) {
+		matched = matched[:count]
+	}
+	h.writeSongList(w, format, "topSongs", matched)
+}
+
+func (h *Handler) writeSongList(w http.ResponseWriter, format, wrapper string, tracks []model.Track) {
+	if format == "json" {
+		songs := make([]map[string]any, 0, len(tracks))
+		for _, tr := range tracks {
+			songs = append(songs, songToMap(tr))
+		}
+		h.writeJSON(w, map[string]any{
+			wrapper: map[string]any{"song": songs},
+		})
+		return
+	}
+	xSongs := make([]xmlSong, 0, len(tracks))
+	for _, tr := range tracks {
+		xSongs = append(xSongs, toXMLSong(tr))
+	}
+	type songListXML struct {
+		XMLName xml.Name
+		Song    []xmlSong `xml:"song"`
+	}
+	h.writeXML(w, struct {
+		XMLName       xml.Name    `xml:"subsonic-response"`
+		Xmlns         string      `xml:"xmlns,attr"`
+		Status        string      `xml:"status,attr"`
+		Version       string      `xml:"version,attr"`
+		Type          string      `xml:"type,attr"`
+		ServerVersion string      `xml:"serverVersion,attr"`
+		OpenSubsonic  bool        `xml:"openSubsonic,attr"`
+		List          songListXML `xml:",any"`
+	}{
+		Xmlns:         subsonicNS,
+		Status:        "ok",
+		Version:       subsonicVersion,
+		Type:          serverType,
+		ServerVersion: h.Cfg.Version,
+		OpenSubsonic:  true,
+		List:          songListXML{XMLName: xml.Name{Local: wrapper}, Song: xSongs},
+	})
 }

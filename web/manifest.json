@@ -1,7 +1,7 @@
 {
   "name": "Auralis",
   "short_name": "Auralis",
-  "description": "Self-hosted personal music server and cross-platform player",
+  "description": "自托管个人音乐服务器与跨平台播放器",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

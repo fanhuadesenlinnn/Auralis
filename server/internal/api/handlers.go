@@ -1,13 +1,22 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"image"
+	"image/color"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"io"
+	"io/fs"
 	"math/rand"
 	"mime"
 	"net"
@@ -15,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,19 +47,31 @@ type ctxKey string
 
 const ctxUserKey ctxKey = "openmusic_user"
 
+type coverFlight struct {
+	wg   sync.WaitGroup
+	path string
+	data []byte
+	mime string
+	ok   bool
+}
+
 // Server exposes REST API endpoints, WebSocket Connect, and static Web UI.
 type Server struct {
-	Cfg        config.Config
-	Store      store.Store
-	WebDAV     *webdav.Client
-	Scraper    lyrics.Scraper
-	Hub        *connect.Hub
-	LX         *lxsource.Manager
-	Sessions   *auth.SessionManager
-	scanMu     sync.Mutex
-	scanning   bool
-	loginMu    sync.Mutex
-	loginFails map[string][]time.Time
+	Cfg            config.Config
+	Store          store.Store
+	WebDAV         *webdav.Client
+	Scraper        lyrics.Scraper
+	Hub            *connect.Hub
+	LX             *lxsource.Manager
+	Sessions       *auth.SessionManager
+	TranscodeCache *transcode.Cache
+	scanMu         sync.Mutex
+	scanning       bool
+	loginMu        sync.Mutex
+	loginFails     map[string][]time.Time
+	coverMu        sync.Mutex
+	coverFlights   map[string]*coverFlight
+	coverNeg       map[string]time.Time
 }
 
 // NewServer creates an API server instance.
@@ -64,16 +86,40 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 	if ttl <= 0 {
 		ttl = 30 * 24 * time.Hour
 	}
-	return &Server{
-		Cfg:        cfg,
-		Store:      st,
-		WebDAV:     dav,
-		Scraper:    scr,
-		Hub:        hub,
-		LX:         lxsource.NewManager(cfg.DataDir),
-		Sessions:   auth.NewSessionManager(cfg.DataDir, cfg.AuthSecret, ttl),
-		loginFails: make(map[string][]time.Time),
+	var tcCache *transcode.Cache
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		tcCache = transcode.NewCache(filepath.Join(cfg.DataDir, "transcode_cache"), transcode.DefaultCacheMaxBytes)
 	}
+	return &Server{
+		Cfg:            cfg,
+		Store:          st,
+		WebDAV:         dav,
+		Scraper:        scr,
+		Hub:            hub,
+		LX:             lxsource.NewManager(cfg.DataDir),
+		Sessions:       auth.NewSessionManager(cfg.DataDir, cfg.AuthSecret, ttl),
+		TranscodeCache: tcCache,
+		loginFails:     make(map[string][]time.Time),
+		coverFlights:   make(map[string]*coverFlight),
+		coverNeg:       make(map[string]time.Time),
+	}
+}
+
+// IsScanning reports whether a library scan is currently running.
+func (s *Server) IsScanning() bool {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	return s.scanning
+}
+
+func (s *Server) connectUsername(r *http.Request) string {
+	if !s.Cfg.APIAuthEnabled {
+		return "default"
+	}
+	if u, ok := r.Context().Value(ctxUserKey).(model.User); ok && strings.TrimSpace(u.Username) != "" {
+		return strings.ToLower(strings.TrimSpace(u.Username))
+	}
+	return "default"
 }
 
 // LookupUser resolves a user from Store first, falling back to configured ADMIN_USER/ADMIN_PASSWORD.
@@ -323,6 +369,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
 	mux.HandleFunc("/api/tracks", s.protect(s.handleTracks))
+	mux.HandleFunc("/api/tracks/batch", s.protect(s.handleTracksBatch))
 	mux.HandleFunc("/api/tracks/", s.protect(s.handleTrackByID))
 	mux.HandleFunc("/api/starred", s.protect(s.handleStarred))
 	mux.HandleFunc("/api/smart-playlists", s.protect(s.handleSmartPlaylists))
@@ -342,22 +389,137 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/cover/", s.protect(s.handleCover))
 	mux.HandleFunc("/api/subsonic/info", s.protect(s.handleSubsonicInfo))
 	mux.HandleFunc("/api/connect/devices", s.protect(s.handleConnectDevices))
-	mux.HandleFunc("/api/ws/connect", s.protect(s.Hub.ServeWS))
+	mux.HandleFunc("/api/ws/connect", s.protect(s.handleConnectWS))
 	mux.HandleFunc("/api/lx/", s.protect(s.handleLX))
 }
 
-// RegisterStatic mounts static Web UI serving with SPA fallback on "/".
+var (
+	reStylesHref  = regexp.MustCompile(`href="/styles\.css(?:\?[^"]*)?"`)
+	reAppScript   = regexp.MustCompile(`src="/js/app\.js(?:\?[^"]*)?"`)
+	reSWShellName = regexp.MustCompile(`auralis-shell-v[0-9A-Za-z._-]+`)
+)
+
+func computeWebAssetHashAndImportMap(absWebDir string) (string, string) {
+	var files []string
+	var jsFiles []string
+	_ = filepath.WalkDir(absWebDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(path))
+		switch ext {
+		case ".html", ".css", ".js", ".mjs":
+			rel, rerr := filepath.Rel(absWebDir, path)
+			if rerr == nil {
+				slashRel := filepath.ToSlash(rel)
+				files = append(files, slashRel)
+				if strings.HasPrefix(slashRel, "js/") && (ext == ".js" || ext == ".mjs") {
+					jsFiles = append(jsFiles, strings.TrimPrefix(slashRel, "js/"))
+				}
+			}
+		}
+		return nil
+	})
+	sort.Strings(files)
+	sort.Strings(jsFiles)
+
+	h := sha256.New()
+	for _, rel := range files {
+		_, _ = h.Write([]byte(rel))
+		_, _ = h.Write([]byte{0})
+		if data, err := os.ReadFile(filepath.Join(absWebDir, filepath.FromSlash(rel))); err == nil {
+			_, _ = h.Write(data)
+		}
+		_, _ = h.Write([]byte{0})
+	}
+	assetHash := hex.EncodeToString(h.Sum(nil))[:8]
+
+	if len(jsFiles) == 0 {
+		return assetHash, ""
+	}
+	imports := make(map[string]string, len(jsFiles))
+	jsScope := make(map[string]string, len(jsFiles))
+	for _, name := range jsFiles {
+		fingerprinted := "/js/" + name + "?v=" + assetHash
+		imports["/js/"+name] = fingerprinted
+		jsScope["./"+name] = fingerprinted
+	}
+	imObj := map[string]any{
+		"imports": imports,
+		"scopes": map[string]any{
+			"/js/": jsScope,
+		},
+	}
+	raw, err := json.Marshal(imObj)
+	if err != nil {
+		return assetHash, ""
+	}
+	return assetHash, `<script type="importmap">` + string(raw) + `</script>`
+}
+
+func renderFingerprintedIndex(raw []byte, assetHash, importMapTag string) []byte {
+	htmlStr := string(raw)
+	htmlStr = reStylesHref.ReplaceAllString(htmlStr, `href="/styles.css?v=`+assetHash+`"`)
+	htmlStr = reAppScript.ReplaceAllString(htmlStr, `src="/js/app.js?v=`+assetHash+`"`)
+	if importMapTag != "" && !strings.Contains(htmlStr, `type="importmap"`) {
+		if idx := strings.Index(strings.ToLower(htmlStr), "</head>"); idx >= 0 {
+			htmlStr = htmlStr[:idx] + "  " + importMapTag + "\n" + htmlStr[idx:]
+		}
+	}
+	return []byte(htmlStr)
+}
+
+// RegisterStatic mounts static Web UI serving with automatic asset fingerprinting and SPA fallback on "/".
 func (s *Server) RegisterStatic(mux *http.ServeMux) {
 	webDir := s.Cfg.WebDir
 	absWebDir, err := filepath.Abs(webDir)
 	if err != nil {
 		absWebDir = filepath.Clean(webDir)
 	}
+	assetHash, importMapTag := computeWebAssetHashAndImportMap(absWebDir)
 	fileServer := http.FileServer(http.Dir(webDir))
+
+	serveIndex := func(w http.ResponseWriter, r *http.Request) {
+		indexPath := filepath.Join(absWebDir, "index.html")
+		raw, err := os.ReadFile(indexPath)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]string{
+				"service": "auralis",
+				"version": s.Cfg.Version,
+				"message": "Web UI directory not found; REST API and OpenSubsonic /rest/ are active.",
+			})
+			return
+		}
+		rendered := renderFingerprintedIndex(raw, assetHash, importMapTag)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(rendered)
+		}
+	}
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/rest/") {
 			http.NotFound(w, r)
 			return
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			serveIndex(w, r)
+			return
+		}
+		if r.URL.Path == "/sw.js" {
+			swPath := filepath.Join(absWebDir, "sw.js")
+			if raw, err := os.ReadFile(swPath); err == nil {
+				patched := reSWShellName.ReplaceAllString(string(raw), "auralis-shell-"+assetHash)
+				w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = io.WriteString(w, patched)
+				}
+				return
+			}
 		}
 		clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
 		target := filepath.Join(absWebDir, clean)
@@ -366,23 +528,17 @@ func (s *Server) RegisterStatic(mux *http.ServeMux) {
 			if info, err := os.Stat(target); err == nil && !info.IsDir() {
 				switch strings.ToLower(filepath.Ext(target)) {
 				case ".html", ".css", ".js", ".mjs", ".json":
-					w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+					if r.URL.Query().Get("v") == assetHash {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					} else {
+						w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+					}
 				}
 				fileServer.ServeHTTP(w, r)
 				return
 			}
 		}
-		indexPath := filepath.Join(absWebDir, "index.html")
-		if _, err := os.Stat(indexPath); err != nil {
-			writeJSON(w, http.StatusOK, map[string]string{
-				"service": "auralis",
-				"version": s.Cfg.Version,
-				"message": "Web UI directory not found; REST API and OpenSubsonic /rest/ are active.",
-			})
-			return
-		}
-		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
-		http.ServeFile(w, r, indexPath)
+		serveIndex(w, r)
 	})
 }
 
@@ -399,6 +555,7 @@ func (s *Server) ScanAll(ctx context.Context) (model.ScanResult, error) {
 		s.scanMu.Lock()
 		s.scanning = false
 		s.scanMu.Unlock()
+		s.clearCoverNegativeCache()
 	}()
 
 	start := time.Now()
@@ -463,49 +620,57 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 
+	var offsetSec float64
+	rawOffset := strings.TrimSpace(r.FormValue("offset"))
+	if rawOffset == "" {
+		rawOffset = strings.TrimSpace(r.FormValue("timeOffset"))
+	}
+	if rawOffset != "" {
+		if v, err := strconv.ParseFloat(rawOffset, 64); err == nil && v > 0 {
+			offsetSec = v
+		}
+	}
+
 	if dl := r.FormValue("download"); dl == "1" || strings.EqualFold(dl, "true") {
 		fn := buildDownloadFilename(tr, spec, needTranscode)
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(fn))
 	}
 
-	if needTranscode && r.Method == http.MethodGet {
+	if needTranscode && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		if tr.SourceType == model.SourceWebDAV {
 			src, err := s.Store.GetSource(tr.SourceID)
 			if err != nil {
 				http.Error(w, "source not found", http.StatusNotFound)
 				return
 			}
-			rc, err := s.WebDAV.OpenStream(r.Context(), tr.Location, src)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("webdav open error: %v", err), http.StatusBadGateway)
-				return
+			openSrc := func() (io.ReadCloser, error) {
+				return s.WebDAV.OpenStream(r.Context(), tr.Location, src)
 			}
-			defer rc.Close()
-			if err := transcode.StreamReader(r.Context(), w, s.Cfg.FFmpegPath, rc, spec); err != nil {
-				http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusInternalServerError)
+			if err := transcode.StreamReaderCached(r.Context(), w, r, s.TranscodeCache, tr.ID, s.Cfg.FFmpegPath, openSrc, spec, offsetSec); err != nil {
+				http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusBadGateway)
 			}
 			return
 		}
 		if off, isID3MP4 := scanner.ID3MP4Offset(tr.Location); isID3MP4 {
 			// ID3v2-prefixed MP4: feed the MP4 portion (after the tag) to FFmpeg.
-			f, err := os.Open(tr.Location)
-			if err != nil {
-				http.Error(w, "audio file unavailable", http.StatusNotFound)
-				return
+			openSrc := func() (io.ReadCloser, error) {
+				f, err := os.Open(tr.Location)
+				if err != nil {
+					return nil, err
+				}
+				st, err := f.Stat()
+				if err != nil {
+					_ = f.Close()
+					return nil, err
+				}
+				return &sectionReadCloser{SectionReader: io.NewSectionReader(f, off, st.Size()-off), closer: f}, nil
 			}
-			defer f.Close()
-			st, err := f.Stat()
-			if err != nil {
-				http.Error(w, "audio file unavailable", http.StatusInternalServerError)
-				return
-			}
-			sr := io.NewSectionReader(f, off, st.Size()-off)
-			if err := transcode.StreamReader(r.Context(), w, s.Cfg.FFmpegPath, sr, spec); err != nil {
+			if err := transcode.StreamReaderCached(r.Context(), w, r, s.TranscodeCache, tr.ID, s.Cfg.FFmpegPath, openSrc, spec, offsetSec); err != nil {
 				http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusInternalServerError)
 			}
 			return
 		}
-		if err := transcode.StreamLocal(r.Context(), w, s.Cfg.FFmpegPath, tr.Location, spec); err != nil {
+		if err := transcode.StreamLocalCached(r.Context(), w, r, s.TranscodeCache, tr.ID, s.Cfg.FFmpegPath, tr.Location, spec, offsetSec); err != nil {
 			http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusInternalServerError)
 		}
 		return
@@ -551,12 +716,466 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 	http.ServeContent(w, r, filepath.Base(tr.Location), stat.ModTime(), f)
 }
 
+type sectionReadCloser struct {
+	*io.SectionReader
+	closer io.Closer
+}
+
+func (s *sectionReadCloser) Close() error {
+	if s.closer != nil {
+		return s.closer.Close()
+	}
+	return nil
+}
+
+const coverNegTTL = 5 * time.Minute
+
+func coverCacheKeyHash(trackID string) string {
+	sum := sha256.Sum256([]byte(trackID))
+	return hex.EncodeToString(sum[:])
+}
+
+func coverExtFromMIME(mimeType string) string {
+	low := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.Contains(low, "png"):
+		return ".png"
+	case strings.Contains(low, "webp"):
+		return ".webp"
+	case strings.Contains(low, "gif"):
+		return ".gif"
+	default:
+		return ".jpg"
+	}
+}
+
+func (s *Server) coverCacheDir() string {
+	if strings.TrimSpace(s.Cfg.DataDir) == "" {
+		return ""
+	}
+	return filepath.Join(s.Cfg.DataDir, "cover_cache")
+}
+
+func (s *Server) findCachedCoverFile(trackID string) (string, bool) {
+	dir := s.coverCacheDir()
+	if dir == "" || trackID == "" {
+		return "", false
+	}
+	hash := coverCacheKeyHash(trackID)
+	for _, ext := range []string{".jpg", ".png", ".webp", ".gif"} {
+		p := filepath.Join(dir, hash+ext)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// SaveTrackCoverToCache stores raw cover bytes under <DATA_DIR>/cover_cache/<sha256>.<ext>
+// and clears any negative-hit entry for trackID.
+func (s *Server) SaveTrackCoverToCache(trackID string, data []byte, mimeType string) (string, error) {
+	if len(data) == 0 || trackID == "" {
+		return "", errors.New("empty cover data")
+	}
+	dir := s.coverCacheDir()
+	if dir == "" {
+		return "", nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	ext := coverExtFromMIME(mimeType)
+	finalPath := filepath.Join(dir, coverCacheKeyHash(trackID)+ext)
+	tmpFile, err := os.CreateTemp(dir, ".cover-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	s.coverMu.Lock()
+	delete(s.coverNeg, trackID)
+	s.coverMu.Unlock()
+	return finalPath, nil
+}
+
+func (s *Server) isCoverNegativeHit(trackID string) bool {
+	s.coverMu.Lock()
+	defer s.coverMu.Unlock()
+	if s.coverNeg == nil {
+		return false
+	}
+	exp, ok := s.coverNeg[trackID]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(s.coverNeg, trackID)
+		return false
+	}
+	return true
+}
+
+func (s *Server) markCoverNegativeHit(trackID string) {
+	if trackID == "" {
+		return
+	}
+	s.coverMu.Lock()
+	defer s.coverMu.Unlock()
+	if s.coverNeg == nil {
+		s.coverNeg = make(map[string]time.Time)
+	}
+	if len(s.coverNeg) > 8192 {
+		now := time.Now()
+		for k, exp := range s.coverNeg {
+			if now.After(exp) {
+				delete(s.coverNeg, k)
+			}
+		}
+	}
+	s.coverNeg[trackID] = time.Now().Add(coverNegTTL)
+}
+
+func (s *Server) clearCoverNegativeCache() {
+	s.coverMu.Lock()
+	s.coverNeg = make(map[string]time.Time)
+	s.coverMu.Unlock()
+}
+
+func parseRequestedCoverSize(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	if v < 64 {
+		return 64
+	}
+	if v > 1200 {
+		return 1200
+	}
+	return v
+}
+
+// resizeBilinear scales src to dstW x dstH using pure-Go bilinear interpolation.
+func resizeBilinear(src image.Image, dstW, dstH int) *image.RGBA {
+	sb := src.Bounds()
+	srcW := sb.Dx()
+	srcH := sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
+	xRatio := float64(srcW) / float64(dstW)
+	yRatio := float64(srcH) / float64(dstH)
+	for y := 0; y < dstH; y++ {
+		sy := (float64(y)+0.5)*yRatio - 0.5
+		if sy < 0 {
+			sy = 0
+		}
+		y0 := int(sy)
+		y1 := y0 + 1
+		if y1 >= srcH {
+			y1 = srcH - 1
+		}
+		fy := sy - float64(y0)
+		for x := 0; x < dstW; x++ {
+			sx := (float64(x)+0.5)*xRatio - 0.5
+			if sx < 0 {
+				sx = 0
+			}
+			x0 := int(sx)
+			x1 := x0 + 1
+			if x1 >= srcW {
+				x1 = srcW - 1
+			}
+			fx := sx - float64(x0)
+
+			r00, g00, b00, a00 := src.At(sb.Min.X+x0, sb.Min.Y+y0).RGBA()
+			r10, g10, b10, a10 := src.At(sb.Min.X+x1, sb.Min.Y+y0).RGBA()
+			r01, g01, b01, a01 := src.At(sb.Min.X+x0, sb.Min.Y+y1).RGBA()
+			r11, g11, b11, a11 := src.At(sb.Min.X+x1, sb.Min.Y+y1).RGBA()
+
+			w00 := (1 - fx) * (1 - fy)
+			w10 := fx * (1 - fy)
+			w01 := (1 - fx) * fy
+			w11 := fx * fy
+
+			r := uint8((float64(r00)*w00 + float64(r10)*w10 + float64(r01)*w01 + float64(r11)*w11) / 257.0)
+			g := uint8((float64(g00)*w00 + float64(g10)*w10 + float64(g01)*w01 + float64(g11)*w11) / 257.0)
+			b := uint8((float64(b00)*w00 + float64(b10)*w10 + float64(b01)*w01 + float64(b11)*w11) / 257.0)
+			a := uint8((float64(a00)*w00 + float64(a10)*w10 + float64(a01)*w01 + float64(a11)*w11) / 257.0)
+
+			dst.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: a})
+		}
+	}
+	return dst
+}
+
+func resizeCoverJPEG(raw []byte, maxDim int) ([]byte, bool) {
+	if maxDim <= 0 || len(raw) == 0 {
+		return nil, false
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, false
+	}
+	if w <= maxDim && h <= maxDim {
+		return nil, false
+	}
+	var dstW, dstH int
+	if w >= h {
+		dstW = maxDim
+		dstH = int(float64(h) * float64(maxDim) / float64(w))
+	} else {
+		dstH = maxDim
+		dstW = int(float64(w) * float64(maxDim) / float64(h))
+	}
+	if dstW < 1 {
+		dstW = 1
+	}
+	if dstH < 1 {
+		dstH = 1
+	}
+	scaled := resizeBilinear(img, dstW, dstH)
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, scaled, &jpeg.Options{Quality: 85}); err != nil {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+func serveCoverFileWithETag(w http.ResponseWriter, r *http.Request, filePath string) bool {
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	etag := fmt.Sprintf(`"%s-%d-%d"`, filepath.Base(filePath), info.Size(), info.ModTime().Unix())
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	http.ServeFile(w, r, filePath)
+	return true
+}
+
+func (s *Server) serveCoverPathOrBytes(w http.ResponseWriter, r *http.Request, trackID, origPath string, rawBytes []byte, mimeType string, reqSize int) bool {
+	dir := s.coverCacheDir()
+	hash := coverCacheKeyHash(trackID)
+
+	if reqSize > 0 {
+		if dir != "" && trackID != "" {
+			resizedPath := filepath.Join(dir, fmt.Sprintf("%s_%d.jpg", hash, reqSize))
+			if serveCoverFileWithETag(w, r, resizedPath) {
+				return true
+			}
+			srcBytes := rawBytes
+			if len(srcBytes) == 0 && origPath != "" {
+				srcBytes, _ = os.ReadFile(origPath)
+			}
+			if resized, ok := resizeCoverJPEG(srcBytes, reqSize); ok {
+				if err := os.MkdirAll(dir, 0o755); err == nil {
+					if tmpFile, err := os.CreateTemp(dir, ".thumb-*.tmp"); err == nil {
+						tmpPath := tmpFile.Name()
+						_, wErr := tmpFile.Write(resized)
+						cErr := tmpFile.Close()
+						if wErr == nil && cErr == nil {
+							_ = os.Chmod(tmpPath, 0o644)
+							if os.Rename(tmpPath, resizedPath) == nil {
+								return serveCoverFileWithETag(w, r, resizedPath)
+							}
+						}
+						_ = os.Remove(tmpPath)
+					}
+				}
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(resized)
+				}
+				return true
+			}
+		} else {
+			srcBytes := rawBytes
+			if len(srcBytes) == 0 && origPath != "" {
+				srcBytes, _ = os.ReadFile(origPath)
+			}
+			if resized, ok := resizeCoverJPEG(srcBytes, reqSize); ok {
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(resized)
+				}
+				return true
+			}
+		}
+	}
+
+	if origPath != "" {
+		return serveCoverFileWithETag(w, r, origPath)
+	}
+	if len(rawBytes) > 0 {
+		if mimeType == "" {
+			mimeType = http.DetectContentType(rawBytes)
+		}
+		sum := sha256.Sum256(rawBytes)
+		etag := fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:8]))
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return true
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(rawBytes)
+		}
+		return true
+	}
+	return false
+}
+
+// resolveTrackCover resolves a track's cover via disk cache, local/WebDAV sidecar, or embedded art,
+// using per-track singleflight deduplication and a negative-hit TTL map.
+func (s *Server) resolveTrackCover(ctx context.Context, target model.Track) (string, []byte, string, bool) {
+	// Fast path: disk cache hit
+	if cachedPath, ok := s.findCachedCoverFile(target.ID); ok {
+		return cachedPath, nil, "", true
+	}
+	// Fast path: negative-hit TTL (avoid repeatedly probing coverless WebDAV tracks)
+	if s.isCoverNegativeHit(target.ID) {
+		return "", nil, "", false
+	}
+
+	// Singleflight deduplication per track ID
+	s.coverMu.Lock()
+	if s.coverFlights == nil {
+		s.coverFlights = make(map[string]*coverFlight)
+	}
+	if fl, inFlight := s.coverFlights[target.ID]; inFlight {
+		s.coverMu.Unlock()
+		fl.wg.Wait()
+		return fl.path, fl.data, fl.mime, fl.ok
+	}
+	fl := &coverFlight{}
+	fl.wg.Add(1)
+	s.coverFlights[target.ID] = fl
+	s.coverMu.Unlock()
+
+	defer func() {
+		s.coverMu.Lock()
+		delete(s.coverFlights, target.ID)
+		s.coverMu.Unlock()
+		fl.wg.Done()
+	}()
+
+	// Re-check disk cache under flight leadership
+	if cachedPath, ok := s.findCachedCoverFile(target.ID); ok {
+		fl.path, fl.ok = cachedPath, true
+		return fl.path, nil, "", true
+	}
+
+	var imgData []byte
+	var mimeType string
+	var localSidecar string
+
+	// 1. Sidecar cover file (local or WebDAV)
+	if target.CoverPath != "" {
+		if target.SourceType == model.SourceWebDAV {
+			if src, err := s.Store.GetSource(target.SourceID); err == nil {
+				if rc, err := s.WebDAV.OpenStream(ctx, target.CoverPath, src); err == nil {
+					data, rerr := io.ReadAll(io.LimitReader(rc, 10*1024*1024))
+					_ = rc.Close()
+					if rerr == nil && len(data) > 0 {
+						imgData = data
+						mimeType = mime.TypeByExtension(strings.ToLower(filepath.Ext(target.CoverPath)))
+						if mimeType == "" {
+							mimeType = http.DetectContentType(data)
+						}
+					}
+				}
+			}
+		} else if info, err := os.Stat(target.CoverPath); err == nil && !info.IsDir() {
+			localSidecar = target.CoverPath
+		}
+	}
+
+	// 2. Embedded cover art inside local audio file
+	if localSidecar == "" && len(imgData) == 0 && target.SourceType == model.SourceLocal && target.Location != "" {
+		if data, mt, ok := scanner.ExtractEmbeddedCover(target.Location); ok && len(data) > 0 {
+			imgData = data
+			mimeType = mt
+		}
+	}
+
+	// 3. Embedded cover art inside WebDAV audio file via HTTP Range
+	if localSidecar == "" && len(imgData) == 0 && target.SourceType == model.SourceWebDAV && target.Location != "" {
+		if src, err := s.Store.GetSource(target.SourceID); err == nil {
+			if data, mt, ok := s.WebDAV.FetchEmbeddedCover(ctx, target.Location, src, filepath.Ext(target.Location)); ok && len(data) > 0 {
+				imgData = data
+				mimeType = mt
+			}
+		}
+	}
+
+	if localSidecar != "" {
+		fl.path = localSidecar
+		fl.ok = true
+		return fl.path, nil, "", true
+	}
+	if len(imgData) > 0 {
+		if savedPath, err := s.SaveTrackCoverToCache(target.ID, imgData, mimeType); err == nil && savedPath != "" {
+			fl.path = savedPath
+			fl.data = imgData
+			fl.mime = mimeType
+			fl.ok = true
+			return fl.path, fl.data, fl.mime, true
+		}
+		fl.data = imgData
+		fl.mime = mimeType
+		fl.ok = true
+		return "", fl.data, fl.mime, true
+	}
+
+	s.markCoverNegativeHit(target.ID)
+	return "", nil, "", false
+}
+
 // ServeCover writes sidecar cover, embedded cover art (APIC/PICTURE/covr), or an SVG placeholder.
 func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 	if id == "" {
 		s.writePlaceholderCover(w, "Auralis", "")
 		return
 	}
+	reqSize := parseRequestedCoverSize(r.FormValue("size"))
 
 	const maxCoverCandidates = 6
 	var candidates []model.Track
@@ -605,52 +1224,9 @@ func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	serveTrackCover := func(target model.Track) bool {
-		// 1. Sidecar cover file (local or WebDAV)
-		if target.CoverPath != "" {
-			if target.SourceType == model.SourceWebDAV {
-				if src, err := s.Store.GetSource(target.SourceID); err == nil {
-					ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(target.CoverPath)))
-					w.Header().Set("Cache-Control", "private, max-age=86400")
-					if err := s.WebDAV.Stream(w, r, target.CoverPath, src, ct); err == nil {
-						return true
-					}
-				}
-			} else if info, err := os.Stat(target.CoverPath); err == nil && !info.IsDir() {
-				w.Header().Set("Cache-Control", "private, max-age=86400")
-				http.ServeFile(w, r, target.CoverPath)
-				return true
-			}
-		}
-
-		// 2. Embedded cover art inside local audio file (always attempt even if stale scan missed flag)
-		if target.SourceType == model.SourceLocal && target.Location != "" {
-			if imgData, mimeType, ok := scanner.ExtractEmbeddedCover(target.Location); ok {
-				w.Header().Set("Content-Type", mimeType)
-				w.Header().Set("Cache-Control", "private, max-age=86400")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(imgData)
-				return true
-			}
-		}
-
-		// 3. Embedded cover art inside WebDAV audio file via HTTP Range
-		if target.SourceType == model.SourceWebDAV && target.Location != "" {
-			if src, err := s.Store.GetSource(target.SourceID); err == nil {
-				if imgData, mimeType, ok := s.WebDAV.FetchEmbeddedCover(r.Context(), target.Location, src, filepath.Ext(target.Location)); ok {
-					w.Header().Set("Content-Type", mimeType)
-					w.Header().Set("Cache-Control", "private, max-age=86400")
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write(imgData)
-					return true
-				}
-			}
-		}
-		return false
-	}
-
 	for _, cand := range candidates {
-		if serveTrackCover(cand) {
+		path, data, mt, ok := s.resolveTrackCover(r.Context(), cand)
+		if ok && s.serveCoverPathOrBytes(w, r, cand.ID, path, data, mt, reqSize) {
 			return
 		}
 	}
@@ -842,6 +1418,156 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleTracksBatch handles POST /api/tracks/batch for instant session hydration.
+func (s *Server) handleTracksBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if len(body.IDs) > 500 {
+		body.IDs = body.IDs[:500]
+	}
+	tracks := make([]model.Track, 0, len(body.IDs))
+	for _, rawID := range body.IDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if tr, err := s.Store.GetTrack(id); err == nil {
+			tracks = append(tracks, tr)
+		}
+	}
+	tracks = s.annotateStarred(s.currentUsername(r), tracks)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tracks": tracks,
+	})
+}
+
+// SimilarTracks computes up to limit similar tracks for seedID using artist, genre, album,
+// co-starred, and co-playlisted signals.
+func (s *Server) SimilarTracks(username, seedID string, limit int, exclude map[string]bool) ([]model.Track, error) {
+	seed, err := s.Store.GetTrack(seedID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	excl := make(map[string]bool, len(exclude)+1)
+	for k, v := range exclude {
+		if v {
+			excl[k] = true
+		}
+	}
+	excl[seed.ID] = true
+
+	// Build co-playlisted set
+	coPlaylist := make(map[string]bool)
+	for _, pl := range s.Store.ListPlaylists() {
+		hasSeed := false
+		for _, tid := range pl.TrackIDs {
+			if tid == seed.ID {
+				hasSeed = true
+				break
+			}
+		}
+		if hasSeed {
+			for _, tid := range pl.TrackIDs {
+				if tid != seed.ID {
+					coPlaylist[tid] = true
+				}
+			}
+		}
+	}
+
+	// Build co-starred set
+	coStarred := make(map[string]bool)
+	if s.Store.IsTrackStarred(username, seed.ID) {
+		for _, st := range s.Store.ListStarredTracks(username) {
+			if st.ID != seed.ID {
+				coStarred[st.ID] = true
+			}
+		}
+	}
+
+	all := s.Store.ListTracks(model.TrackQuery{})
+	type scoredTrack struct {
+		tr    model.Track
+		score int
+		tie   int
+	}
+	scored := make([]scoredTrack, 0, len(all))
+	seedGenre := strings.ToLower(strings.TrimSpace(seed.Genre))
+	seedArtist := strings.ToLower(strings.TrimSpace(seed.Artist))
+
+	for _, tr := range all {
+		if excl[tr.ID] || tr.Unavailable {
+			continue
+		}
+		sc := 0
+		if (seed.ArtistID != "" && tr.ArtistID == seed.ArtistID) ||
+			(seedArtist != "" && strings.EqualFold(strings.TrimSpace(tr.Artist), seedArtist)) {
+			sc += 50
+		}
+		if seedGenre != "" && strings.EqualFold(strings.TrimSpace(tr.Genre), seedGenre) {
+			sc += 30
+		}
+		if seed.AlbumID != "" && tr.AlbumID == seed.AlbumID {
+			sc += 20
+		}
+		if coPlaylist[tr.ID] {
+			sc += 35
+		}
+		if coStarred[tr.ID] {
+			sc += 25
+		}
+		if seed.Year > 0 && tr.Year > 0 {
+			diff := seed.Year - tr.Year
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 5 {
+				sc += 10
+			}
+		}
+		scored = append(scored, scoredTrack{
+			tr:    tr,
+			score: sc,
+			tie:   hashHue(seed.ID + "|" + tr.ID),
+		})
+	}
+
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		if scored[i].tie != scored[j].tie {
+			return scored[i].tie < scored[j].tie
+		}
+		return scored[i].tr.ID < scored[j].tr.ID
+	})
+
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]model.Track, 0, len(scored))
+	for _, item := range scored {
+		out = append(out, item.tr)
+	}
+	return s.annotateStarred(username, out), nil
+}
+
 func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/tracks/")
 	parts := strings.Split(rest, "/")
@@ -896,6 +1622,36 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"trackId": id, "recorded": true})
+		return
+	}
+
+	// GET /api/tracks/{id}/similar
+	if len(parts) == 2 && parts[1] == "similar" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = 25
+		}
+		exclude := make(map[string]bool)
+		for _, raw := range r.URL.Query()["exclude"] {
+			for _, item := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					exclude[trimmed] = true
+				}
+			}
+		}
+		tracks, err := s.SimilarTracks(user, id, limit, exclude)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+			return
+		}
+		if tracks == nil {
+			tracks = []model.Track{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tracks": tracks})
 		return
 	}
 
@@ -1608,7 +2364,11 @@ func (s *Server) handleConnectDevices(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": s.Hub.ListDevices()})
+	writeJSON(w, http.StatusOK, map[string]any{"devices": s.Hub.ListDevicesForUser(s.connectUsername(r))})
+}
+
+func (s *Server) handleConnectWS(w http.ResponseWriter, r *http.Request) {
+	s.Hub.ServeWSForUser(w, r, s.connectUsername(r))
 }
 
 type downloadTargetInfo struct {
@@ -1744,23 +2504,37 @@ func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {
 			"/rest/ping.view",
 			"/rest/getLicense.view",
 			"/rest/getMusicFolders.view",
+			"/rest/getUser.view",
+			"/rest/getGenres.view",
+			"/rest/getSongsByGenre.view",
+			"/rest/getRandomSongs.view",
 			"/rest/getArtists.view",
 			"/rest/getArtist.view",
+			"/rest/getArtistInfo2.view",
+			"/rest/getAlbumList.view",
 			"/rest/getAlbumList2.view",
 			"/rest/getAlbum.view",
+			"/rest/getAlbumInfo2.view",
 			"/rest/getSong.view",
+			"/rest/getSimilarSongs2.view",
+			"/rest/getTopSongs.view",
 			"/rest/stream.view",
 			"/rest/download.view",
 			"/rest/getCoverArt.view",
 			"/rest/search3.view",
 			"/rest/star.view",
 			"/rest/unstar.view",
+			"/rest/getStarred.view",
 			"/rest/getStarred2.view",
 			"/rest/getPlaylists.view",
 			"/rest/getPlaylist.view",
 			"/rest/createPlaylist.view",
 			"/rest/updatePlaylist.view",
 			"/rest/deletePlaylist.view",
+			"/rest/getPlayQueue.view",
+			"/rest/savePlayQueue.view",
+			"/rest/getScanStatus.view",
+			"/rest/startScan.view",
 			"/rest/getLyrics.view",
 			"/rest/getLyricsBySongId.view",
 			"/rest/scrobble.view",

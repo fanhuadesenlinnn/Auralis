@@ -1,6 +1,6 @@
 // Optional LX Music custom-source UI helpers for Auralis.
 // Uses the unified global audio quality preferences from quality.js.
-import { api } from './api.js?v=30';
+import { api } from './api.js';
 import {
   isLxQualityDowngraded,
   LX_QUALITY_ORDER,
@@ -9,9 +9,40 @@ import {
   shortUnifiedQuality,
   shouldAutoAcceptDowngrade,
   toLxQuality,
-} from './quality.js?v=30';
+} from './quality.js';
 
 export { lxQualityLabel };
+
+const LX_SEARCH_CACHE_MAX = 30;
+const LX_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const lxSearchCache = new Map();
+let lxStatusCache = { data: null, ts: 0 };
+
+function getCachedLxSearch(key) {
+  const entry = lxSearchCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > LX_SEARCH_CACHE_TTL_MS) {
+    lxSearchCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedLxSearch(key, value) {
+  if (lxSearchCache.size >= LX_SEARCH_CACHE_MAX && !lxSearchCache.has(key)) {
+    const oldest = lxSearchCache.keys().next().value;
+    if (oldest !== undefined) lxSearchCache.delete(oldest);
+  }
+  lxSearchCache.set(key, { ...value, ts: Date.now() });
+}
+
+export function clearLxCache() {
+  lxSearchCache.clear();
+  lxStatusCache = { data: null, ts: 0 };
+}
+
+const SVG_NOTE = '<svg class="svg-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>';
+const SVG_MORE = '<svg class="svg-icon" viewBox="0 0 24 24" width="15" height="15"><path d="M6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -67,7 +98,7 @@ export function bindLxSettingsEvents(root, opts = {}) {
   if (!card) return;
   const toast = opts.toast || (() => {});
   const rerender = opts.rerender || (() => {});
-  const reload = () => { if (opts.rerender) opts.rerender(); };
+  const reload = () => { clearLxCache(); if (opts.rerender) opts.rerender(); };
 
   card.querySelector('#lxGlobalToggle')?.addEventListener('change', async (e) => {
     try { await api.lxSetEnabled(e.target.checked); toast(e.target.checked ? '已启用 LX 在线音源' : '已关闭 LX 在线音源', 'success'); reload(); }
@@ -167,7 +198,15 @@ export function lxHitToTrack(hit, resolved = {}) {
 export async function mountLxSearch(query, isStale, opts = {}) {
   const q = String(query || '').trim();
   if (!q) return;
-  let st; try { st = await api.lxStatus(); } catch { return; }
+  let st;
+  try {
+    if (lxStatusCache.data && Date.now() - lxStatusCache.ts < 30000) {
+      st = lxStatusCache.data;
+    } else {
+      st = await api.lxStatus();
+      lxStatusCache = { data: st, ts: Date.now() };
+    }
+  } catch { return; }
   if (!st || !st.enabled) return;
   if (isStale && isStale()) return;
   const searchable = [];
@@ -204,18 +243,30 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     opts.onOpenQuality?.();
   });
 
+  const cacheKey = q.toLowerCase();
+  const cachedEntry = getCachedLxSearch(cacheKey);
   let res;
-  try {
-    res = await api.lxSearch(q, { limit: 30, page: 1 }, opts.signal);
-  } catch (err) {
-    if (err?.name === 'AbortError') return;
-    body.innerHTML = `<div class="lx-empty">LX 源接口反馈搜索失败：${esc(err.message)}</div>`;
-    opts.onLoaded?.(0);
-    return;
+  let allRows;
+  let curPage = 1;
+  if (cachedEntry) {
+    res = cachedEntry.res;
+    allRows = cachedEntry.allRows;
+    curPage = cachedEntry.curPage || 1;
+  } else {
+    try {
+      res = await api.lxSearch(q, { limit: 30, page: 1 }, opts.signal);
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      body.innerHTML = `<div class="lx-empty">LX 源接口反馈搜索失败：${esc(err.message)}</div>`;
+      opts.onLoaded?.(0);
+      return;
+    }
+    if (isStale && isStale()) return;
+    allRows = res.results || [];
+    setCachedLxSearch(cacheKey, { res, allRows, curPage: 1 });
   }
   if (isStale && isStale()) return;
-  let allRows = res.results || [];
-  let activeSource = 'all', activeAlbum = '*', curPage = 1;
+  let activeSource = 'all', activeAlbum = '*';
   opts.onLoaded?.(allRows.length);
   if (!allRows.length) {
     body.innerHTML = `<div class="lx-empty">${res.errors && res.errors.length ? `LX 源接口反馈无可用结果 · ${esc(res.errors[0]).slice(0, 180)}` : '未找到 LX 在线结果'}</div>`;
@@ -236,13 +287,11 @@ export async function mountLxSearch(query, isStale, opts = {}) {
 
   const getVisible = () => allRows.filter((h) => (activeSource === 'all' || h.source === activeSource) && (activeAlbum === '*' || (h.albumName || '未知专辑') === activeAlbum));
   const rowsHtml = (items) => items.map((h) => {
-    const trackId = `lx:${h.token}`;
-    const isStarred = opts.isStarred ? opts.isStarred(trackId, h) : false;
     return `<div class="lx-result-row" data-lx-token="${esc(h.token)}">
-      <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : '♪'}</div>
+      <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : SVG_NOTE}</div>
       <div class="lx-result-main"><div class="lx-result-name">${esc(h.name)}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
       <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(h.interval || '—')}</span>
-      <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-next="${esc(h.token)}" title="插播下一首">下一首</button><button type="button" class="btn btn-secondary btn-sm" data-lx-enqueue="${esc(h.token)}" title="加入播放队列">队列</button><button type="button" class="btn btn-secondary btn-sm ${isStarred ? 'active' : ''}" data-lx-star="${esc(h.token)}" data-star-id="${esc(trackId)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}">${isStarred ? '♥' : '♡'}</button><button type="button" class="btn btn-secondary btn-sm" data-lx-addpl="${esc(h.token)}" title="添加到播放列表">＋歌单</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button></div>
+      <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button><button type="button" class="btn btn-secondary btn-sm lx-more-btn" data-lx-more="${esc(h.token)}" title="更多操作" aria-label="更多操作">${SVG_MORE}</button></div>
     </div>`;
   }).join('');
 
@@ -270,7 +319,9 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       const got = r.results || [];
       if (!got.length) { moreBtn.textContent = '没有更多了'; return; }
       const seen = new Set(allRows.map((h) => h.token)); got.forEach((h) => { if (!seen.has(h.token)) allRows.push(h); });
-      curPage = next; moreBtn.textContent = '加载更多'; moreBtn.disabled = false; paint();
+      curPage = next;
+      setCachedLxSearch(cacheKey, { res, allRows, curPage });
+      moreBtn.textContent = '加载更多'; moreBtn.disabled = false; paint();
     } catch (err) {
       if (err?.name === 'AbortError') return;
       opts.toast?.(`LX 源接口加载更多失败：${err.message}`, 'error'); moreBtn.disabled = false; moreBtn.textContent = '加载更多';
@@ -297,11 +348,32 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     finally { button.disabled = false; button.innerHTML = prev; }
   }
   function bindRows() {
-    listEl.querySelectorAll('.lx-result-row').forEach((row) => row.addEventListener('dblclick', (e) => {
-      if (e.target.closest('button, a')) return;
-      window.getSelection?.()?.removeAllRanges?.();
-      row.querySelector('[data-lx-play]')?.click();
-    }));
+    const openMenuForHit = (hit, event) => {
+      const wantedQ = toLxQuality(playUnifiedQ());
+      const resolveForAction = async (actionLabel) => {
+        const fakeBtn = { innerHTML: '', disabled: false, textContent: '' };
+        const r = await resolveHit(hit, fakeBtn, wantedQ);
+        if (!r) return null;
+        if (isLxQualityDowngraded(wantedQ, r.quality)) {
+          opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} ${actionLabel}`, 'info');
+        }
+        return r;
+      };
+      opts.onOpenMenu?.(hit, event, { resolveForAction });
+    };
+    listEl.querySelectorAll('.lx-result-row').forEach((row) => {
+      row.addEventListener('dblclick', (e) => {
+        if (e.target.closest('button, a')) return;
+        window.getSelection?.()?.removeAllRanges?.();
+        row.querySelector('[data-lx-play]')?.click();
+      });
+      row.addEventListener('contextmenu', (e) => {
+        const hit = allRows.find((h) => h.token === row.dataset.lxToken);
+        if (!hit || !opts.onOpenMenu) return;
+        e.preventDefault();
+        openMenuForHit(hit, e);
+      });
+    });
     listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxPlay); if (!hit) return;
       const wantedQ = toLxQuality(playUnifiedQ());
@@ -309,27 +381,10 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 播放`, 'info');
       opts.onPlay?.(hit, r);
     }));
-    listEl.querySelectorAll('[data-lx-next]').forEach((btn) => btn.addEventListener('click', async () => {
-      const hit = allRows.find((h) => h.token === btn.dataset.lxNext); if (!hit) return;
-      const wantedQ = toLxQuality(playUnifiedQ());
-      const r = await resolveHit(hit, btn, wantedQ); if (!r) return;
-      if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 加入下一首`, 'info');
-      opts.onPlayNext?.(hit, r);
-    }));
-    listEl.querySelectorAll('[data-lx-enqueue]').forEach((btn) => btn.addEventListener('click', async () => {
-      const hit = allRows.find((h) => h.token === btn.dataset.lxEnqueue); if (!hit) return;
-      const wantedQ = toLxQuality(playUnifiedQ());
-      const r = await resolveHit(hit, btn, wantedQ); if (!r) return;
-      if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 加入队列`, 'info');
-      opts.onEnqueue?.(hit, r);
-    }));
-    listEl.querySelectorAll('[data-lx-star]').forEach((btn) => btn.addEventListener('click', async () => {
-      const hit = allRows.find((h) => h.token === btn.dataset.lxStar); if (!hit) return;
-      await opts.onStar?.(hit, btn);
-    }));
-    listEl.querySelectorAll('[data-lx-addpl]').forEach((btn) => btn.addEventListener('click', () => {
-      const hit = allRows.find((h) => h.token === btn.dataset.lxAddpl); if (!hit) return;
-      opts.onAddToPlaylist?.(hit);
+    listEl.querySelectorAll('[data-lx-more]').forEach((btn) => btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const hit = allRows.find((h) => h.token === btn.dataset.lxMore); if (!hit) return;
+      openMenuForHit(hit, e);
     }));
     listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxDownload); if (!hit) return;
