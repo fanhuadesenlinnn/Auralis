@@ -43,11 +43,12 @@ const silentConsole = {
   debug: () => {},
 };
 
+const timeoutMs = Math.min(Math.max(Number(input.timeoutMs) || 12000, 2000), 25000);
 function requestImpl(url, options, callback) {
   let aborted = false;
   const ctrl = new AbortController();
-  const timeout = Number(options?.timeout) > 0 ? Number(options.timeout) : 15000;
-  const timer = setTimeout(() => ctrl.abort(), Math.min(Math.max(timeout, 1000), 30000));
+  const reqTimeout = Number(options?.timeout) > 0 ? Number(options.timeout) : timeoutMs;
+  const timer = setTimeout(() => ctrl.abort(), Math.min(Math.max(reqTimeout, 1000), 25000));
   (async () => {
     try {
       if (aborted) return;
@@ -66,18 +67,25 @@ function requestImpl(url, options, callback) {
       const res = await fetch(url, { method: (options?.method || 'GET').toUpperCase(), headers, body, signal: ctrl.signal, redirect: 'follow' });
       let text = await res.text();
       // Compatibility: oiapi.net/api/Music_163 now returns data.items[] instead of data.url.
-      // suyin (LX source script) still reads data.url; fold the first item back so it works.
-      try {
-        const j = JSON.parse(text);
-        if (j && j.code === 0 && j.data && Array.isArray(j.data.items) && j.data.items[0] && !j.data.url) {
-          j.data = j.data.items[0] || j.data;
-          text = JSON.stringify(j);
-        }
-      } catch {}
+      // Fold the first item back so scripts reading data.url keep working.
+      let parsedBody = text;
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('json') || text.trimStart().startsWith('{') || text.trimStart().startsWith('[')) {
+        try {
+          const j = JSON.parse(text);
+          if (j && j.code === 0 && j.data && Array.isArray(j.data.items) && j.data.items[0] && !j.data.url) {
+            j.data = j.data.items[0] || j.data;
+            text = JSON.stringify(j);
+          }
+          if (ct.includes('json')) {
+            parsedBody = j;
+          }
+        } catch {}
+      }
       const h = {};
       for (const [k, v] of res.headers.entries()) h[k] = v;
-      const resp = { statusCode: res.status, status: res.status, headers: h, body: text };
-      if (typeof callback === 'function') callback(null, resp, text);
+      const resp = { statusCode: res.status, status: res.status, headers: h, body: parsedBody, raw: text };
+      if (typeof callback === 'function') callback(null, resp, parsedBody);
     } catch (e) {
       if (typeof callback === 'function') callback(e, null, null);
     } finally {
@@ -90,7 +98,7 @@ function requestImpl(url, options, callback) {
 const lx = {
   version: '2.0.0',
   env: 'desktop',
-  currentScriptInfo: { name: '', description: '', version: '', author: '', homepage: '', rawScript: '' },
+  currentScriptInfo: { name: '', description: '', version: '', author: '', homepage: '', rawScript: String(input.code || '') },
   EVENT_NAMES,
   on(eventName, handler) {
     if (eventName === EVENT_NAMES.request && typeof handler === 'function') requestHandler = handler;
@@ -119,6 +127,8 @@ const lx = {
     zlib: {
       inflate: (buf) => new Promise((resolve, reject) => zlib.inflate(buf, (e, out) => e ? reject(e) : resolve(out))),
       deflate: (buf) => new Promise((resolve, reject) => zlib.deflate(buf, (e, out) => e ? reject(e) : resolve(out))),
+      inflateRaw: (buf) => new Promise((resolve, reject) => zlib.inflateRaw(buf, (e, out) => e ? reject(e) : resolve(out))),
+      deflateRaw: (buf) => new Promise((resolve, reject) => zlib.deflateRaw(buf, (e, out) => e ? reject(e) : resolve(out))),
     },
   },
 };
@@ -150,6 +160,6 @@ try {
   }
   throw new Error('unknown mode: ' + input.mode);
 } catch (e) {
-  await emit({ ok: false, error: (e && (e.stack || e.message)) || String(e) });
+  await emit({ ok: false, error: (e && e.message) || String(e) });
   process.exit(0);
 }

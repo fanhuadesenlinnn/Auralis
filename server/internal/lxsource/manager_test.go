@@ -2,6 +2,10 @@ package lxsource
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -21,15 +25,44 @@ send(EVENT_NAMES.inited, { sources: { kw: { name: 'KW', type: 'music', actions: 
 `
 
 func TestLXImportSearchResolve(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/320k.mp3":
+			// Simulate NetEase fake HTML 200 /404 page; resolver must fall back to 128k.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><body>404</body></html>"))
+		case "/128k.mp3":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	fixture := fmt.Sprintf(`/**
+ * @name test lx source
+ * @version 1.0.0
+ * @description tiny fixture
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx
+on(EVENT_NAMES.request, async ({ action, info }) => {
+  if (action === 'musicUrl') return %q + info.type + '.mp3'
+  throw new Error('bad action')
+})
+send(EVENT_NAMES.inited, { sources: { kw: { name: 'KW', type: 'music', actions: ['musicUrl', 'search'], qualitys: ['128k', '320k'] } } })
+`, srv.URL+"/")
+
 	m := NewManager(t.TempDir())
-	sc, err := m.ImportCode(context.Background(), testLXSource, "")
+	sc, err := m.ImportCode(context.Background(), fixture, "")
 	if err != nil {
 		t.Fatalf("ImportCode: %v", err)
 	}
 	if sc.Name != "test lx source" || len(sc.Sources) != 1 || sc.Sources[0].Key != "kw" {
 		t.Fatalf("unexpected script: %+v", sc)
 	}
-	// Unit test avoids live built-in provider network calls: seed one hit token directly.
 	m.mu.Lock()
 	m.hits["test-hit"] = cachedHit{Source: "kw", MusicInfo: map[string]any{"name": "Nova", "singer": "Auralis"}, Qualitys: []string{"128k", "320k"}}
 	m.mu.Unlock()
@@ -37,11 +70,22 @@ func TestLXImportSearchResolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if rr.Quality != "320k" || rr.URL != "https://example.com/320k.mp3" {
-		t.Fatalf("resolve result: %+v", rr)
+	if rr.Quality != "128k" || rr.URL != srv.URL+"/128k.mp3" {
+		t.Fatalf("expected fallback from HTML 320k to audio 128k, got: %+v", rr)
 	}
 	if url, _, ok := m.GetTicket("does-not-exist"); ok || url != "" {
 		t.Fatal("missing ticket should be false")
+	}
+
+	// Friendly Chinese error when platform is not supported by enabled scripts.
+	m.mu.Lock()
+	m.hits["wy-hit"] = cachedHit{Source: "wy", MusicInfo: map[string]any{"name": "Nova", "singer": "Auralis"}, Qualitys: []string{"128k"}}
+	m.mu.Unlock()
+	if _, err := m.ResolveToken(context.Background(), "wy-hit", "128k"); err == nil || !strings.Contains(err.Error(), "网易云音乐") {
+		t.Fatalf("expected friendly Chinese unsupported error, got: %v", err)
+	}
+	if msg := friendlyResolveError("网易云音乐", "Error: 所有音源均失败\n    at foo (lx-source.js:1:1)"); strings.Contains(msg, "at foo") || !strings.Contains(msg, "网易云音乐") {
+		t.Fatalf("friendlyResolveError leaked stack or missed name: %q", msg)
 	}
 }
 

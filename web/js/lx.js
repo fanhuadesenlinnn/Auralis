@@ -1,6 +1,6 @@
 // Optional LX Music custom-source UI helpers for Auralis.
 // Uses the unified global audio quality preferences from quality.js.
-import { api } from './api.js';
+import { api } from './api.js?v=27';
 import {
   isLxQualityDowngraded,
   LX_QUALITY_ORDER,
@@ -9,14 +9,9 @@ import {
   shortUnifiedQuality,
   shouldAutoAcceptDowngrade,
   toLxQuality,
-} from './quality.js';
+} from './quality.js?v=27';
 
 export { lxQualityLabel };
-
-export const LX_EXAMPLES = [
-  'https://raw.githubusercontent.com/pdone/lx-music-source/main/fish/latest.js',
-  'https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js',
-];
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -55,13 +50,12 @@ export function buildLxSettingsHtml(st) {
       </label>
     </div>
     ${st?.nodeAvailable === false ? '<p class="lx-warning">服务端未检测到 Node.js，LX 脚本宿主机不可用（需要 Node 18+）。</p>' : ''}
-    <div class="lx-script-list">${cards || '<div class="lx-empty">还没有导入 LX 自定义源。粘贴脚本 URL 后点「导入」，或点下面的示例。</div>'}</div>
+    <div class="lx-script-list">${cards || '<div class="lx-empty">还没有导入 LX 自定义源。请粘贴第三方 LX 自定义源脚本 URL 后点击「导入」。</div>'}</div>
     <div class="lx-import-row">
       <input id="lxImportUrl" type="url" placeholder="粘贴 LX 自定义源脚本 URL，例如 https://…/latest.js" />
       <button class="btn btn-primary btn-sm" id="lxImportBtn" type="button">导入</button>
     </div>
-    <div class="lx-example-row"><span>示例源：</span><button type="button" class="lx-link-btn" data-lx-example="-1">一键导入两个示例源</button><button type="button" class="lx-link-btn" data-lx-example="0">fish</button><button type="button" class="lx-link-btn" data-lx-example="1">溯音</button></div>
-    <p class="lx-footnote">LX 自定义源是第三方 JavaScript，会请求第三方接口；可在关闭总开关后完全停用。支持来自 inited 声明的 musicUrl / search / qualitys。</p>
+    <p class="lx-footnote">本软件不内置任何第三方 LX 音源。导入后会自动检测并过滤失效/非音频链接；如某平台无法播放，可尝试其他平台结果或更换音源脚本。</p>
   </div>`;
 }
 
@@ -90,20 +84,6 @@ export function bindLxSettingsEvents(root, opts = {}) {
 
   card.querySelector('#lxImportBtn')?.addEventListener('click', () => importUrl(card.querySelector('#lxImportUrl')?.value));
   card.querySelector('#lxImportUrl')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); importUrl(e.currentTarget.value); } });
-  card.querySelectorAll('[data-lx-example]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const idx = btn.dataset.lxExample;
-      if (idx === '-1') {
-        for (const url of LX_EXAMPLES) {
-          try { await api.lxImportSource(url); } catch (err) { toast(`示例源导入失败: ${err.message}`, 'error'); }
-        }
-        toast('已导入两条示例 LX 音源', 'success'); reload(); return;
-      }
-      const url = LX_EXAMPLES[Number(idx)];
-      const input = card.querySelector('#lxImportUrl'); if (input) input.value = url;
-      await importUrl(url);
-    });
-  });
 
   card.querySelectorAll('[data-lx-script-toggle]').forEach((btn) => btn.addEventListener('click', async () => {
     const sc = (opts.scripts || []).find((s) => s.id === btn.dataset.lxScriptToggle);
@@ -167,7 +147,16 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   const sec = document.createElement('section'); sec.className = 'section-block lx-results-section'; sec.id = 'lxResultsSection';
   const playUnifiedQ = () => (opts.getPlayQuality ? opts.getPlayQuality() : 'original');
   const dlUnifiedQ = () => (opts.getDownloadQuality ? opts.getDownloadQuality() : playUnifiedQ());
-  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源 · LX</h2><span class="lx-results-sub">跟随全局统一音质偏好 · 支持收藏、加入歌单或直接下载入库</span></div><button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button></div><div class="lx-results-body"><div class="lx-loading">正在查询 LX 在线音源…</div></div>`;
+  const coveredPlatforms = new Set();
+  for (const { so } of searchable) {
+    if ((so.actions || []).includes('musicUrl') && so.key) coveredPlatforms.add(so.key);
+  }
+  const SOURCE_LABEL = { kw: '酷我音乐', kg: '酷狗音乐', tx: 'QQ音乐', wy: '网易云音乐', mg: '咪咕音乐' };
+  const coveredText = [...coveredPlatforms].map((k) => SOURCE_LABEL[k] || k).join(' / ');
+  const subHint = coveredText
+    ? `当前启用源支持解析：${esc(coveredText)} · 跟随全局统一音质偏好`
+    : '当前没有启用支持播放的 LX 源，请在「媒体库与设置」中启用或导入音源';
+  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源 · LX</h2><span class="lx-results-sub">${subHint}</span></div><button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button></div><div class="lx-results-body"><div class="lx-loading">正在查询 LX 在线音源…</div></div>`;
   container.appendChild(sec);
   const body = sec.querySelector('.lx-results-body');
   const quals = [...new Set(searchable.flatMap((x) => x.so.qualitys || []))];
@@ -189,7 +178,6 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   if (isStale && isStale()) return;
   let allRows = res.results || [];
   let activeSource = 'all', activeAlbum = '*', curPage = 1;
-  const SOURCE_LABEL = { kw: '酷我音乐', kg: '酷狗音乐', tx: 'QQ音乐', wy: '网易云音乐', mg: '咪咕音乐' };
   opts.onLoaded?.(allRows.length);
   if (!allRows.length) {
     body.innerHTML = `<div class="lx-empty">未找到 LX 在线结果${res.errors && res.errors.length ? ' · ' + esc(res.errors[0]).slice(0, 160) : ''}</div>`;
@@ -251,32 +239,37 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     }
   });
 
-  async function resolveHit(token, button, quality) {
+  async function resolveHit(hit, button, quality) {
+    if (!coveredPlatforms.has(hit.source)) {
+      const name = SOURCE_LABEL[hit.source] || hit.sourceName || hit.source;
+      opts.toast?.(`当前没有启用的 LX 源支持「${name}」，请先在「媒体库与设置」中启用或导入对应音源`, 'info');
+      return null;
+    }
     const targetQ = quality || pickClosestLxQuality(quals, toLxQuality(playUnifiedQ()));
     const prev = button.innerHTML; button.disabled = true; button.textContent = '解析中…';
-    try { const r = await api.lxResolve(token, targetQ); return r; }
-    catch (err) { opts.toast?.(`LX 解析失败: ${err.message}`, 'error'); return null; }
+    try { const r = await api.lxResolve(hit.token, targetQ); return r; }
+    catch (err) { opts.toast?.(err.message || '该曲目暂时无法从当前 LX 源播放，请尝试其他平台结果', 'error'); return null; }
     finally { button.disabled = false; button.innerHTML = prev; }
   }
   function bindRows() {
     listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxPlay); if (!hit) return;
       const wantedQ = toLxQuality(playUnifiedQ());
-      const r = await resolveHit(hit.token, btn, wantedQ); if (!r) return;
+      const r = await resolveHit(hit, btn, wantedQ); if (!r) return;
       if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 播放`, 'info');
       opts.onPlay?.(hit, r);
     }));
     listEl.querySelectorAll('[data-lx-next]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxNext); if (!hit) return;
       const wantedQ = toLxQuality(playUnifiedQ());
-      const r = await resolveHit(hit.token, btn, wantedQ); if (!r) return;
+      const r = await resolveHit(hit, btn, wantedQ); if (!r) return;
       if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 加入下一首`, 'info');
       opts.onPlayNext?.(hit, r);
     }));
     listEl.querySelectorAll('[data-lx-enqueue]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxEnqueue); if (!hit) return;
       const wantedQ = toLxQuality(playUnifiedQ());
-      const r = await resolveHit(hit.token, btn, wantedQ); if (!r) return;
+      const r = await resolveHit(hit, btn, wantedQ); if (!r) return;
       if (isLxQualityDowngraded(wantedQ, r.quality)) opts.toast?.(`当前音源无 ${lxQualityLabel(wantedQ)}，已自动以 ${lxQualityLabel(r.quality)} 加入队列`, 'info');
       opts.onEnqueue?.(hit, r);
     }));
@@ -291,7 +284,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
       const hit = allRows.find((h) => h.token === btn.dataset.lxDownload); if (!hit) return;
       const wantedDlQ = toLxQuality(dlUnifiedQ());
-      const r = await resolveHit(hit.token, btn, wantedDlQ); if (!r) return;
+      const r = await resolveHit(hit, btn, wantedDlQ); if (!r) return;
       const actualQ = r.quality || wantedDlQ;
       if (isLxQualityDowngraded(wantedDlQ, actualQ) && !shouldAutoAcceptDowngrade() && opts.confirmDowngrade) {
         const ok = await opts.confirmDowngrade({

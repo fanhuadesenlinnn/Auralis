@@ -269,6 +269,10 @@ func (s *Server) RegisterStatic(mux *http.ServeMux) {
 		withinRoot := target == absWebDir || strings.HasPrefix(target, absWebDir+string(os.PathSeparator))
 		if withinRoot {
 			if info, err := os.Stat(target); err == nil && !info.IsDir() {
+				switch strings.ToLower(filepath.Ext(target)) {
+				case ".html", ".css", ".js", ".mjs", ".json":
+					w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+				}
 				fileServer.ServeHTTP(w, r)
 				return
 			}
@@ -282,6 +286,7 @@ func (s *Server) RegisterStatic(mux *http.ServeMux) {
 			})
 			return
 		}
+		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
 		http.ServeFile(w, r, indexPath)
 	})
 }

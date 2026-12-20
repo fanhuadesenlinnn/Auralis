@@ -432,7 +432,9 @@ func (m *Manager) DeleteScript(id string) error {
 }
 
 func (m *Manager) ReloadScript(ctx context.Context, id string) (*Script, error) {
+	m.mu.Lock()
 	st := m.loadLocked()
+	m.mu.Unlock()
 	var cur *Script
 	for i := range st.Scripts {
 		if st.Scripts[i].ID == id {
@@ -769,6 +771,96 @@ func (m *Manager) candidateScripts(st State, source string) []Script {
 	return out
 }
 
+var lxProbeClient = &http.Client{
+	Timeout: 6 * time.Second,
+	Transport: &http.Transport{
+		ResponseHeaderTimeout: 5 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	},
+}
+
+func probeAudioURL(ctx context.Context, rawURL string) error {
+	pctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX audio probe)")
+	req.Header.Set("Range", "bytes=0-1023")
+	resp, err := lxProbeClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("音频直链无法访问")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("上游音频拒绝访问或已失效（HTTP %d）", resp.StatusCode)
+	}
+	finalURL := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = strings.ToLower(resp.Request.URL.String())
+	}
+	if strings.Contains(finalURL, "music.163.com/404") || strings.HasSuffix(finalURL, "/404") {
+		return errors.New("上游返回 404 无效外链（可能是 VIP 或无版权）")
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "text/") || strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "xml") {
+		return errors.New("上游返回了网页/错误数据而非音频流")
+	}
+	buf, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+	head := strings.ToLower(strings.TrimSpace(string(buf)))
+	if strings.HasPrefix(head, "<!doctype") || strings.HasPrefix(head, "<html") || strings.HasPrefix(head, "{\"code\"") || strings.HasPrefix(head, "{\"msg\"") {
+		return errors.New("上游返回了无效内容而非音频流")
+	}
+	return nil
+}
+
+func intersectQualities(requested []string, supported []string) []string {
+	if len(supported) == 0 {
+		return requested
+	}
+	allow := make(map[string]bool, len(supported))
+	for _, s := range supported {
+		allow[strings.ToLower(strings.TrimSpace(s))] = true
+	}
+	var out []string
+	for _, r := range requested {
+		if allow[strings.ToLower(strings.TrimSpace(r))] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func cleanLXErrText(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	s = strings.TrimPrefix(s, "Error: ")
+	if len(s) > 160 {
+		s = s[:160]
+	}
+	return s
+}
+
+func friendlyResolveError(sourceName, lastErr string) string {
+	msg := cleanLXErrText(lastErr)
+	lower := strings.ToLower(msg)
+	switch {
+	case msg == "" || msg == "empty URL":
+		return fmt.Sprintf("「%s」音源未返回可播放地址，可能是该源暂不支持此歌曲或需要 VIP", sourceName)
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "aborted"):
+		return fmt.Sprintf("「%s」音源响应超时，请稍后重试或换其他平台版本", sourceName)
+	case strings.Contains(msg, "所有音源均失败"):
+		return fmt.Sprintf("所选 LX 源暂时无法解析「%s」该曲目（接口失效或无版权），请尝试其他平台或更换音源", sourceName)
+	case strings.Contains(msg, "404") || strings.Contains(msg, "非音频") || strings.Contains(msg, "无效"):
+		return msg
+	default:
+		return fmt.Sprintf("LX 源解析失败（%s）：%s", sourceName, msg)
+	}
+}
+
 func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*ResolveResult, error) {
 	m.mu.Lock()
 	hit, ok := m.hits[token]
@@ -778,20 +870,23 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 	}
 	m.mu.Unlock()
 	if !ok {
-		return nil, errors.New("LX search result expired; search again")
+		return nil, errors.New("搜索结果已过期，请重新搜索后再试")
 	}
 	st := m.Snapshot()
 	if !st.Enabled {
-		return nil, errors.New("LX source disabled")
+		return nil, errors.New("LX 在线音源已关闭，请先在「媒体库与设置」中开启")
 	}
+	srcName := builtinSourceName(hit.Source)
 	candidates := m.candidateScripts(st, hit.Source)
 	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no enabled LX script declares musicUrl for source %s", hit.Source)
+		return nil, fmt.Errorf("当前没有启用的 LX 源支持「%s」，请先在「媒体库与设置」中启用或导入对应音源", srcName)
 	}
-	qualities := orderedQualities(hit.Qualitys, quality)
-	if len(qualities) == 0 {
-		qualities = []string{"128k"}
+	baseQualities := orderedQualities(hit.Qualitys, quality)
+	if len(baseQualities) == 0 {
+		baseQualities = []string{"128k"}
 	}
+	rctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
 	var lastErr string
 	for _, sc := range candidates {
 		code, err := m.readCode(sc.ID)
@@ -799,8 +894,22 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 			lastErr = err.Error()
 			continue
 		}
+		var supported []string
+		if si, ok := m.sourceInfo(sc, hit.Source); ok {
+			supported = si.Qualitys
+		}
+		qualities := intersectQualities(baseQualities, supported)
+		if len(qualities) == 0 {
+			qualities = orderedQualities(supported, quality)
+		}
+		if len(qualities) == 0 {
+			qualities = []string{"128k"}
+		}
 		for _, q := range qualities {
-			h, herr := runHost(ctx, map[string]any{"mode": "request", "code": code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 25000})
+			if rctx.Err() != nil {
+				return nil, errors.New(friendlyResolveError(srcName, "timeout"))
+			}
+			h, herr := runHost(rctx, map[string]any{"mode": "request", "code": code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 10000})
 			if herr != nil {
 				lastErr = herr.Error()
 				continue
@@ -815,14 +924,18 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 				continue
 			}
 			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-				lastErr = "non-http URL"
+				lastErr = "无效的音频链接协议"
+				continue
+			}
+			if err := probeAudioURL(rctx, u); err != nil {
+				lastErr = err.Error()
 				continue
 			}
 			tok := m.newTicket(u, sanitizeFilename(fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))+lxQualityExt(q))
 			return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: sc.ID, Source: hit.Source}, nil
 		}
 	}
-	return nil, fmt.Errorf("all LX scripts/qualities failed: %s", lastErr)
+	return nil, errors.New(friendlyResolveError(srcName, lastErr))
 }
 
 func lxQualityExt(q string) string {

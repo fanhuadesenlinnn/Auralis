@@ -86,7 +86,12 @@ export class Player {
           this.cb.onRestoreError?.();
           return;
         }
-        this.cb.onError?.('音频加载失败，请检查文件或 WebDAV 连通性');
+        const cur = this.currentTrack();
+        if (cur && cur.sourceType === 'lx') {
+          this.cb.onError?.('在线音源音频流无法播放（链接已失效或受平台/VIP 限制），请尝试其他平台结果或切换 LX 源');
+        } else {
+          this.cb.onError?.('音频加载失败，请检查文件或 WebDAV 连通性');
+        }
       });
     });
 

@@ -1,10 +1,10 @@
-import { api } from './api.js';
-import { applyAmbientColor, defaultAccentRGB, extractCoverColor } from './color.js';
-import { ConnectClient } from './connect.js';
-import { buildLyricsModel, computeEntryProgress, findActiveLyricIndex, formatTime, parsePlainLyrics } from './lrc.js';
-import { OfflineCacheManager } from './offline.js';
-import { Player } from './player.js';
-import { bindLxSettingsEvents, buildLxSettingsHtml, lxHitToTrack, mountLxSearch } from './lx.js';
+import { api } from './api.js?v=27';
+import { applyAmbientColor, defaultAccentRGB, extractCoverColor } from './color.js?v=27';
+import { ConnectClient } from './connect.js?v=27';
+import { buildLyricsModel, computeEntryProgress, findActiveLyricIndex, formatTime, parsePlainLyrics } from './lrc.js?v=27';
+import { OfflineCacheManager } from './offline.js?v=27';
+import { Player } from './player.js?v=27';
+import { bindLxSettingsEvents, buildLxSettingsHtml, lxHitToTrack, mountLxSearch } from './lx.js?v=27';
 import {
   formatUnifiedQuality,
   getDownloadDestination,
@@ -19,7 +19,7 @@ import {
   toLocalStreamQuality,
   toLxQuality,
   UNIFIED_QUALITY_OPTIONS,
-} from './quality.js';
+} from './quality.js?v=27';
 
 const offline = new OfflineCacheManager();
 
@@ -1134,7 +1134,12 @@ async function downloadLxTrack({ track, streamUrl = '', actualQ = '', token = ''
       }
       showToast('未检测到可写曲库目录或 WebDAV，已改用浏览器下载（可在设置中配置）', 'info');
     } catch (err) {
-      showToast(`保存到曲库失败（${err.message}），已改用浏览器下载`, 'error');
+      const msg = String(err?.message || '');
+      if (msg.includes('上游') || msg.includes('非音频') || msg.includes('网页') || msg.includes('拒绝访问') || msg.includes('已失效') || msg.includes('HTTP 502')) {
+        showToast(`下载失败：${msg}`, 'error');
+        return false;
+      }
+      showToast(`保存到曲库失败（${msg}），已改用浏览器下载`, 'error');
     }
   }
   if (!streamUrl) {
