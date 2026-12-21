@@ -19,6 +19,7 @@ func foldRune(r rune) rune {
 	if r == 0x3000 {
 		return ' '
 	}
+	r = foldTraditionalChinese(r)
 	r = unicode.ToLower(r)
 	switch r {
 	case 'á', 'à', 'â', 'ä', 'ã', 'å', 'ā', 'ă', 'ą':

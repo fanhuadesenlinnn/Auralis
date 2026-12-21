@@ -207,6 +207,7 @@ const state = {
   remoteState: null,
   remoteBannerDismissedKey: '',
   downloadJobs: [],
+  downloadSummary: null,
   downloadPollTimer: null,
   scanPollTimer: null,
   bulkCacheAbort: null,
@@ -1946,10 +1947,19 @@ function stopDownloadPolling() {
   }
 }
 
+function getActiveDownloadCount(jobs = state.downloadJobs || [], summary = state.downloadSummary) {
+  if (summary && typeof summary === 'object' && Number.isFinite(Number(summary.queued)) && Number.isFinite(Number(summary.active))) {
+    return Number(summary.queued) + Number(summary.active);
+  }
+  return jobs.filter((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'uploading').length;
+}
+
 function syncDownloadQueueBadge() {
   const jobs = state.downloadJobs || [];
-  const activeCount = jobs.filter((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'uploading').length;
-  const showBtn = isAdminUser() && (jobs.length > 0 || activeCount > 0);
+  const summary = state.downloadSummary;
+  const activeCount = getActiveDownloadCount(jobs, summary);
+  const totalCount = summary && Number.isFinite(Number(summary.total)) ? Number(summary.total) : jobs.length;
+  const showBtn = isAdminUser() && (totalCount > 0 || jobs.length > 0 || activeCount > 0);
   if (els.downloadQueueBtn) {
     els.downloadQueueBtn.classList.toggle('hidden', !showBtn);
     els.downloadQueueBtn.classList.toggle('active', activeCount > 0);
@@ -1964,7 +1974,9 @@ function renderDownloadQueuePopover() {
   const pop = els.downloadQueuePopover;
   if (!pop) return;
   const jobs = state.downloadJobs || [];
-  const activeCount = jobs.filter((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'uploading').length;
+  const summary = state.downloadSummary;
+  const activeCount = getActiveDownloadCount(jobs, summary);
+  const visibleJobs = jobs.slice(0, 20);
   const statusLabel = (s) => ({
     queued: '排队中',
     downloading: '下载中',
@@ -1973,14 +1985,20 @@ function renderDownloadQueuePopover() {
     failed: '失败',
     canceled: '已取消',
   }[s] || s);
+  const summaryBarHtml = summary && Number(summary.total) > 0
+    ? `<div class="dl-pop-summary" style="padding:6px 12px;font-size:12px;color:var(--text-muted, #9aa0a6);border-bottom:1px solid var(--border-subtle, rgba(255,255,255,0.08));line-height:1.45;">
+        总计 ${Number(summary.total) || 0} · 进行中 ${Number(summary.active) || 0} · 排队 ${Number(summary.queued) || 0} · 完成 ${Number(summary.done) || 0}${Number(summary.failed) ? ` · 失败 ${Number(summary.failed)}` : ''}${Number(summary.total) > visibleJobs.length ? ` <span style="opacity:0.8">（仅展示最新 ${visibleJobs.length} 条）</span>` : ''}
+      </div>`
+    : '';
 
   pop.innerHTML = `
     <div class="dl-pop-head">
       <span>后台下载队列${activeCount ? ` (${activeCount} 进行中)` : ''}</span>
       <button type="button" class="link-btn" id="dlRefreshJobsBtn" style="font-size:12px">刷新</button>
     </div>
+    ${summaryBarHtml}
     <div class="dl-pop-list">
-      ${jobs.length ? jobs.slice(0, 20).map((job) => {
+      ${visibleJobs.length ? visibleJobs.map((job) => {
         const pct = Math.max(0, Math.min(100, Number(job.progress) || (job.status === 'done' ? 100 : 0)));
         const isRunning = job.status === 'queued' || job.status === 'downloading' || job.status === 'uploading';
         const isFailed = job.status === 'failed' || job.status === 'canceled';
@@ -2029,10 +2047,11 @@ function renderDownloadQueuePopover() {
 async function refreshDownloadJobs() {
   if (!isAdminUser()) return;
   try {
-    const prevActive = (state.downloadJobs || []).filter((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'uploading').length;
+    const prevActive = getActiveDownloadCount(state.downloadJobs || [], state.downloadSummary);
     const res = await api.listDownloads();
     state.downloadJobs = Array.isArray(res?.jobs) ? res.jobs : [];
-    const curActive = state.downloadJobs.filter((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'uploading').length;
+    state.downloadSummary = res?.summary && typeof res.summary === 'object' ? res.summary : null;
+    const curActive = getActiveDownloadCount(state.downloadJobs, state.downloadSummary);
     syncDownloadQueueBadge();
     if (els.downloadQueuePopover && !els.downloadQueuePopover.classList.contains('hidden')) {
       renderDownloadQueuePopover();
@@ -5152,9 +5171,13 @@ async function openImportPlaylistModal() {
       const bfQ = res?.backfillQueued ?? 0;
       let msg = `歌单导入成功：已匹配 ${matched} 首`;
       if (unmatched > 0) msg += `，缺少文件 ${unmatched} 首`;
+      if (res?.deduplicated > 0) msg += `（已自动去重 ${res.deduplicated} 首）`;
       if (bfQ > 0) msg += `（已加入后台自动下载 ${bfQ} 首）`;
       else if (res?.backfillError) msg += `（自动补齐未启动：${res.backfillError}）`;
       showToast(msg, 'success');
+      if (res?.warning) {
+        setTimeout(() => showToast(res.warning, 'info', { duration: 6500 }), 3300);
+      }
       if (res?.playlist?.id) navigate('playlist', { id: res.playlist.id });
       else if (state.view === 'playlists') renderPlaylistsView();
     } catch (err) {
@@ -5373,7 +5396,7 @@ async function renderPlaylistDetail(id, opts = {}) {
       </div>
       <div class="playlist-backfill-actions">
         <button class="btn btn-secondary btn-sm ${onlyMissing ? 'active' : ''}" id="toggleMissingFilterBtn" type="button">${onlyMissing ? '显示全部曲目' : `仅看缺曲 (${missingTracks.length})`}</button>
-        ${isAdmin ? `<button class="btn btn-primary btn-sm" id="backfillPlaylistBtn" type="button">${activeBackfillCount > 0 ? '继续补齐剩余缺曲' : '一键 LX 补齐缺曲'}</button>` : ''}
+        ${isAdmin ? `<button class="btn btn-secondary btn-sm" id="rebindPlaylistBtn" type="button">重新匹配曲库</button><button class="btn btn-primary btn-sm" id="backfillPlaylistBtn" type="button">${activeBackfillCount > 0 ? '继续补齐剩余缺曲' : '一键 LX 补齐缺曲'}</button>` : ''}
       </div>
     </div>` : ''}
     <div id="playlistTrackHost"></div>
@@ -5387,6 +5410,23 @@ async function renderPlaylistDetail(id, opts = {}) {
   });
   $('toggleMissingFilterBtn')?.addEventListener('click', () => {
     renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing: !onlyMissing });
+  });
+  $('rebindPlaylistBtn')?.addEventListener('click', async () => {
+    const btn = $('rebindPlaylistBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '匹配中…'; }
+    try {
+      const rb = await api.rebindPlaylist(playlist.id);
+      if (rb?.rebound > 0) {
+        showToast(`已自动关联 ${rb.rebound} 首本地曲目`, 'success');
+        renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing });
+      } else {
+        showToast('暂无新增可匹配的本地曲目', 'info');
+        if (btn) { btn.disabled = false; btn.textContent = '重新匹配曲库'; }
+      }
+    } catch (err) {
+      showToast(`重新匹配失败: ${err.message}`, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '重新匹配曲库'; }
+    }
   });
   $('backfillPlaylistBtn')?.addEventListener('click', async () => {
     const btn = $('backfillPlaylistBtn');

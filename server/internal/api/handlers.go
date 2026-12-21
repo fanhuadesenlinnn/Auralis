@@ -2574,6 +2574,42 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "rebind" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.ensureAdmin(w, r) {
+			return
+		}
+		rebound, err := s.Store.RebindMissingPlaylistTracks(id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist not found"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		pl, tracks, err := s.Store.GetPlaylist(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist not found"})
+			return
+		}
+		if pl.TrackIDs == nil {
+			pl.TrackIDs = []string{}
+		}
+		if tracks == nil {
+			tracks = []model.Track{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"rebound":  rebound,
+			"playlist": pl,
+			"tracks":   s.annotateStarred(s.currentUsername(r), tracks),
+		})
+		return
+	}
+
 	if len(parts) == 2 && parts[1] == "order" {
 		if r.Method != http.MethodPut {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -2818,6 +2854,7 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fetchedPlatform := ""
 	entries := body.Tracks
 	if len(entries) == 0 && strings.TrimSpace(body.URL) != "" {
 		fetched, fetchErr := fetchExternalPlaylist(r.Context(), body.URL, s.overseasHTTPClient(15*time.Second))
@@ -2825,6 +2862,7 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": fetchErr.Error()})
 			return
 		}
+		fetchedPlatform = fetched.Platform
 		entries = fetched.Tracks
 		if strings.TrimSpace(body.Name) == "" && fetched.Name != "" {
 			body.Name = fetched.Name
@@ -2910,6 +2948,7 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 
 	matchedCount := 0
 	unmatchedCount := 0
+	deduplicated := 0
 	for _, entry := range entries {
 		title := strings.TrimSpace(entry.Title)
 		artist := strings.TrimSpace(entry.Artist)
@@ -2937,11 +2976,16 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		prevLen := len(pl.TrackIDs)
 		if found {
 			if updated, err := s.Store.AddTrackToPlaylist(pl.ID, matched.ID); err == nil {
 				pl = updated
 			}
-			matchedCount++
+			if len(pl.TrackIDs) == prevLen {
+				deduplicated++
+			} else {
+				matchedCount++
+			}
 		} else {
 			if title == "" {
 				title = loc
@@ -2959,7 +3003,11 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 			if updated, err := s.Store.AddTrackSnapshotToPlaylist(pl.ID, snap); err == nil {
 				pl = updated
 			}
-			unmatchedCount++
+			if len(pl.TrackIDs) == prevLen {
+				deduplicated++
+			} else {
+				unmatchedCount++
+			}
 		}
 	}
 
@@ -2991,14 +3039,19 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"playlist":       pl,
 		"matched":        matchedCount,
 		"unmatched":      unmatchedCount,
+		"deduplicated":   deduplicated,
 		"total":          matchedCount + unmatchedCount,
 		"backfillQueued": backfillQueued,
 		"backfillError":  backfillError,
-	})
+	}
+	if fetchedPlatform == "spotify" && len(entries) == 100 {
+		resp["warning"] = "Spotify 公开链接受官方 Embed 页面限制最多仅返回前 100 首；若原歌单超过 100 首，请使用 Exportify 导出 CSV 上传"
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {

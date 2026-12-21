@@ -58,6 +58,7 @@ type Store interface {
 	RemoveTrackFromPlaylist(playlistID, trackID string) (model.Playlist, error)
 	ReorderPlaylistTracks(playlistID string, trackIDs []string) (model.Playlist, error)
 	RebindTrackReferences(oldTrackID, oldCanonicalKey string, newTrack model.Track) error
+	RebindMissingPlaylistTracks(playlistID string) (int, error)
 	UpdatePlaylistTrackSnapshot(playlistID, trackID, title, artist, album string) (model.Playlist, model.Track, error)
 	LinkPlaylistTrackToExisting(playlistID, oldTrackID, targetTrackID string) (model.Playlist, error)
 
@@ -79,6 +80,8 @@ type Store interface {
 	// Download Jobs
 	SaveDownloadJob(job model.DownloadJob) (model.DownloadJob, error)
 	ListDownloadJobs(limit int) []model.DownloadJob
+	ListPendingDownloadJobs() []model.DownloadJob
+	CountDownloadJobsByStatus() model.DownloadJobSummary
 	GetDownloadJob(id string) (model.DownloadJob, error)
 	DeleteDownloadJob(id string) error
 
@@ -1787,6 +1790,140 @@ func (s *JSONStore) ListDownloadJobs(limit int) []model.DownloadJob {
 		out = out[:limit]
 	}
 	return out
+}
+
+func (s *JSONStore) ListPendingDownloadJobs() []model.DownloadJob {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.DownloadJob, 0)
+	for _, job := range s.downloadJobs {
+		switch job.Status {
+		case "queued", "searching", "downloading", "uploading":
+			out = append(out, job)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *JSONStore) CountDownloadJobsByStatus() model.DownloadJobSummary {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var sum model.DownloadJobSummary
+	for _, job := range s.downloadJobs {
+		sum.Total++
+		switch job.Status {
+		case "queued":
+			sum.Queued++
+		case "searching", "downloading", "uploading":
+			sum.Active++
+		case "done":
+			sum.Done++
+		case "failed":
+			sum.Failed++
+		case "canceled":
+			sum.Canceled++
+		}
+	}
+	return sum
+}
+
+func (s *JSONStore) RebindMissingPlaylistTracks(playlistID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if playlistID != "" {
+		if _, ok := s.playlists[playlistID]; !ok {
+			return 0, ErrNotFound
+		}
+	}
+
+	byCanon := make(map[string][]model.Track, len(s.tracks))
+	for _, tr := range s.tracks {
+		ck := CanonicalTrackKey(tr.Artist, tr.Title)
+		if ck != "" {
+			byCanon[ck] = append(byCanon[ck], tr)
+		}
+	}
+	if len(byCanon) == 0 {
+		return 0, nil
+	}
+
+	rebound := 0
+	now := time.Now()
+	for pid, pl := range s.playlists {
+		if playlistID != "" && pid != playlistID {
+			continue
+		}
+		if pl.TrackSnapshots == nil {
+			pl.TrackSnapshots = make(map[string]model.TrackSnapshot)
+		}
+		changed := false
+		seen := make(map[string]bool, len(pl.TrackIDs))
+		newIDs := make([]string, 0, len(pl.TrackIDs))
+		for _, tid := range pl.TrackIDs {
+			if _, exists := s.tracks[tid]; exists {
+				if !seen[tid] {
+					seen[tid] = true
+					newIDs = append(newIDs, tid)
+				}
+				continue
+			}
+			snap, hasSnap := pl.TrackSnapshots[tid]
+			if !hasSnap {
+				if !seen[tid] {
+					seen[tid] = true
+					newIDs = append(newIDs, tid)
+				}
+				continue
+			}
+			ck := CanonicalTrackKey(snap.Artist, snap.Title)
+			if ck == "" {
+				ck = snap.CanonicalKey
+			}
+			cands := byCanon[ck]
+			if len(cands) == 0 {
+				if !seen[tid] {
+					seen[tid] = true
+					newIDs = append(newIDs, tid)
+				}
+				continue
+			}
+			best, ok := PickBestTrack(cands, snap.Duration)
+			if !ok {
+				if !seen[tid] {
+					seen[tid] = true
+					newIDs = append(newIDs, tid)
+				}
+				continue
+			}
+			delete(pl.TrackSnapshots, tid)
+			if !seen[best.ID] {
+				seen[best.ID] = true
+				newIDs = append(newIDs, best.ID)
+			}
+			pl.TrackSnapshots[best.ID] = SnapshotFromTrack(best)
+			rebound++
+			changed = true
+		}
+		if changed {
+			pl.TrackIDs = newIDs
+			pl.TrackCount = len(newIDs)
+			pl.UpdatedAt = now
+			s.playlists[pid] = pl
+		}
+	}
+	if rebound > 0 {
+		if err := s.savePlaylistsLocked(); err != nil {
+			return 0, err
+		}
+	}
+	return rebound, nil
 }
 
 func (s *JSONStore) GetDownloadJob(id string) (model.DownloadJob, error) {

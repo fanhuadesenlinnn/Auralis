@@ -329,6 +329,56 @@ type saveToLibraryParams struct {
 	ReplacePlaylistID     string `json:"replacePlaylistId,omitempty"`
 	AllowShortClip        bool   `json:"allowShortClip,omitempty"`
 	KeepCover             bool   `json:"keepCover,omitempty"`
+	StrictMatchTitle      string `json:"-"`
+	StrictMatchArtist     string `json:"-"`
+	StrictMatchDuration   int    `json:"-"`
+}
+
+// isDirtyAudioTag reports whether an embedded audio tag value is empty,
+// merely echoes the filename, or contains URL/promotional spam.
+func isDirtyAudioTag(tag, baseName string) bool {
+	trimmed := strings.TrimSpace(tag)
+	if trimmed == "" {
+		return true
+	}
+	if base := strings.TrimSpace(baseName); base != "" {
+		if strings.EqualFold(trimmed, base) {
+			return true
+		}
+		if baseNoExt := strings.TrimSuffix(base, filepath.Ext(base)); baseNoExt != "" && strings.EqualFold(trimmed, baseNoExt) {
+			return true
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	for _, spam := range []string{"www.", ".com", ".net", ".org", ".cn", "http", "下载", "试听", "微信", "qq群", "公众号"} {
+		if strings.Contains(lower, spam) {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyDownloadedAudioForAutoBackfill checks downloaded audio metadata against
+// the requested track during auto-backfill to reject wrong-duration or
+// bait-and-switch candidates before writing to the library.
+func verifyDownloadedAudioForAutoBackfill(meta scanner.AudioMeta, baseName, wantTitle, wantArtist string, wantDur int) error {
+	if wantDur > 0 && meta.Duration > 0 {
+		diff := meta.Duration - wantDur
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 60 {
+			return fmt.Errorf("下载音频时长与目标差异过大（实际 %d 秒，预期 %d 秒），已拦截", meta.Duration, wantDur)
+		}
+	}
+	tagTitle := strings.TrimSpace(meta.Title)
+	if tagTitle != "" && !isDirtyAudioTag(tagTitle, baseName) && strings.TrimSpace(wantTitle) != "" {
+		if lxTextSim(wantTitle, tagTitle) < 0.45 {
+			return fmt.Errorf("下载音频内嵌标题「%s」与目标「%s」不符，已拦截", tagTitle, strings.TrimSpace(wantTitle))
+		}
+	}
+	_ = wantArtist
+	return nil
 }
 
 // detectTrialClip checks whether a downloaded audio file is likely a VIP 30s-60s
@@ -711,11 +761,16 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		if copyErr != nil || closeErr != nil || written == 0 {
 			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("下载上游音频失败或文件为空")
 		}
-		// Inspect audio metadata BEFORE uploading so VIP 30s-60s trial clips are rejected early.
+		// Inspect audio metadata BEFORE uploading so VIP 30s-60s trial clips and bait-and-switch files are rejected early.
 		parsedMeta, hasParsedMeta := scanner.ReadAudioMetadata(tmpPath)
 		if !body.AllowShortClip && hasParsedMeta {
 			if isTrial, reason := detectTrialClip(parsedMeta.Duration, body.Duration, written); isTrial {
 				return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
+			}
+		}
+		if hasParsedMeta && strings.TrimSpace(body.StrictMatchTitle) != "" {
+			if err := verifyDownloadedAudioForAutoBackfill(parsedMeta, baseName, body.StrictMatchTitle, body.StrictMatchArtist, body.StrictMatchDuration); err != nil {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
 			}
 		}
 		if onProgress != nil {
@@ -771,14 +826,14 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		embeddedCover := false
 		if hasParsedMeta {
 			meta := parsedMeta
-			if meta.Title != "" {
-				title = meta.Title
+			if !isDirtyAudioTag(meta.Title, baseName) {
+				title = strings.TrimSpace(meta.Title)
 			}
-			if meta.Artist != "" {
-				artist = meta.Artist
+			if !isDirtyAudioTag(meta.Artist, baseName) {
+				artist = strings.TrimSpace(meta.Artist)
 			}
-			if albumMode != model.AlbumModeFolder && meta.Album != "" {
-				album = meta.Album
+			if albumMode != model.AlbumModeFolder && !isDirtyAudioTag(meta.Album, baseName) {
+				album = strings.TrimSpace(meta.Album)
 			}
 			if meta.Year > 0 {
 				year = meta.Year
@@ -931,7 +986,7 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		return saveToLibraryResult{}, http.StatusBadRequest, fmt.Errorf("非法目标文件路径")
 	}
 
-	tmpFile, err := os.CreateTemp(absTargetDir, ".auralis-dl-*.tmp")
+	tmpFile, err := os.CreateTemp(absTargetDir, ".auralis-dl-*"+ext)
 	if err != nil {
 		return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("创建临时文件失败: %w", err)
 	}
@@ -947,11 +1002,15 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	if copyErr != nil || closeErr != nil || written == 0 {
 		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("写入音频文件失败或文件为空")
 	}
-	if !body.AllowShortClip {
-		if preMeta, ok := scanner.ReadAudioMetadata(tmpPath); ok {
-			if isTrial, reason := detectTrialClip(preMeta.Duration, body.Duration, written); isTrial {
-				return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
-			}
+	preMeta, hasPreMeta := scanner.ReadAudioMetadata(tmpPath)
+	if !body.AllowShortClip && hasPreMeta {
+		if isTrial, reason := detectTrialClip(preMeta.Duration, body.Duration, written); isTrial {
+			return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
+		}
+	}
+	if hasPreMeta && strings.TrimSpace(body.StrictMatchTitle) != "" {
+		if err := verifyDownloadedAudioForAutoBackfill(preMeta, baseName, body.StrictMatchTitle, body.StrictMatchArtist, body.StrictMatchDuration); err != nil {
+			return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
 		}
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
@@ -970,17 +1029,17 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	if scanErr != nil {
 		return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("文件已保存但入库扫描失败: %w", scanErr)
 	}
-	// Enrich missing metadata from LX hit info
+	// Enrich missing or dirty metadata from LX hit info
 	metaChanged := false
-	if strings.TrimSpace(body.Title) != "" && (tr.Title == "" || tr.Title == baseName) {
+	if strings.TrimSpace(body.Title) != "" && (tr.Title == "" || tr.Title == baseName || isDirtyAudioTag(tr.Title, baseName)) {
 		tr.Title = strings.TrimSpace(body.Title)
 		metaChanged = true
 	}
-	if strings.TrimSpace(body.Artist) != "" && (tr.Artist == "" || tr.Artist == "Unknown Artist") {
+	if strings.TrimSpace(body.Artist) != "" && (tr.Artist == "" || tr.Artist == "Unknown Artist" || isDirtyAudioTag(tr.Artist, baseName)) {
 		tr.Artist = strings.TrimSpace(body.Artist)
 		metaChanged = true
 	}
-	if albumMode != model.AlbumModeFolder && strings.TrimSpace(body.Album) != "" && tr.Album == "" {
+	if albumMode != model.AlbumModeFolder && strings.TrimSpace(body.Album) != "" && (tr.Album == "" || isDirtyAudioTag(tr.Album, baseName)) {
 		tr.Album = strings.TrimSpace(body.Album)
 		metaChanged = true
 	}

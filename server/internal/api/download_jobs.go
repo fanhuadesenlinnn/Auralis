@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +69,7 @@ func newDownloadManager(srv *Server) *downloadManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &downloadManager{
 		srv:           srv,
-		queue:         make(chan string, 256),
+		queue:         make(chan string, 2048),
 		activeCancels: make(map[string]context.CancelFunc),
 		deleted:       make(map[string]bool),
 		baseCtx:       ctx,
@@ -78,9 +79,9 @@ func newDownloadManager(srv *Server) *downloadManager {
 		m.wg.Add(1)
 		go m.worker()
 	}
-	// Recover any pending jobs persisted before restart
+	// Recover all pending jobs persisted before restart
 	if srv != nil && srv.Store != nil {
-		for _, job := range srv.Store.ListDownloadJobs(100) {
+		for _, job := range srv.Store.ListPendingDownloadJobs() {
 			if job.Status == "searching" || job.Status == "downloading" || job.Status == "uploading" {
 				job.Status = "queued"
 				job.Progress = 0
@@ -226,6 +227,8 @@ func (m *downloadManager) runJob(jobID string) {
 		Album:                 job.Album,
 		Duration:              job.Duration,
 		Cover:                 job.Cover,
+		ReplaceTrackID:        job.ReplaceTrackID,
+		ReplacePlaylistID:     job.ReplacePlaylistID,
 	}
 
 	var progMu sync.Mutex
@@ -301,11 +304,23 @@ func newDownloadJobID() string {
 func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		jobs := s.Store.ListDownloadJobs(50)
+		limit := 200
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		if limit > 1000 {
+			limit = 1000
+		}
+		jobs := s.Store.ListDownloadJobs(limit)
 		if jobs == nil {
 			jobs = []model.DownloadJob{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jobs":    jobs,
+			"summary": s.Store.CountDownloadJobsByStatus(),
+		})
 	case http.MethodPost:
 		if !s.ensureAdmin(w, r) {
 			return
@@ -353,9 +368,11 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 				SubDir:      strings.TrimSpace(item.SubDir),
 				Organize:    item.OrganizeByArtistAlbum || item.Organize,
 				SaveLyrics:  saveLyrics,
-				Cover:       strings.TrimSpace(item.Cover),
-				Duration:    item.Duration,
-				Status:      "queued",
+				Cover:             strings.TrimSpace(item.Cover),
+				Duration:          item.Duration,
+				ReplaceTrackID:    strings.TrimSpace(item.ReplaceTrackID),
+				ReplacePlaylistID: strings.TrimSpace(item.ReplacePlaylistID),
+				Status:            "queued",
 				Progress:    0,
 				CreatedAt:   now,
 				UpdatedAt:   now,

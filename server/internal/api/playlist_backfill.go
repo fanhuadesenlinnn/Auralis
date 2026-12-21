@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,7 +38,7 @@ func (s *Server) buildPlaylistBackfillStatus(tracks []model.Track) map[string]ba
 	if !hasUnavailable {
 		return out
 	}
-	jobs := s.Store.ListDownloadJobs(300)
+	jobs := s.Store.ListDownloadJobs(5000)
 	// ListDownloadJobs returns newest first; keep the newest job per canonical key.
 	byCanon := make(map[string]model.DownloadJob, len(jobs))
 	for _, j := range jobs {
@@ -146,7 +147,7 @@ func (s *Server) enqueuePlaylistBackfill(
 	}
 
 	activeKeys := make(map[string]bool)
-	for _, j := range s.Store.ListDownloadJobs(300) {
+	for _, j := range s.Store.ListPendingDownloadJobs() {
 		if j.Status == "queued" || j.Status == "searching" || j.Status == "downloading" || j.Status == "uploading" {
 			if ck := store.CanonicalTrackKey(j.Artist, j.Title); ck != "" {
 				activeKeys[ck] = true
@@ -172,20 +173,22 @@ func (s *Server) enqueuePlaylistBackfill(
 			continue
 		}
 		job := model.DownloadJob{
-			ID:         newDownloadJobID(),
-			Title:      strings.TrimSpace(tr.Title),
-			Artist:     strings.TrimSpace(tr.Artist),
-			Album:      strings.TrimSpace(tr.Album),
-			Quality:    quality,
-			SourceID:   targetSourceID,
-			SubDir:     subDir,
-			Organize:   organize,
-			SaveLyrics: saveLyrics,
-			Duration:   tr.Duration,
-			Status:     "queued",
-			Progress:   0,
-			CreatedAt:  now,
-			UpdatedAt:  now,
+			ID:                newDownloadJobID(),
+			Title:             strings.TrimSpace(tr.Title),
+			Artist:            strings.TrimSpace(tr.Artist),
+			Album:             strings.TrimSpace(tr.Album),
+			Quality:           quality,
+			SourceID:          targetSourceID,
+			SubDir:            subDir,
+			Organize:          organize,
+			SaveLyrics:        saveLyrics,
+			Duration:          tr.Duration,
+			Status:            "queued",
+			Progress:          0,
+			ReplaceTrackID:    tr.ID,
+			ReplacePlaylistID: playlistID,
+			CreatedAt:         now,
+			UpdatedAt:         now,
 		}
 		saved, saveErr := s.Store.SaveDownloadJob(job)
 		if saveErr != nil {
@@ -243,7 +246,7 @@ func (m *downloadManager) runAutoResolveDownload(
 	var ranked []scored
 	for _, r := range sr.Results {
 		sc := scoreLXCandidate(r, job.Title, job.Artist, job.Duration)
-		if sc >= 0.56 {
+		if sc >= 0.74 {
 			ranked = append(ranked, scored{res: r, score: sc})
 		}
 	}
@@ -264,6 +267,9 @@ func (m *downloadManager) runAutoResolveDownload(
 		}
 		p := baseParams
 		p.Token = cand.res.Token
+		p.StrictMatchTitle = job.Title
+		p.StrictMatchArtist = job.Artist
+		p.StrictMatchDuration = job.Duration
 		if p.Cover == "" {
 			p.Cover = cand.res.Cover
 		}
@@ -290,32 +296,185 @@ func (m *downloadManager) runAutoResolveDownload(
 	return saveToLibraryResult{}, errors.New("未找到可下载的 LX 音频资源")
 }
 
+var reArtistSplit = regexp.MustCompile(`(?i)\s*(?:[/,，、&;；]|\b(?:feat\.?|ft\.?|featuring)\b)\s*`)
+
+func splitArtists(s string) []string {
+	raw := reArtistSplit.Split(strings.TrimSpace(s), -1)
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, part := range raw {
+		norm := lxNormalize(part)
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+func isCJKString(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func lxArtistPartSim(na, nb string) float64 {
+	if na == "" || nb == "" {
+		return 0
+	}
+	if na == nb {
+		return 1.0
+	}
+	ra, rb := len([]rune(na)), len([]rune(nb))
+	shorter, longer := na, nb
+	sLen, lLen := ra, rb
+	if sLen > lLen {
+		shorter, longer = nb, na
+		sLen, lLen = rb, ra
+	}
+	// Never let a single-CJK-character artist match a different multi-character artist.
+	if sLen <= 1 && isCJKString(shorter) {
+		return 0
+	}
+	// Allow exact word/space-bounded alias prefix/contains (e.g. "周杰伦" vs "周杰伦 jay chou").
+	if strings.HasPrefix(longer, shorter+" ") || strings.HasSuffix(longer, " "+shorter) || strings.Contains(longer, " "+shorter+" ") {
+		return 0.85
+	}
+	ta, tb := lxTokens(na), lxTokens(nb)
+	if len(ta) == 0 || len(tb) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range ta {
+		if _, ok := tb[k]; ok {
+			inter++
+		}
+	}
+	// Eliminate single-CJK-char accidental overlap (e.g. "陈粒" vs "陈奕迅" sharing only "陈").
+	if inter <= 1 && isCJKString(na) && isCJKString(nb) {
+		return 0
+	}
+	union := len(ta) + len(tb) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func lxArtistSim(wantArtist, candArtist string) float64 {
+	nw := lxNormalize(wantArtist)
+	nc := lxNormalize(candArtist)
+	if nw == "" || nc == "" {
+		return 0
+	}
+	if nw == nc {
+		return 1.0
+	}
+	wantList := splitArtists(wantArtist)
+	candList := splitArtists(candArtist)
+	if len(wantList) == 0 || len(candList) == 0 {
+		return lxArtistPartSim(nw, nc)
+	}
+	sumBest := 0.0
+	maxBest := 0.0
+	for _, w := range wantList {
+		best := 0.0
+		for _, c := range candList {
+			if sim := lxArtistPartSim(w, c); sim > best {
+				best = sim
+			}
+		}
+		sumBest += best
+		if best > maxBest {
+			maxBest = best
+		}
+	}
+	avgBest := sumBest / float64(len(wantList))
+	return 0.5*avgBest + 0.5*maxBest
+}
+
+var benignVersionPrefixes = []string{
+	"live", "remaster", "remastered", "version", "ver", "edit", "radio edit",
+	"acoustic", "unplugged", "original", "album version", "single version",
+	"studio", "mono", "stereo", "deluxe", "bonus",
+	"原版", "完整版", "专辑版", "官方版", "录音室版", "现场版", "纯享版", "纯享",
+	"国语", "粤语", "日语", "英文", "重制", "重置",
+}
+
+func isBenignVersionSuffix(rest string) bool {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return true
+	}
+	for _, p := range benignVersionPrefixes {
+		if rest == p || strings.HasPrefix(rest, p+" ") {
+			return true
+		}
+	}
+	// Allow a 4-digit year suffix like "2023" or "2023 remaster".
+	fields := strings.Fields(rest)
+	if len(fields) > 0 && len(fields[0]) == 4 {
+		if yr, err := strconv.Atoi(fields[0]); err == nil && yr >= 1950 && yr <= 2100 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWordToken(norm string, word string) bool {
+	for _, f := range strings.Fields(norm) {
+		if f == word {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnwantedVariant(raw, norm, bad string) bool {
+	switch bad {
+	case "instrumental", "karaoke", "cover", "remix", "slowed", "bgm", "demo", "live":
+		return hasWordToken(norm, bad)
+	default:
+		return strings.Contains(raw, bad) || strings.Contains(norm, bad)
+	}
+}
+
 func scoreLXCandidate(cand lxsource.SearchResult, wantTitle, wantArtist string, wantDuration int) float64 {
 	tSim := lxTextSim(wantTitle, cand.Name)
-	if tSim < 0.45 {
+	if tSim < 0.55 {
 		return 0
 	}
 	score := tSim * 0.62
 	wantArtist = strings.TrimSpace(wantArtist)
 	if wantArtist != "" && !strings.EqualFold(wantArtist, "unknown artist") {
-		aSim := lxTextSim(wantArtist, cand.Singer)
-		score += aSim * 0.38
-		if aSim < 0.25 {
-			score -= 0.25
+		aSim := lxArtistSim(wantArtist, cand.Singer)
+		if aSim < 0.45 {
+			return 0
 		}
+		score += aSim * 0.38
 	} else {
 		score = tSim * 0.85
 	}
 
-	// Penalize unwanted variants (伴奏 / DJ / Live / 翻唱) unless explicitly requested in wantTitle.
+	// Penalize unwanted variants unless explicitly requested in wantTitle.
 	lowerWant := strings.ToLower(wantTitle)
+	normWant := lxNormalize(wantTitle)
 	lowerCand := strings.ToLower(cand.Name)
-	for _, bad := range []string{"伴奏", "纯音乐", "instrumental", "karaoke", "dj版", "dj ", "翻唱", "cover"} {
-		if strings.Contains(lowerCand, bad) && !strings.Contains(lowerWant, bad) {
+	normCand := lxNormalize(cand.Name)
+	for _, bad := range []string{
+		"伴奏", "纯音乐", "instrumental", "karaoke", "dj版", "dj ", "翻唱", "cover",
+		"铃声", "高潮", "剪辑", "remix", "sped up", "slowed", "0.8x", "1.2x",
+		"钢琴版", "吉他版", "口琴", "女声版", "男声版", "烟嗓", "戏腔", "bgm", "和声", "demo", "片段",
+	} {
+		if hasUnwantedVariant(lowerCand, normCand, bad) && !hasUnwantedVariant(lowerWant, normWant, bad) {
 			score -= 0.35
 		}
 	}
-	if strings.Contains(lowerCand, "live") && !strings.Contains(lowerWant, "live") {
+	if hasUnwantedVariant(lowerCand, normCand, "live") && !hasUnwantedVariant(lowerWant, normWant, "live") {
 		score -= 0.12
 	}
 
@@ -325,10 +484,13 @@ func scoreLXCandidate(cand lxsource.SearchResult, wantTitle, wantArtist string, 
 			if diff < 0 {
 				diff = -diff
 			}
+			if diff > 60 {
+				return 0
+			}
 			if diff <= 5 {
 				score += 0.06
-			} else if diff > 30 {
-				score -= 0.10
+			} else if diff > 25 {
+				score -= 0.25
 			}
 		}
 	}
@@ -348,19 +510,7 @@ func parseLXIntervalSec(s string) int {
 }
 
 func lxNormalize(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	var b strings.Builder
-	prevSpace := false
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			b.WriteRune(r)
-			prevSpace = false
-		} else if !prevSpace {
-			b.WriteByte(' ')
-			prevSpace = true
-		}
-	}
-	return strings.TrimSpace(b.String())
+	return store.NormalizeSearchText(s)
 }
 
 func lxTextSim(a, b string) float64 {
@@ -374,11 +524,23 @@ func lxTextSim(a, b string) float64 {
 	}
 	if strings.Contains(na, nb) || strings.Contains(nb, na) {
 		ra, rb := len([]rune(na)), len([]rune(nb))
+		shorterStr, longerStr := na, nb
 		shorter, longer := ra, rb
 		if shorter > longer {
 			shorter, longer = longer, shorter
+			shorterStr, longerStr = nb, na
 		}
-		if longer > 0 {
+		allowContains := true
+		if shorter <= 3 {
+			allowContains = false
+			if strings.HasPrefix(longerStr, shorterStr+" ") {
+				rest := strings.TrimSpace(longerStr[len(shorterStr)+1:])
+				if isBenignVersionSuffix(rest) {
+					allowContains = true
+				}
+			}
+		}
+		if allowContains && longer > 0 {
 			return 0.72 + 0.25*float64(shorter)/float64(longer)
 		}
 	}

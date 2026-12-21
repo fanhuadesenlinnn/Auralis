@@ -184,7 +184,7 @@ func fetchNetEasePlaylist(ctx context.Context, playlistID string) (parsedPlaylis
 			missingIDs = append(missingIDs, tid.ID)
 		}
 	}
-	for start := 0; start < len(missingIDs) && start < 1000; start += 200 {
+	for start := 0; start < len(missingIDs) && start < 5000; start += 200 {
 		end := start + 200
 		if end > len(missingIDs) {
 			end = len(missingIDs)

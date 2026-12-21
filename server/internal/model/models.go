@@ -276,10 +276,22 @@ type DownloadJob struct {
 	Progress     int       `json:"progress"`
 	BytesDone    int64     `json:"bytesDone"`
 	BytesTotal   int64     `json:"bytesTotal"`
-	RelativePath string    `json:"relativePath,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	RelativePath      string    `json:"relativePath,omitempty"`
+	Error             string    `json:"error,omitempty"`
+	ReplaceTrackID    string    `json:"replaceTrackId,omitempty"`
+	ReplacePlaylistID string    `json:"replacePlaylistId,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+// DownloadJobSummary aggregates counts across all persisted download jobs.
+type DownloadJobSummary struct {
+	Total    int `json:"total"`
+	Queued   int `json:"queued"`
+	Active   int `json:"active"`
+	Done     int `json:"done"`
+	Failed   int `json:"failed"`
+	Canceled int `json:"canceled"`
 }
 
 // ArtistStat aggregates play counts and listening duration for an artist.
