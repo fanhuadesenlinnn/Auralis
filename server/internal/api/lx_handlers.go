@@ -326,6 +326,7 @@ type saveToLibraryParams struct {
 	Duration              int    `json:"duration"`
 	Cover                 string `json:"cover"`
 	ReplaceTrackID        string `json:"replaceTrackId,omitempty"`
+	ReplacePlaylistID     string `json:"replacePlaylistId,omitempty"`
 	AllowShortClip        bool   `json:"allowShortClip,omitempty"`
 }
 
@@ -415,25 +416,66 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	// 1. Resolve target local or WebDAV source
 	var targetSrc model.Source
 	var oldTrack model.Track
+	var oldTrackID, oldCanonKey string
 	hasReplace := false
+	hasOldLibraryTrack := false
 	if rid := strings.TrimSpace(body.ReplaceTrackID); rid != "" {
-		tr, err := s.Store.GetTrack(rid)
-		if err != nil {
+		if tr, err := s.Store.GetTrack(rid); err == nil {
+			oldTrack = tr
+			oldTrackID = tr.ID
+			oldCanonKey = tr.CanonicalKey
+			if oldCanonKey == "" {
+				oldCanonKey = store.CanonicalTrackKey(tr.Artist, tr.Title)
+			}
+			hasReplace = true
+			hasOldLibraryTrack = true
+			if strings.TrimSpace(body.SourceID) == "" && tr.SourceID != "" {
+				body.SourceID = tr.SourceID
+			}
+			if strings.TrimSpace(body.Title) == "" {
+				body.Title = tr.Title
+			}
+			if strings.TrimSpace(body.Artist) == "" {
+				body.Artist = tr.Artist
+			}
+			if strings.TrimSpace(body.Album) == "" {
+				body.Album = tr.Album
+			}
+		} else if pid := strings.TrimSpace(body.ReplacePlaylistID); pid != "" {
+			_, plTracks, plErr := s.Store.GetPlaylist(pid)
+			if plErr != nil {
+				return saveToLibraryResult{}, http.StatusNotFound, fmt.Errorf("未找到待替换的歌单")
+			}
+			foundSlot := false
+			for _, pt := range plTracks {
+				if pt.ID == rid {
+					oldTrackID = pt.ID
+					oldCanonKey = pt.CanonicalKey
+					if oldCanonKey == "" {
+						oldCanonKey = store.CanonicalTrackKey(pt.Artist, pt.Title)
+					}
+					if strings.TrimSpace(body.Title) == "" {
+						body.Title = pt.Title
+					}
+					if strings.TrimSpace(body.Artist) == "" {
+						body.Artist = pt.Artist
+					}
+					if strings.TrimSpace(body.Album) == "" {
+						body.Album = pt.Album
+					}
+					foundSlot = true
+					break
+				}
+			}
+			if !foundSlot {
+				oldTrackID = rid
+				if strings.TrimSpace(body.Artist) != "" || strings.TrimSpace(body.Title) != "" {
+					oldCanonKey = store.CanonicalTrackKey(body.Artist, body.Title)
+				}
+			}
+			hasReplace = true
+		} else {
 			return saveToLibraryResult{}, http.StatusNotFound, fmt.Errorf("未找到待替换的原曲目")
-		}
-		oldTrack = tr
-		hasReplace = true
-		if strings.TrimSpace(body.SourceID) == "" && tr.SourceID != "" {
-			body.SourceID = tr.SourceID
-		}
-		if strings.TrimSpace(body.Title) == "" {
-			body.Title = tr.Title
-		}
-		if strings.TrimSpace(body.Artist) == "" {
-			body.Artist = tr.Artist
-		}
-		if strings.TrimSpace(body.Album) == "" {
-			body.Album = tr.Album
 		}
 	}
 
@@ -774,7 +816,10 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 			return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("写入曲库索引失败: %w", err)
 		}
 		if hasReplace {
-			s.cleanupReplacedTrack(ctx, oldTrack, tr)
+			_ = s.Store.RebindTrackReferences(oldTrackID, oldCanonKey, tr)
+			if hasOldLibraryTrack {
+				s.cleanupReplacedTrack(ctx, oldTrack, tr)
+			}
 		}
 		return saveToLibraryResult{
 			Track:              tr,
@@ -926,7 +971,10 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("写入曲库索引失败: %w", err)
 	}
 	if hasReplace {
-		s.cleanupReplacedTrack(ctx, oldTrack, tr)
+		_ = s.Store.RebindTrackReferences(oldTrackID, oldCanonKey, tr)
+		if hasOldLibraryTrack {
+			s.cleanupReplacedTrack(ctx, oldTrack, tr)
+		}
 	}
 	relPath, _ := filepath.Rel(absRoot, absFinal)
 	return saveToLibraryResult{

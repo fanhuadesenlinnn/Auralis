@@ -57,6 +57,9 @@ type Store interface {
 	AddTrackSnapshotToPlaylist(playlistID string, snap model.TrackSnapshot) (model.Playlist, error)
 	RemoveTrackFromPlaylist(playlistID, trackID string) (model.Playlist, error)
 	ReorderPlaylistTracks(playlistID string, trackIDs []string) (model.Playlist, error)
+	RebindTrackReferences(oldTrackID, oldCanonicalKey string, newTrack model.Track) error
+	UpdatePlaylistTrackSnapshot(playlistID, trackID, title, artist, album string) (model.Playlist, model.Track, error)
+	LinkPlaylistTrackToExisting(playlistID, oldTrackID, targetTrackID string) (model.Playlist, error)
 
 	// Starring / Favorites
 	StarTrack(username, trackID string) error
@@ -1195,6 +1198,220 @@ func (s *JSONStore) ReorderPlaylistTracks(playlistID string, trackIDs []string) 
 	pl.TrackCount = len(reordered)
 	pl.CoverID = ""
 	for _, tid := range reordered {
+		if tr, exists := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); exists && !tr.Unavailable {
+			pl.CoverID = tr.ID
+			break
+		}
+	}
+	pl.UpdatedAt = time.Now()
+	s.playlists[playlistID] = pl
+	if err := s.savePlaylistsLocked(); err != nil {
+		return model.Playlist{}, err
+	}
+	return pl, nil
+}
+
+func (s *JSONStore) RebindTrackReferences(oldTrackID, oldCanonicalKey string, newTrack model.Track) error {
+	oldTrackID = strings.TrimSpace(oldTrackID)
+	oldCanonicalKey = strings.TrimSpace(oldCanonicalKey)
+	snap := SnapshotFromTrack(newTrack)
+	if snap.TrackID == "" || (oldTrackID == "" && oldCanonicalKey == "") {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	matchesOld := func(tid string, existingSnap model.TrackSnapshot) bool {
+		if oldTrackID != "" && tid == oldTrackID {
+			return true
+		}
+		if oldCanonicalKey != "" && existingSnap.CanonicalKey == oldCanonicalKey {
+			if _, exists := s.tracks[tid]; !exists {
+				return true
+			}
+		}
+		return false
+	}
+
+	playlistsDirty := false
+	for pid, pl := range s.playlists {
+		matchedAny := false
+		for _, tid := range pl.TrackIDs {
+			if matchesOld(tid, pl.TrackSnapshots[tid]) {
+				matchedAny = true
+				break
+			}
+		}
+		if !matchedAny {
+			continue
+		}
+		if pl.TrackSnapshots == nil {
+			pl.TrackSnapshots = make(map[string]model.TrackSnapshot)
+		}
+		newIDs := make([]string, 0, len(pl.TrackIDs))
+		seenNew := false
+		for _, tid := range pl.TrackIDs {
+			if matchesOld(tid, pl.TrackSnapshots[tid]) {
+				if tid != snap.TrackID {
+					delete(pl.TrackSnapshots, tid)
+				}
+				if !seenNew {
+					newIDs = append(newIDs, snap.TrackID)
+					pl.TrackSnapshots[snap.TrackID] = snap
+					seenNew = true
+				}
+				continue
+			}
+			if tid == snap.TrackID {
+				if !seenNew {
+					newIDs = append(newIDs, tid)
+					pl.TrackSnapshots[snap.TrackID] = snap
+					seenNew = true
+				}
+				continue
+			}
+			newIDs = append(newIDs, tid)
+		}
+		pl.TrackIDs = newIDs
+		pl.TrackCount = len(newIDs)
+		pl.CoverID = ""
+		for _, tid := range newIDs {
+			if tr, ok := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); ok && !tr.Unavailable {
+				pl.CoverID = tr.ID
+				break
+			}
+		}
+		pl.UpdatedAt = time.Now()
+		s.playlists[pid] = pl
+		playlistsDirty = true
+	}
+
+	starredDirty := false
+	for _, m := range s.starred {
+		var matchedIDs []string
+		for tid, entry := range m {
+			if matchesOld(tid, entry.Snapshot) {
+				matchedIDs = append(matchedIDs, tid)
+			}
+		}
+		if len(matchedIDs) == 0 {
+			continue
+		}
+		for _, tid := range matchedIDs {
+			entry := m[tid]
+			delete(m, tid)
+			if existing, ok := m[snap.TrackID]; ok {
+				existing.Snapshot = snap
+				m[snap.TrackID] = existing
+			} else {
+				m[snap.TrackID] = starredEntry{StarredAt: entry.StarredAt, Snapshot: snap}
+			}
+		}
+		starredDirty = true
+	}
+
+	if playlistsDirty {
+		if err := s.savePlaylistsLocked(); err != nil {
+			return err
+		}
+	}
+	if starredDirty {
+		if err := s.saveStarredLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *JSONStore) UpdatePlaylistTrackSnapshot(playlistID, trackID, title, artist, album string) (model.Playlist, model.Track, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl, ok := s.playlists[playlistID]
+	if !ok {
+		return model.Playlist{}, model.Track{}, ErrNotFound
+	}
+	found := false
+	for _, tid := range pl.TrackIDs {
+		if tid == trackID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return model.Playlist{}, model.Track{}, ErrNotFound
+	}
+	if pl.TrackSnapshots == nil {
+		pl.TrackSnapshots = make(map[string]model.TrackSnapshot)
+	}
+	snap := pl.TrackSnapshots[trackID]
+	if snap.TrackID == "" {
+		snap.TrackID = trackID
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		snap.Title = t
+	}
+	snap.Artist = strings.TrimSpace(artist)
+	snap.Album = strings.TrimSpace(album)
+	snap.CanonicalKey = CanonicalTrackKey(snap.Artist, snap.Title)
+	pl.TrackSnapshots[trackID] = snap
+
+	resolved, _ := s.resolveSnapshotLocked(trackID, snap)
+	if pl.CoverID == "" && !resolved.Unavailable && resolved.ID != "" {
+		pl.CoverID = resolved.ID
+	}
+	pl.UpdatedAt = time.Now()
+	s.playlists[playlistID] = pl
+	if err := s.savePlaylistsLocked(); err != nil {
+		return model.Playlist{}, model.Track{}, err
+	}
+	return pl, resolved, nil
+}
+
+func (s *JSONStore) LinkPlaylistTrackToExisting(playlistID, oldTrackID, targetTrackID string) (model.Playlist, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targetTrack, ok := s.tracks[targetTrackID]
+	if !ok {
+		return model.Playlist{}, ErrNotFound
+	}
+	pl, ok := s.playlists[playlistID]
+	if !ok {
+		return model.Playlist{}, ErrNotFound
+	}
+	found := false
+	for _, tid := range pl.TrackIDs {
+		if tid == oldTrackID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return model.Playlist{}, ErrNotFound
+	}
+	snap := SnapshotFromTrack(targetTrack)
+	if pl.TrackSnapshots == nil {
+		pl.TrackSnapshots = make(map[string]model.TrackSnapshot)
+	}
+	if oldTrackID != snap.TrackID {
+		delete(pl.TrackSnapshots, oldTrackID)
+	}
+	newIDs := make([]string, 0, len(pl.TrackIDs))
+	seenNew := false
+	for _, tid := range pl.TrackIDs {
+		if tid == oldTrackID || tid == snap.TrackID {
+			if !seenNew {
+				newIDs = append(newIDs, snap.TrackID)
+				pl.TrackSnapshots[snap.TrackID] = snap
+				seenNew = true
+			}
+			continue
+		}
+		newIDs = append(newIDs, tid)
+	}
+	pl.TrackIDs = newIDs
+	pl.TrackCount = len(newIDs)
+	pl.CoverID = ""
+	for _, tid := range newIDs {
 		if tr, exists := s.resolveSnapshotLocked(tid, pl.TrackSnapshots[tid]); exists && !tr.Unavailable {
 			pl.CoverID = tr.ID
 			break

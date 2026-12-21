@@ -133,6 +133,11 @@ export const api = {
     request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`, {
       method: 'DELETE',
     }),
+  updatePlaylistTrack: (playlistId, trackId, payload = {}) =>
+    request(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
   reorderPlaylist: (id, trackIds = []) =>
     request(`/api/playlists/${encodeURIComponent(id)}/order`, {
       method: 'PUT',

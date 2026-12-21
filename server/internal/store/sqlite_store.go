@@ -1790,6 +1790,244 @@ func (s *SQLiteStore) ReorderPlaylistTracks(playlistID string, trackIDs []string
 	return pl, nil
 }
 
+func (s *SQLiteStore) loadPlaylistLocked(playlistID string) (model.Playlist, error) {
+	var pl model.Playlist
+	var createdAt, updatedAt string
+	err := s.db.QueryRow(`SELECT id, name, description, owner, created_at, updated_at FROM playlists WHERE id = ?`, playlistID).
+		Scan(&pl.ID, &pl.Name, &pl.Description, &pl.Owner, &createdAt, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Playlist{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Playlist{}, err
+	}
+	pl.CreatedAt = parseTime(createdAt)
+	pl.UpdatedAt = parseTime(updatedAt)
+	tracks := s.playlistTracksLocked(playlistID)
+	ids := make([]string, 0, len(tracks))
+	pl.CoverID = ""
+	for _, tr := range tracks {
+		ids = append(ids, tr.ID)
+		if pl.CoverID == "" && !tr.Unavailable {
+			pl.CoverID = tr.ID
+		}
+	}
+	pl.TrackIDs = ids
+	pl.TrackCount = len(ids)
+	return pl, nil
+}
+
+func (s *SQLiteStore) RebindTrackReferences(oldTrackID, oldCanonicalKey string, newTrack model.Track) error {
+	oldTrackID = strings.TrimSpace(oldTrackID)
+	oldCanonicalKey = strings.TrimSpace(oldCanonicalKey)
+	snap := SnapshotFromTrack(newTrack)
+	if snap.TrackID == "" || (oldTrackID == "" && oldCanonicalKey == "") {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type plRow struct {
+		playlistID string
+		trackID    string
+	}
+	var plRows []plRow
+	var rows *sql.Rows
+	if oldTrackID != "" && oldCanonicalKey != "" {
+		rows, err = tx.Query(`SELECT playlist_id, track_id FROM playlist_tracks WHERE track_id = ? OR (canonical_key = ? AND track_id NOT IN (SELECT id FROM tracks))`, oldTrackID, oldCanonicalKey)
+	} else if oldTrackID != "" {
+		rows, err = tx.Query(`SELECT playlist_id, track_id FROM playlist_tracks WHERE track_id = ?`, oldTrackID)
+	} else {
+		rows, err = tx.Query(`SELECT playlist_id, track_id FROM playlist_tracks WHERE canonical_key = ? AND track_id NOT IN (SELECT id FROM tracks)`, oldCanonicalKey)
+	}
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var r plRow
+		if rows.Scan(&r.playlistID, &r.trackID) == nil {
+			plRows = append(plRows, r)
+		}
+	}
+	_ = rows.Close()
+
+	touchedPlaylists := make(map[string]bool)
+	for _, r := range plRows {
+		touchedPlaylists[r.playlistID] = true
+		if r.trackID == snap.TrackID {
+			if _, err := tx.Exec(`UPDATE playlist_tracks SET canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE playlist_id = ? AND track_id = ?`,
+				snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, r.playlistID, r.trackID); err != nil {
+				return err
+			}
+			continue
+		}
+		var dup int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, r.playlistID, snap.TrackID).Scan(&dup)
+		if dup > 0 {
+			if _, err := tx.Exec(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, r.playlistID, r.trackID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE playlist_tracks SET canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE playlist_id = ? AND track_id = ?`,
+				snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, r.playlistID, snap.TrackID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE playlist_tracks SET track_id = ?, canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE playlist_id = ? AND track_id = ?`,
+				snap.TrackID, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, r.playlistID, r.trackID); err != nil {
+				return err
+			}
+		}
+	}
+
+	nowStr := formatTime(time.Now())
+	for pid := range touchedPlaylists {
+		if _, err := tx.Exec(`UPDATE playlists SET updated_at = ? WHERE id = ?`, nowStr, pid); err != nil {
+			return err
+		}
+	}
+
+	if oldTrackID != "" {
+		type starRow struct {
+			username string
+			trackID  string
+		}
+		var starRows []starRow
+		sRows, sErr := tx.Query(`SELECT username, track_id FROM starred WHERE track_id = ?`, oldTrackID)
+		if sErr != nil {
+			return sErr
+		}
+		for sRows.Next() {
+			var sr starRow
+			if sRows.Scan(&sr.username, &sr.trackID) == nil {
+				starRows = append(starRows, sr)
+			}
+		}
+		_ = sRows.Close()
+
+		for _, sr := range starRows {
+			if sr.trackID == snap.TrackID {
+				if _, err := tx.Exec(`UPDATE starred SET canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE username = ? AND track_id = ?`,
+					snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, sr.username, sr.trackID); err != nil {
+					return err
+				}
+				continue
+			}
+			var dup int
+			_ = tx.QueryRow(`SELECT COUNT(*) FROM starred WHERE username = ? AND track_id = ?`, sr.username, snap.TrackID).Scan(&dup)
+			if dup > 0 {
+				if _, err := tx.Exec(`DELETE FROM starred WHERE username = ? AND track_id = ?`, sr.username, sr.trackID); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE starred SET canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE username = ? AND track_id = ?`,
+					snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, sr.username, snap.TrackID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(`UPDATE starred SET track_id = ?, canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE username = ? AND track_id = ?`,
+					snap.TrackID, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, sr.username, sr.trackID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) UpdatePlaylistTrackSnapshot(playlistID, trackID, title, artist, album string) (model.Playlist, model.Track, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var snap model.TrackSnapshot
+	err := s.db.QueryRow(`SELECT track_id, canonical_key, title, artist, album, duration, cover_url FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, playlistID, trackID).
+		Scan(&snap.TrackID, &snap.CanonicalKey, &snap.Title, &snap.Artist, &snap.Album, &snap.Duration, &snap.CoverURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Playlist{}, model.Track{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Playlist{}, model.Track{}, err
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		snap.Title = t
+	}
+	snap.Artist = strings.TrimSpace(artist)
+	snap.Album = strings.TrimSpace(album)
+	snap.CanonicalKey = CanonicalTrackKey(snap.Artist, snap.Title)
+
+	if _, err := s.db.Exec(`UPDATE playlist_tracks SET title = ?, artist = ?, album = ?, canonical_key = ? WHERE playlist_id = ? AND track_id = ?`,
+		snap.Title, snap.Artist, snap.Album, snap.CanonicalKey, playlistID, trackID); err != nil {
+		return model.Playlist{}, model.Track{}, err
+	}
+	_, _ = s.db.Exec(`UPDATE playlists SET updated_at = ? WHERE id = ?`, formatTime(time.Now()), playlistID)
+
+	resolved, _ := s.resolveSnapshotLocked(snap)
+	pl, err := s.loadPlaylistLocked(playlistID)
+	if err != nil {
+		return model.Playlist{}, model.Track{}, err
+	}
+	return pl, resolved, nil
+}
+
+func (s *SQLiteStore) LinkPlaylistTrackToExisting(playlistID, oldTrackID, targetTrackID string) (model.Playlist, error) {
+	targetTrack, err := s.GetTrack(targetTrackID)
+	if err != nil {
+		return model.Playlist{}, ErrNotFound
+	}
+	snap := SnapshotFromTrack(targetTrack)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var exists int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, playlistID, oldTrackID).Scan(&exists); err != nil || exists == 0 {
+		return model.Playlist{}, ErrNotFound
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Playlist{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if oldTrackID == snap.TrackID {
+		if _, err := tx.Exec(`UPDATE playlist_tracks SET canonical_key = ?, title = ?, artist = ?, album = ?, duration = ?, cover_url = ? WHERE playlist_id = ? AND track_id = ?`,
+			snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL, playlistID, oldTrackID); err != nil {
+			return model.Playlist{}, err
+		}
+	} else {
+		var dup int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, playlistID, snap.TrackID).Scan(&dup)
+		if dup > 0 {
+			if _, err := tx.Exec(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?`, playlistID, oldTrackID); err != nil {
+				return model.Playlist{}, err
+			}
+			if _, err := tx.Exec(`UPDATE playlist_tracks SET canonical_key = ?, title = ?, artist = ?, album = ?, duration = ?, cover_url = ? WHERE playlist_id = ? AND track_id = ?`,
+				snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL, playlistID, snap.TrackID); err != nil {
+				return model.Playlist{}, err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE playlist_tracks SET track_id = ?, canonical_key = ?, title = ?, artist = ?, album = ?, duration = ?, cover_url = ? WHERE playlist_id = ? AND track_id = ?`,
+				snap.TrackID, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, snap.CoverURL, playlistID, oldTrackID); err != nil {
+				return model.Playlist{}, err
+			}
+		}
+	}
+	if _, err := tx.Exec(`UPDATE playlists SET updated_at = ? WHERE id = ?`, formatTime(time.Now()), playlistID); err != nil {
+		return model.Playlist{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Playlist{}, err
+	}
+	return s.loadPlaylistLocked(playlistID)
+}
+
 // --- Starring ---
 
 func (s *SQLiteStore) StarTrack(username, trackID string) error {

@@ -5960,6 +5960,7 @@ async function renderSearch(q, opts = {}) {
               streamToken: r?.streamToken || '',
               quality: actualQ,
               replaceTrackId: target.id,
+              replacePlaylistId: state.replaceTarget.playlistId || '',
               sourceId: target.sourceId || '',
               title: target.title || hit.name || '',
               artist: target.artist || hit.singer || '',
@@ -7228,10 +7229,11 @@ function openEditTrackModal(track) {
   });
 }
 
-function enterReplaceTrackSourceMode(track) {
+function enterReplaceTrackSourceMode(track, extra = {}) {
   if (!track || !track.id) return;
   state.replaceTarget = {
     track,
+    playlistId: extra.playlistId || '',
     returnView: state.view,
     returnParams: { ...(state.params || {}) },
   };
@@ -7239,6 +7241,185 @@ function enterReplaceTrackSourceMode(track) {
   state.searchCache = null;
   const q = `${track.title || ''} ${track.artist || ''}`.trim();
   navigate('search', { q });
+}
+
+function openEditMissingTrackModal(playlistId, track) {
+  if (!playlistId || !track || !track.id) return;
+  openModal(`
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+      <h3 style="margin:0">编辑缺曲信息</h3>
+      <button type="button" class="btn btn-secondary btn-sm" id="swapMissingTitleArtistBtn" title="互换歌曲名称与艺人">互换歌名与歌手</button>
+    </div>
+    <p class="panel-desc" style="margin:0 0 12px">修正歌名或艺人后，系统会自动重新匹配本地曲库；若仍缺失，可直接触发后台 LX 自动下载。</p>
+    <form id="editMissingTrackForm" class="auth-form" style="gap:10px">
+      <div class="field">
+        <label for="editMissingTitle">歌曲名称</label>
+        <input id="editMissingTitle" type="text" required value="${escapeHtml(track.title || '')}" placeholder="输入歌曲名称" />
+      </div>
+      <div class="field">
+        <label for="editMissingArtist">艺人</label>
+        <input id="editMissingArtist" type="text" value="${escapeHtml(track.artist || '')}" placeholder="输入艺人名称" />
+      </div>
+      <div class="field">
+        <label for="editMissingAlbum">专辑</label>
+        <input id="editMissingAlbum" type="text" value="${escapeHtml(track.album || '')}" placeholder="可选" />
+      </div>
+      <div class="modal-actions" style="margin-top:8px">
+        <button type="button" class="btn btn-secondary" id="editMissingCancelBtn">取消</button>
+        <button type="button" class="btn btn-secondary" id="saveMissingOnlyBtn">仅保存</button>
+        <button type="submit" class="btn btn-primary" id="saveMissingBackfillBtn">保存并自动下载</button>
+      </div>
+    </form>
+  `);
+  const titleInput = $('editMissingTitle');
+  const artistInput = $('editMissingArtist');
+  const albumInput = $('editMissingAlbum');
+  const saveOnlyBtn = $('saveMissingOnlyBtn');
+  const saveBackfillBtn = $('saveMissingBackfillBtn');
+
+  $('editMissingCancelBtn')?.addEventListener('click', closeModal);
+  $('swapMissingTitleArtistBtn')?.addEventListener('click', () => {
+    if (!titleInput || !artistInput) return;
+    const tmp = titleInput.value;
+    titleInput.value = artistInput.value;
+    artistInput.value = tmp;
+  });
+
+  const submitMissing = async (autoBackfill) => {
+    const title = (titleInput?.value || '').trim();
+    const artist = (artistInput?.value || '').trim();
+    const album = (albumInput?.value || '').trim();
+    if (!title) {
+      showToast('歌曲名称不能为空', 'error');
+      titleInput?.focus();
+      return;
+    }
+    if (saveOnlyBtn) saveOnlyBtn.disabled = true;
+    if (saveBackfillBtn) saveBackfillBtn.disabled = true;
+    const activeBtn = autoBackfill ? saveBackfillBtn : saveOnlyBtn;
+    const prevText = activeBtn ? activeBtn.textContent : '';
+    if (activeBtn) activeBtn.textContent = autoBackfill ? '保存并排队中…' : '保存中…';
+    try {
+      const payload = { title, artist, album, autoBackfill: Boolean(autoBackfill) };
+      if (autoBackfill) {
+        payload.quality = player.downloadQuality || 'flac';
+      }
+      const res = await api.updatePlaylistTrack(playlistId, track.id, payload);
+      closeModal();
+      if (res?.matchedLocal) {
+        showToast('已自动匹配到曲库已有歌曲！', 'success');
+      } else if ((res?.backfillQueued || 0) > 0) {
+        showToast('已更新信息并加入后台 LX 自动下载', 'success');
+      } else {
+        showToast('已保存缺曲信息', 'success');
+      }
+      refreshSidebarPlaylists();
+      renderPlaylistDetail(playlistId, { preserveScroll: true });
+    } catch (err) {
+      showToast(`保存失败: ${err.message}`, 'error');
+      if (saveOnlyBtn) saveOnlyBtn.disabled = false;
+      if (saveBackfillBtn) saveBackfillBtn.disabled = false;
+      if (activeBtn) activeBtn.textContent = prevText;
+    }
+  };
+
+  $('saveMissingOnlyBtn')?.addEventListener('click', () => submitMissing(false));
+  $('editMissingTrackForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitMissing(true);
+  });
+}
+
+function openLinkLocalTrackModal(playlistId, track) {
+  if (!playlistId || !track || !track.id) return;
+  openModal(`
+    <h3 style="margin:0 0 6px">关联曲库已有歌曲</h3>
+    <p class="panel-desc" style="margin:0 0 12px">为缺失曲目「<strong>${escapeHtml(track.title || '')}${track.artist ? ` - ${escapeHtml(track.artist)}` : ''}</strong>」选择本地曲库中的对应歌曲并原位关联。</p>
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <input id="linkLocalQueryInput" type="search" value="${escapeHtml(track.title || '')}" placeholder="输入歌名、艺人或专辑搜索本地曲库…" style="flex:1;min-width:0" />
+      <button type="button" class="btn btn-secondary btn-sm" id="linkLocalSearchBtn">搜索</button>
+    </div>
+    <div id="linkLocalResults" style="max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:6px">
+      <div class="source-meta" style="padding:12px 4px">正在搜索本地曲库…</div>
+    </div>
+    <div class="modal-actions" style="margin-top:14px">
+      <button type="button" class="btn btn-secondary" id="linkLocalCloseBtn">关闭</button>
+    </div>
+  `);
+  const inputEl = $('linkLocalQueryInput');
+  const resultsEl = $('linkLocalResults');
+  let searchSeq = 0;
+
+  $('linkLocalCloseBtn')?.addEventListener('click', closeModal);
+
+  const runSearch = async () => {
+    const q = (inputEl?.value || '').trim();
+    const seq = ++searchSeq;
+    if (!q) {
+      if (resultsEl) resultsEl.innerHTML = '<div class="source-meta" style="padding:12px 4px">请输入关键词搜索本地曲库</div>';
+      return;
+    }
+    if (resultsEl) resultsEl.innerHTML = '<div class="source-meta" style="padding:12px 4px">正在搜索…</div>';
+    try {
+      const res = await api.search({ q, limit: 20 });
+      if (seq !== searchSeq || !resultsEl) return;
+      const list = (res?.tracks || []).filter((t) => t && t.id && !t.unavailable);
+      if (!list.length) {
+        resultsEl.innerHTML = `<div class="source-meta" style="padding:12px 4px">未在本地曲库中找到匹配「${escapeHtml(q)}」的歌曲</div>`;
+        return;
+      }
+      resultsEl.innerHTML = list
+        .map((t) => {
+          const specs = [
+            t.suffix ? String(t.suffix).toUpperCase() : '',
+            t.duration ? formatTime(t.duration) : '',
+          ].filter(Boolean).join(' · ');
+          const sub = [t.artist || '未知艺人', t.album || ''].filter(Boolean).join(' · ');
+          return `
+            <div class="source-item" style="padding:8px 10px">
+              <div class="source-main" style="min-width:0">
+                <div class="source-name" style="font-size:13.5px">${escapeHtml(t.title || '未知歌曲')} ${specs ? `<span class="badge" style="margin-left:4px">${escapeHtml(specs)}</span>` : ''}</div>
+                <div class="source-meta">${escapeHtml(sub)}</div>
+              </div>
+              <div class="source-actions">
+                <button type="button" class="btn btn-primary btn-sm" data-link-track-id="${escapeHtml(t.id)}">关联</button>
+              </div>
+            </div>`;
+        })
+        .join('');
+      resultsEl.querySelectorAll('[data-link-track-id]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const chosen = list.find((t) => t.id === btn.dataset.linkTrackId);
+          if (!chosen) return;
+          btn.disabled = true;
+          btn.textContent = '关联中…';
+          try {
+            await api.updatePlaylistTrack(playlistId, track.id, { targetTrackId: chosen.id });
+            closeModal();
+            showToast(`已关联到曲库歌曲「${chosen.title}」`, 'success');
+            refreshSidebarPlaylists();
+            renderPlaylistDetail(playlistId, { preserveScroll: true });
+          } catch (err) {
+            showToast(`关联失败: ${err.message}`, 'error');
+            btn.disabled = false;
+            btn.textContent = '关联';
+          }
+        });
+      });
+    } catch (err) {
+      if (seq !== searchSeq || !resultsEl) return;
+      resultsEl.innerHTML = `<div class="source-meta" style="padding:12px 4px">搜索失败: ${escapeHtml(err.message)}</div>`;
+    }
+  };
+
+  $('linkLocalSearchBtn')?.addEventListener('click', runSearch);
+  inputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runSearch();
+    }
+  });
+  runSearch();
 }
 
 function openDeleteTrackModal(track, opts = {}) {
@@ -7283,8 +7464,11 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
   const isCached = offline.isCached(track.id);
   const unavailable = Boolean(track.unavailable);
   const canManageTrack = isAdminUser() && !unavailable && track.sourceType !== 'lx';
+  const canManageMissing = unavailable && Boolean(opts.playlistId) && isAdminUser();
   els.contextMenu.innerHTML = `
-    ${unavailable ? `<button class="context-menu-item" data-cm="refind" type="button">${icon('search', 14)} 在线重寻匹配</button>` : `
+    ${unavailable ? `<button class="context-menu-item" data-cm="refind" type="button">${icon('search', 14)} 在线重寻匹配</button>
+    ${canManageMissing ? `<button class="context-menu-item" data-cm="edit-missing" type="button">${icon('edit', 14)} 编辑缺曲信息…</button>
+    <button class="context-menu-item" data-cm="link-local" type="button">${icon('music', 14)} 关联曲库已有歌曲…</button>` : ''}` : `
     <button class="context-menu-item" data-cm="play" type="button">${icon('play', 14)} 立即播放</button>
     <button class="context-menu-item" data-cm="play-next" type="button">${icon('playNext', 14)} 下一首播放</button>
     <button class="context-menu-item" data-cm="add-queue" type="button">${icon('queue', 14)} 加入待播队列</button>
@@ -7317,7 +7501,15 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
       closeContextMenu();
       try {
         if (action === 'refind') {
-          navigate('search', { q: `${track.artist || ''} ${track.title || ''}`.trim() });
+          if (opts.playlistId && isAdminUser()) {
+            enterReplaceTrackSourceMode(track, { playlistId: opts.playlistId });
+          } else {
+            navigate('search', { q: `${track.artist || ''} ${track.title || ''}`.trim() });
+          }
+        } else if (action === 'edit-missing' && opts.playlistId) {
+          openEditMissingTrackModal(opts.playlistId, track);
+        } else if (action === 'link-local' && opts.playlistId) {
+          openLinkLocalTrackModal(opts.playlistId, track);
         } else if (action === 'play') {
           const playable = tracks.filter((t) => !t.unavailable);
           const playIdx = playable.findIndex((t) => t.id === track.id);
@@ -7543,7 +7735,12 @@ function bindTrackRows(tracks, opts = {}, rootEl = els.viewContainer) {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const tr = tracks[Number(btn.dataset.refindIdx)];
-      if (tr) navigate('search', { q: `${tr.artist || ''} ${tr.title || ''}`.trim() });
+      if (!tr) return;
+      if (opts.playlistId && isAdminUser()) {
+        enterReplaceTrackSourceMode(tr, { playlistId: opts.playlistId });
+      } else {
+        navigate('search', { q: `${tr.artist || ''} ${tr.title || ''}`.trim() });
+      }
     });
   });
   rootEl.querySelectorAll('[data-jump-artist]').forEach((btn) => {

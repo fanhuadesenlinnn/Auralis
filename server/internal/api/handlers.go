@@ -2461,17 +2461,92 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(parts) == 3 && parts[1] == "tracks" {
-		if r.Method != http.MethodDelete {
+		trackID := parts[2]
+		switch r.Method {
+		case http.MethodDelete:
+			pl, err := s.Store.RemoveTrackFromPlaylist(id, trackID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, pl)
+			return
+		case http.MethodPatch:
+			if !s.ensureAdmin(w, r) {
+				return
+			}
+			var body struct {
+				TargetTrackID string `json:"targetTrackId"`
+				Title         string `json:"title"`
+				Artist        string `json:"artist"`
+				Album         string `json:"album"`
+				AutoBackfill  bool   `json:"autoBackfill"`
+				Quality       string `json:"quality"`
+				SourceID      string `json:"sourceId"`
+				SubDir        string `json:"subDir"`
+				Organize      bool   `json:"organize"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+				return
+			}
+			if targetID := strings.TrimSpace(body.TargetTrackID); targetID != "" {
+				pl, err := s.Store.LinkPlaylistTrackToExisting(id, trackID, targetID)
+				if err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist or track not found"})
+						return
+					}
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"playlist": pl,
+					"linked":   true,
+				})
+				return
+			}
+			pl, resolved, err := s.Store.UpdatePlaylistTrackSnapshot(id, trackID, body.Title, body.Artist, body.Album)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					writeJSON(w, http.StatusNotFound, map[string]string{"error": "playlist or track not found"})
+					return
+				}
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			backfillQueued := 0
+			backfillError := ""
+			if resolved.Unavailable && body.AutoBackfill {
+				q, _, _, _, bfErr := s.enqueuePlaylistBackfill(
+					id,
+					strings.TrimSpace(body.SourceID),
+					strings.TrimSpace(body.SubDir),
+					strings.TrimSpace(body.Quality),
+					body.Organize,
+					true,
+					map[string]bool{resolved.ID: true},
+				)
+				backfillQueued = q
+				if bfErr != nil {
+					backfillError = bfErr.Error()
+				}
+			}
+			resp := map[string]any{
+				"playlist":       pl,
+				"track":          resolved,
+				"matchedLocal":   !resolved.Unavailable,
+				"backfillQueued": backfillQueued,
+			}
+			if backfillError != "" {
+				resp["backfillError"] = backfillError
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		pl, err := s.Store.RemoveTrackFromPlaylist(id, parts[2])
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, pl)
-		return
 	}
 
 	if len(parts) == 2 && parts[1] == "backfill" {
