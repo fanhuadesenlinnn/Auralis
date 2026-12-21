@@ -4230,6 +4230,60 @@ html[data-theme="light"] .badge-warn {
 }
 
 /* ── Mobile Adaptation & Safe-Area Polish (<= 720px) ────────────────────── */
+.import-mode-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.import-backfill-box {
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.playlist-backfill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.playlist-backfill-info {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.playlist-backfill-info strong {
+  color: var(--text);
+}
+.playlist-backfill-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.track-offline-tag.is-pending {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.track-offline-tag.is-active {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.track-offline-tag.is-failed {
+  background: color-mix(in srgb, #e53935 12%, transparent);
+  color: #e53935;
+  border-color: color-mix(in srgb, #e53935 32%, transparent);
+}
+
 @media (max-width: 720px) {
   :root {
     --mobile-player-h: 96px;
@@ -4519,6 +4573,7 @@ html[data-theme="light"] .badge-warn {
     flex-wrap: nowrap;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
+    margin-bottom: 14px;
   }
   .settings-tabs::-webkit-scrollbar {
     display: none;
@@ -4527,15 +4582,94 @@ html[data-theme="light"] .badge-warn {
     flex-shrink: 0;
     white-space: nowrap;
   }
+  .view-container {
+    overflow-x: hidden;
+  }
+  .settings-grid,
+  .form-grid {
+    grid-template-columns: 1fr !important;
+    gap: 12px;
+  }
+  .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stat-card {
+    padding: 12px;
+  }
+  .stat-value {
+    font-size: 22px;
+  }
+  .panel-card {
+    padding: 16px 14px;
+    min-width: 0;
+    overflow-x: hidden;
+  }
+  .media-dir-head,
+  .lx-settings-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .media-dir-head-actions {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-start;
+  }
+  .media-dir-head-actions .btn,
+  .media-dir-head-actions a.btn {
+    flex: 1 1 calc(50% - 4px);
+    justify-content: center;
+    text-align: center;
+  }
   .source-item {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
     gap: 10px;
+    padding: 12px;
+  }
+  .source-name {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .source-meta {
+    word-break: break-all;
   }
   .source-actions {
     width: 100%;
-    justify-content: flex-end;
+    justify-content: flex-start;
     flex-wrap: wrap;
+    gap: 6px;
+  }
+  .appearance-seg {
+    width: 100%;
+    display: flex;
+  }
+  .appearance-seg-btn {
+    flex: 1;
+    text-align: center;
+    padding: 7px 6px;
+  }
+  .quality-pills,
+  .modal-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .playlist-backfill-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
+  }
+  .playlist-backfill-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .playlist-backfill-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
   }
   .offline-banner {
     flex-direction: column;

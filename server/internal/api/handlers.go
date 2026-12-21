@@ -2471,6 +2471,11 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "backfill" {
+		s.handlePlaylistBackfill(w, r, id)
+		return
+	}
+
 	if len(parts) == 2 && parts[1] == "order" {
 		if r.Method != http.MethodPut {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -2589,8 +2594,9 @@ func (s *Server) handlePlaylistByID(w http.ResponseWriter, r *http.Request) {
 			tracks = []model.Track{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"playlist": pl,
-			"tracks":   s.annotateStarred(s.currentUsername(r), tracks),
+			"playlist":       pl,
+			"tracks":         s.annotateStarred(s.currentUsername(r), tracks),
+			"backfillStatus": s.buildPlaylistBackfillStatus(tracks),
 		})
 	case http.MethodPut:
 		var body struct {
@@ -2696,11 +2702,18 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name        string               `json:"name"`
-		Description string               `json:"description"`
-		Format      string               `json:"format"`
-		Content     string               `json:"content"`
-		Tracks      []importedTrackEntry `json:"tracks"`
+		Name         string               `json:"name"`
+		Description  string               `json:"description"`
+		Format       string               `json:"format"`
+		URL          string               `json:"url"`
+		Content      string               `json:"content"`
+		Tracks       []importedTrackEntry `json:"tracks"`
+		AutoBackfill bool                 `json:"autoBackfill"`
+		SourceID     string               `json:"sourceId"`
+		SubDir       string               `json:"subDir"`
+		Quality      string               `json:"quality"`
+		Organize     bool                 `json:"organize"`
+		SaveLyrics   *bool                `json:"saveLyrics"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
@@ -2708,10 +2721,25 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entries := body.Tracks
+	if len(entries) == 0 && strings.TrimSpace(body.URL) != "" {
+		fetched, fetchErr := fetchExternalPlaylist(r.Context(), body.URL)
+		if fetchErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": fetchErr.Error()})
+			return
+		}
+		entries = fetched.Tracks
+		if strings.TrimSpace(body.Name) == "" && fetched.Name != "" {
+			body.Name = fetched.Name
+		}
+		if strings.TrimSpace(body.Description) == "" && fetched.Description != "" {
+			body.Description = fetched.Description
+		}
+	}
 	if len(entries) == 0 && strings.TrimSpace(body.Content) != "" {
 		fmtKey := strings.ToLower(strings.TrimSpace(body.Format))
 		trimmed := strings.TrimSpace(body.Content)
-		if fmtKey == "json" || (fmtKey == "" && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "["))) {
+		switch {
+		case fmtKey == "json" || (fmtKey == "" && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "["))):
 			var obj struct {
 				Name        string               `json:"name"`
 				Description string               `json:"description"`
@@ -2733,9 +2761,27 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 				}
 				entries = arr
 			}
-		} else {
+		case fmtKey == "csv" || fmtKey == "tsv":
+			entries = parseCSVPlaylistEntries(trimmed)
+		case fmtKey == "txt" || fmtKey == "text":
+			entries = parsePlainTextPlaylistEntries(trimmed, false)
+		case fmtKey == "txt-artist-first":
+			entries = parsePlainTextPlaylistEntries(trimmed, true)
+		case fmtKey == "m3u" || fmtKey == "m3u8":
 			entries = parseM3UEntries(trimmed)
+		default:
+			if strings.Contains(trimmed, "#EXTM3U") || strings.Contains(trimmed, "#EXTINF:") {
+				entries = parseM3UEntries(trimmed)
+			} else if csvEntries := parseCSVPlaylistEntries(trimmed); len(csvEntries) > 0 {
+				entries = csvEntries
+			} else {
+				entries = parsePlainTextPlaylistEntries(trimmed, false)
+			}
 		}
+	}
+	if len(entries) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未能解析出任何曲目，请检查链接或歌单格式"})
+		return
 	}
 
 	name := strings.TrimSpace(body.Name)
@@ -2819,11 +2865,41 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	backfillQueued := 0
+	backfillError := ""
+	if body.AutoBackfill && unmatchedCount > 0 {
+		isAdmin := !s.Cfg.APIAuthEnabled
+		if u, ok := r.Context().Value(ctxUserKey).(model.User); ok && u.Role == model.RoleAdmin {
+			isAdmin = true
+		}
+		if isAdmin {
+			saveLyrics := true
+			if body.SaveLyrics != nil {
+				saveLyrics = *body.SaveLyrics
+			}
+			q, _, _, _, bfErr := s.enqueuePlaylistBackfill(
+				pl.ID,
+				strings.TrimSpace(body.SourceID),
+				strings.TrimSpace(body.SubDir),
+				strings.TrimSpace(body.Quality),
+				body.Organize,
+				saveLyrics,
+				nil,
+			)
+			backfillQueued = q
+			if bfErr != nil {
+				backfillError = bfErr.Error()
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"playlist":  pl,
-		"matched":   matchedCount,
-		"unmatched": unmatchedCount,
-		"total":     matchedCount + unmatchedCount,
+		"playlist":       pl,
+		"matched":        matchedCount,
+		"unmatched":      unmatchedCount,
+		"total":          matchedCount + unmatchedCount,
+		"backfillQueued": backfillQueued,
+		"backfillError":  backfillError,
 	})
 }
 

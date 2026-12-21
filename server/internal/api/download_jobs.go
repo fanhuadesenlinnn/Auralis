@@ -81,7 +81,7 @@ func newDownloadManager(srv *Server) *downloadManager {
 	// Recover any pending jobs persisted before restart
 	if srv != nil && srv.Store != nil {
 		for _, job := range srv.Store.ListDownloadJobs(100) {
-			if job.Status == "downloading" || job.Status == "uploading" {
+			if job.Status == "searching" || job.Status == "downloading" || job.Status == "uploading" {
 				job.Status = "queued"
 				job.Progress = 0
 				job.BytesDone = 0
@@ -251,7 +251,13 @@ func (m *downloadManager) runJob(jobID string) {
 		m.saveIfAlive(job)
 	}
 
-	res, _, runErr := m.srv.executeSaveToLibrary(jobCtx, params, onProgress)
+	var res saveToLibraryResult
+	var runErr error
+	if strings.TrimSpace(job.Token) == "" && strings.TrimSpace(job.StreamToken) == "" {
+		res, runErr = m.runAutoResolveDownload(jobCtx, &job, params, onProgress)
+	} else {
+		res, _, runErr = m.srv.executeSaveToLibrary(jobCtx, params, onProgress)
+	}
 
 	job.UpdatedAt = time.Now()
 	if jobCtx.Err() != nil {

@@ -135,6 +135,8 @@ export const api = {
     }),
   importPlaylist: (payload = {}) =>
     request('/api/playlists/import', { method: 'POST', body: JSON.stringify(payload) }),
+  backfillPlaylist: (id, payload = {}) =>
+    request(`/api/playlists/${encodeURIComponent(id)}/backfill`, { method: 'POST', body: JSON.stringify(payload) }),
   exportPlaylistUrl: (id, fmt = 'm3u8') =>
     `/api/playlists/${encodeURIComponent(id)}/export?format=${encodeURIComponent(fmt || 'm3u8')}`,
   sources: () => request('/api/sources'),

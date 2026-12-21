@@ -4550,32 +4550,92 @@ async function renderTracks(append = false) {
   }
 }
 
-function openImportPlaylistModal() {
+async function openImportPlaylistModal() {
+  const isAdmin = isAdminUser();
+  let dlTargets = [];
+  if (isAdmin) {
+    try {
+      const tRes = await api.downloadTargets();
+      dlTargets = (tRes?.targets || []).filter((t) => t.writable);
+    } catch { /* ignore */ }
+  }
+  const targetOptions = dlTargets.length
+    ? dlTargets.map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}（${t.type === 'webdav' ? 'WebDAV' : '本地'}）</option>`).join('')
+    : '<option value="">默认可写目录</option>';
+
   openModal(`
-    <h3 style="margin:0 0 6px">导入歌单</h3>
-    <p class="panel-desc" style="margin:0 0 12px">支持导入标准 M3U8 或 Auralis JSON 歌单，系统会自动匹配曲库内同名歌曲。</p>
+    <h3 style="margin:0 0 6px">导入外部歌单</h3>
+    <p class="panel-desc" style="margin:0 0 12px">支持网易云、QQ音乐、Apple Music、Spotify 公开链接、CSV/M3U8/JSON 文件或纯文本。本地缺少的文件也会保留在歌单中，并支持后台用 LX 源自动补齐下载。</p>
+    <div class="import-mode-tabs" id="importModeTabs" role="tablist">
+      <button type="button" class="settings-tab-pill active" data-import-mode="url">粘贴链接</button>
+      <button type="button" class="settings-tab-pill" data-import-mode="file">上传文件</button>
+      <button type="button" class="settings-tab-pill" data-import-mode="text">粘贴文本</button>
+    </div>
     <form id="importPlForm">
-      <div class="form-grid" style="margin-bottom:10px">
-        <div class="field">
-          <label>歌单名称</label>
-          <input name="name" required placeholder="例如：导入的精选歌单" />
+      <input type="hidden" name="mode" id="importPlMode" value="url" />
+      <div class="field" style="margin-bottom:10px">
+        <label>歌单名称（粘贴链接时可留空，自动获取原歌单名）</label>
+        <input name="name" id="importPlName" placeholder="例如：我的网易云收藏" />
+      </div>
+      <div id="importUrlPane">
+        <div class="field" style="margin-bottom:10px">
+          <label>公开歌单链接（支持网易云 / QQ音乐 / Spotify / Apple Music）</label>
+          <input name="url" id="importPlUrl" placeholder="https://music.163.com/#/playlist?id=... 或 y.qq.com / open.spotify.com / music.apple.com" />
         </div>
-        <div class="field">
-          <label>格式</label>
-          <select name="format" id="importPlFormat">
-            <option value="m3u8">M3U / M3U8</option>
-            <option value="json">JSON</option>
+      </div>
+      <div id="importFilePane" class="hidden">
+        <div class="form-grid" style="margin-bottom:10px">
+          <div class="field">
+            <label>选择歌单文件</label>
+            <input type="file" id="importPlFile" accept=".csv,.tsv,.m3u,.m3u8,.json,.txt" />
+          </div>
+          <div class="field">
+            <label>文件格式</label>
+            <select name="format" id="importPlFormat">
+              <option value="auto">自动识别（推荐）</option>
+              <option value="csv">CSV / TSV（Spotify / Apple Music）</option>
+              <option value="m3u8">M3U / M3U8</option>
+              <option value="json">Auralis JSON</option>
+              <option value="txt">纯文本（歌名 - 歌手）</option>
+              <option value="txt-artist-first">纯文本（歌手 - 歌名）</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div id="importTextPane" class="hidden">
+        <div class="field" style="margin-bottom:10px">
+          <label>文本格式</label>
+          <select id="importTxtOrder">
+            <option value="txt">每行：歌名 - 歌手（例如：晴天 - 周杰伦）</option>
+            <option value="txt-artist-first">每行：歌手 - 歌名（例如：周杰伦 - 晴天）</option>
           </select>
         </div>
       </div>
-      <div class="field" style="margin-bottom:10px">
-        <label>选择文件（可选，自动读取到下方文本框）</label>
-        <input type="file" id="importPlFile" accept=".m3u,.m3u8,.json,.txt" />
-      </div>
-      <div class="field">
+      <div id="importContentWrap" class="field hidden" style="margin-bottom:10px">
         <label>歌单内容</label>
-        <textarea name="content" id="importPlContent" class="lrc-editor-textarea" rows="7" required placeholder="#EXTM3U&#10;#EXTINF:240,周杰伦 - 晴天&#10;..."></textarea>
+        <textarea name="content" id="importPlContent" class="lrc-editor-textarea" rows="6" placeholder="晴天 - 周杰伦&#10;灰色轨迹 - BEYOND&#10;或粘贴 CSV / M3U8 / JSON 内容"></textarea>
       </div>
+      ${isAdmin ? `
+      <div class="import-backfill-box">
+        <label class="downgrade-remember" style="margin:0 0 8px">
+          <input type="checkbox" id="importAutoBackfill" />
+          <span>导入后自动通过已启用的 LX 源在后台下载缺失歌曲</span>
+        </label>
+        <div class="form-grid hidden" id="importBackfillOpts" style="margin-top:8px">
+          <div class="field">
+            <label>下载保存到</label>
+            <select id="importBackfillSource">${targetOptions}</select>
+          </div>
+          <div class="field">
+            <label>目标音质</label>
+            <select id="importBackfillQuality">
+              <option value="flac">无损 FLAC（自动回退）</option>
+              <option value="320k">320k 高品</option>
+              <option value="128k">128k 标准</option>
+            </select>
+          </div>
+        </div>
+      </div>` : ''}
       <div class="modal-actions">
         <button type="button" class="btn btn-secondary" id="modalCancelBtn">取消</button>
         <button type="submit" class="btn btn-primary" id="importPlSubmitBtn">导入歌单</button>
@@ -4583,34 +4643,84 @@ function openImportPlaylistModal() {
     </form>
   `);
   $('modalCancelBtn')?.addEventListener('click', closeModal);
+
+  const setMode = (mode) => {
+    const modeInput = $('importPlMode');
+    if (modeInput) modeInput.value = mode;
+    $('importModeTabs')?.querySelectorAll('[data-import-mode]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.importMode === mode);
+    });
+    $('importUrlPane')?.classList.toggle('hidden', mode !== 'url');
+    $('importFilePane')?.classList.toggle('hidden', mode !== 'file');
+    $('importTextPane')?.classList.toggle('hidden', mode !== 'text');
+    $('importContentWrap')?.classList.toggle('hidden', mode === 'url');
+  };
+  $('importModeTabs')?.querySelectorAll('[data-import-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => setMode(btn.dataset.importMode));
+  });
+  $('importAutoBackfill')?.addEventListener('change', (e) => {
+    $('importBackfillOpts')?.classList.toggle('hidden', !e.target.checked);
+  });
+
   $('importPlFile')?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
     const contentEl = $('importPlContent');
     if (contentEl) contentEl.value = text;
+    const lower = file.name.toLowerCase();
     const fmtEl = $('importPlFormat');
-    if (fmtEl) fmtEl.value = file.name.toLowerCase().endsWith('.json') ? 'json' : 'm3u8';
-    const nameInput = els.modalCard.querySelector('input[name="name"]');
+    if (fmtEl) {
+      if (lower.endsWith('.json')) fmtEl.value = 'json';
+      else if (lower.endsWith('.csv') || lower.endsWith('.tsv')) fmtEl.value = 'csv';
+      else if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) fmtEl.value = 'm3u8';
+      else fmtEl.value = 'auto';
+    }
+    const nameInput = $('importPlName');
     if (nameInput && !nameInput.value.trim()) {
-      nameInput.value = file.name.replace(/\.(m3u8?|json|txt)$/i, '');
+      nameInput.value = file.name.replace(/\.(m3u8?|json|csv|tsv|txt)$/i, '');
     }
   });
   $('importPlForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
+    const mode = $('importPlMode')?.value || 'url';
+    const name = String($('importPlName')?.value || '').trim();
+    const url = String($('importPlUrl')?.value || '').trim();
+    const content = String($('importPlContent')?.value || '');
+    let format = String($('importPlFormat')?.value || 'auto');
+    if (mode === 'text') format = String($('importTxtOrder')?.value || 'txt');
+    if (mode === 'url' && !url) {
+      showToast('请输入公开歌单链接', 'error');
+      return;
+    }
+    if (mode !== 'url' && !content.trim()) {
+      showToast('请先选择文件或粘贴歌单内容', 'error');
+      return;
+    }
+    const autoBackfill = Boolean($('importAutoBackfill')?.checked);
     const submitBtn = $('importPlSubmitBtn');
-    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '导入中…'; }
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = mode === 'url' ? '正在抓取歌单…' : '导入中…'; }
     try {
-      const res = await api.importPlaylist({
-        name: String(fd.get('name') || '').trim(),
-        format: String(fd.get('format') || 'm3u8'),
-        content: String(fd.get('content') || ''),
-      });
+      const payload = {
+        name,
+        format: mode === 'url' ? 'url' : format,
+        url: mode === 'url' ? url : '',
+        content: mode === 'url' ? '' : content,
+        autoBackfill,
+        sourceId: autoBackfill ? String($('importBackfillSource')?.value || '') : '',
+        quality: autoBackfill ? String($('importBackfillQuality')?.value || 'flac') : '',
+      };
+      const res = await api.importPlaylist(payload);
       closeModal();
       await refreshSidebarPlaylists();
-      const matched = res?.matched ?? res?.playlist?.trackCount ?? 0;
-      showToast(`歌单导入成功（共 ${matched} 首曲目）`, 'success');
+      const matched = res?.matched ?? 0;
+      const unmatched = res?.unmatched ?? 0;
+      const bfQ = res?.backfillQueued ?? 0;
+      let msg = `歌单导入成功：已匹配 ${matched} 首`;
+      if (unmatched > 0) msg += `，缺少文件 ${unmatched} 首`;
+      if (bfQ > 0) msg += `（已加入后台自动下载 ${bfQ} 首）`;
+      else if (res?.backfillError) msg += `（自动补齐未启动：${res.backfillError}）`;
+      showToast(msg, 'success');
       if (res?.playlist?.id) navigate('playlist', { id: res.playlist.id });
       else if (state.view === 'playlists') renderPlaylistsView();
     } catch (err) {
@@ -4788,6 +4898,17 @@ async function renderPlaylistDetail(id, opts = {}) {
   if (state.navSeq !== seq) return;
   const playlist = res.playlist || {};
   const tracks = res.tracks || [];
+  const backfillStatus = res.backfillStatus || {};
+  const missingTracks = tracks.filter((t) => t.unavailable);
+  const readyCount = tracks.length - missingTracks.length;
+  const activeBackfillCount = missingTracks.filter((t) => {
+    const st = backfillStatus[t.id]?.status;
+    return st === 'queued' || st === 'searching' || st === 'downloading' || st === 'uploading';
+  }).length;
+  const onlyMissing = Boolean(opts.onlyMissing) && missingTracks.length > 0;
+  const visibleTracks = onlyMissing ? missingTracks : tracks;
+  const isAdmin = isAdminUser();
+
   const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg';
   applyAmbientFromCover(cover);
   setViewTitle(playlist.name, { hideLarge: true });
@@ -4799,7 +4920,7 @@ async function renderPlaylistDetail(id, opts = {}) {
       <div class="detail-meta">
         <div class="detail-kicker">播放列表</div>
         <h2>${escapeHtml(playlist.name)}</h2>
-        <p>${escapeHtml(playlist.description || '自定义播放列表')} · ${tracks.length} 首曲目${durStr ? ` · ${durStr}` : ''}</p>
+        <p>${escapeHtml(playlist.description || '自定义播放列表')} · ${tracks.length} 首曲目${missingTracks.length ? `（已就绪 ${readyCount} · 缺文件 ${missingTracks.length}）` : ''}${durStr ? ` · ${durStr}` : ''}</p>
         <div class="detail-actions">
           <button class="btn btn-primary" id="playPlaylistBtn" type="button">播放</button>
           <button class="btn btn-secondary" id="shufflePlaylistBtn" type="button">随机播放</button>
@@ -4811,14 +4932,55 @@ async function renderPlaylistDetail(id, opts = {}) {
         <div id="playlistBulkCacheHost" class="hidden"></div>
       </div>
     </div>
+    ${missingTracks.length > 0 ? `
+    <div class="playlist-backfill-bar">
+      <div class="playlist-backfill-info">
+        <strong>曲目补齐状态：</strong>已就绪 ${readyCount} / ${tracks.length}，缺少文件 ${missingTracks.length} 首${activeBackfillCount > 0 ? `（后台补齐中 ${activeBackfillCount} 首…）` : ''}
+      </div>
+      <div class="playlist-backfill-actions">
+        <button class="btn btn-secondary btn-sm ${onlyMissing ? 'active' : ''}" id="toggleMissingFilterBtn" type="button">${onlyMissing ? '显示全部曲目' : `仅看缺曲 (${missingTracks.length})`}</button>
+        ${isAdmin ? `<button class="btn btn-primary btn-sm" id="backfillPlaylistBtn" type="button">${activeBackfillCount > 0 ? '继续补齐剩余缺曲' : '一键 LX 补齐缺曲'}</button>` : ''}
+      </div>
+    </div>` : ''}
     <div id="playlistTrackHost"></div>
   `, { preserveScroll: Boolean(opts.preserveScroll) });
   $('playPlaylistBtn')?.addEventListener('click', () => playPlayableTracks(tracks));
   $('shufflePlaylistBtn')?.addEventListener('click', () => playPlayableTracks(tracks, { shuffle: true }));
   $('queuePlaylistBtn')?.addEventListener('click', () => {
-    tracks.forEach((tr) => player.addToQueue(tr));
-    showToast(`已将 ${tracks.length} 首歌曲加入队列`, 'success');
+    const playable = tracks.filter((tr) => !tr.unavailable);
+    playable.forEach((tr) => player.addToQueue(tr));
+    showToast(`已将 ${playable.length} 首可播放歌曲加入队列`, 'success');
   });
+  $('toggleMissingFilterBtn')?.addEventListener('click', () => {
+    renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing: !onlyMissing });
+  });
+  $('backfillPlaylistBtn')?.addEventListener('click', async () => {
+    const btn = $('backfillPlaylistBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '正在加入队列…'; }
+    try {
+      const bf = await api.backfillPlaylist(playlist.id, {
+        quality: player.downloadQuality || 'flac',
+      });
+      if (bf.queued > 0) {
+        showToast(`已将 ${bf.queued} 首缺曲加入后台 LX 自动下载队列`, 'success');
+      } else if (bf.skipped > 0) {
+        showToast(`这 ${bf.skipped} 首缺曲已在后台队列中，请稍候`, 'info');
+      } else {
+        showToast('当前歌单没有需要补齐的曲目', 'info');
+      }
+      renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing });
+    } catch (err) {
+      showToast(`启动自动补齐失败: ${err.message}`, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '一键 LX 补齐缺曲'; }
+    }
+  });
+  if (activeBackfillCount > 0) {
+    setTimeout(() => {
+      if (state.navSeq === seq && state.view === 'playlist' && state.params?.id === playlist.id) {
+        renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing });
+      }
+    }, 4000);
+  }
   bindBulkCacheControl($('cachePlaylistBtn'), $('playlistBulkCacheHost'), tracks, playlist.name);
   $('editPlaylistBtn')?.addEventListener('click', () => openEditPlaylistModal(playlist));
   if (tracks.length) setStickyPlayContext(() => playPlayableTracks(tracks));
@@ -4872,9 +5034,10 @@ async function renderPlaylistDetail(id, opts = {}) {
       });
     });
   });
-  mountFilterableTrackList('playlistTrackHost', tracks, {
+  mountFilterableTrackList('playlistTrackHost', visibleTracks, {
     playlistId: playlist.id,
-    draggableReorder: true,
+    backfillStatus,
+    draggableReorder: !onlyMissing,
     onReorder: async (newTrackIds) => {
       try {
         await api.reorderPlaylist(playlist.id, newTrackIds);
@@ -6380,9 +6543,27 @@ function buildTrackTableHTML(tracks, opts = {}) {
               discHeader = `<tr class="track-disc-row"><td colspan="4">Disc ${discNo}</td></tr>`;
             }
           }
+          const bf = unavailable ? opts.backfillStatus?.[tr.id] : null;
+          let missingTagHtml = '';
+          let canOneClickBackfill = false;
+          if (unavailable) {
+            if (bf?.status === 'queued') {
+              missingTagHtml = `<span class="track-offline-tag is-pending" title="已加入后台自动下载队列，等待轮到寻源">排队寻源</span>`;
+            } else if (bf?.status === 'searching') {
+              missingTagHtml = `<span class="track-offline-tag is-active" title="正在通过 LX 源自动匹配音频">正在寻源…</span>`;
+            } else if (bf?.status === 'downloading' || bf?.status === 'uploading') {
+              missingTagHtml = `<span class="track-offline-tag is-active" title="正在后台下载并入库">下载中 ${bf.progress || 0}%</span>`;
+            } else if (bf?.status === 'failed') {
+              missingTagHtml = `<span class="track-offline-tag is-failed" title="${escapeHtml(bf.error || '未找到可下载音频')}">未找到资源</span>`;
+              canOneClickBackfill = Boolean(opts.playlistId && isAdminUser());
+            } else {
+              missingTagHtml = `<span class="track-offline-tag" title="本地曲库暂无此音频文件，下载或入库后自动点亮">缺少文件</span>`;
+              canOneClickBackfill = Boolean(opts.playlistId && isAdminUser());
+            }
+          }
           return `${discHeader}
         <tr class="track-row ${isSelected ? 'selected' : ''} ${unavailable ? 'is-unavailable' : ''}" draggable="${unavailable ? 'false' : 'true'}" data-track-idx="${idx}" data-track-id="${escapeHtml(tr.id)}">
-          <td class="track-idx-cell" title="${unavailable ? '原音源已离线，可点击重寻匹配' : '点击立即播放'}">
+          <td class="track-idx-cell" title="${unavailable ? '缺少音频文件，可点击自动下载或手动重寻' : '点击立即播放'}">
             <span class="track-num">${opts.isAlbum ? (tr.trackNumber || idx + 1) : (idx + 1)}</span>
             <span class="track-hover-play" aria-hidden="true">${unavailable ? icon('alert', 14) : icon('play', 14)}</span>
             <span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span></span>
@@ -6395,7 +6576,7 @@ function buildTrackTableHTML(tracks, opts = {}) {
                   <div class="track-title">${escapeHtml(tr.title)}</div>
                   ${lossless ? `<span class="track-lossless-tag" title="${escapeHtml(String(tr.suffix || 'FLAC').toUpperCase())} 无损">无损</span>` : ''}
                   ${isCached ? `<span class="track-cached-tag" title="已离线缓存，断网可播">${icon('check', 11)}</span>` : ''}
-                  ${unavailable ? `<span class="track-offline-tag" title="原音源已移除或离线，收藏与歌单记录已保留，重连同类音源后自动恢复">音源离线</span>` : ''}
+                  ${missingTagHtml}
                 </div>
                 <div class="track-artist-sub">${artistHtml}</div>
               </div>
@@ -6404,7 +6585,8 @@ function buildTrackTableHTML(tracks, opts = {}) {
           <td style="color:var(--text-secondary)">${albumHtml}</td>
           <td class="track-end-cell">
             <div class="track-end-wrap">
-              ${unavailable ? `<button class="btn btn-ghost btn-sm" data-refind-idx="${idx}" title="在线或曲库重寻匹配" type="button">重寻</button>` : ''}
+              ${canOneClickBackfill ? `<button class="btn btn-secondary btn-sm" data-backfill-idx="${idx}" title="后台使用 LX 源自动下载此曲" type="button">自动下载</button>` : ''}
+              ${unavailable ? `<button class="btn btn-ghost btn-sm" data-refind-idx="${idx}" title="手动去搜索页挑选音源" type="button">重寻</button>` : ''}
               <button class="icon-btn track-row-action ${isStarred ? 'active' : ''}" data-star-id="${escapeHtml(tr.id)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}" type="button">${icon(isStarred ? 'heartFill' : 'heart', 15)}</button>
               <span class="track-duration-cell">${tr.duration ? formatTime(tr.duration) : '—'}</span>
               <button class="icon-btn track-row-action" data-more-idx="${idx}" title="更多操作" type="button">${icon('more', 16)}</button>
@@ -6865,6 +7047,27 @@ function bindTrackRows(tracks, opts = {}, rootEl = els.viewContainer) {
       document.body.appendChild(ghost);
       e.dataTransfer.setDragImage(ghost, 18, 18);
       requestAnimationFrame(() => ghost.remove());
+    });
+  });
+  rootEl.querySelectorAll('[data-backfill-idx]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const tr = tracks[Number(btn.dataset.backfillIdx)];
+      if (!tr || !opts.playlistId) return;
+      btn.disabled = true;
+      btn.textContent = '排队中…';
+      try {
+        await api.backfillPlaylist(opts.playlistId, {
+          trackIds: [tr.id],
+          quality: player.downloadQuality || 'flac',
+        });
+        showToast(`已将「${tr.title}」加入后台 LX 自动下载队列`, 'success');
+        renderPlaylistDetail(opts.playlistId, { preserveScroll: true });
+      } catch (err) {
+        showToast(`加入下载队列失败: ${err.message}`, 'error');
+        btn.disabled = false;
+        btn.textContent = '自动下载';
+      }
     });
   });
   rootEl.querySelectorAll('[data-refind-idx]').forEach((btn) => {
