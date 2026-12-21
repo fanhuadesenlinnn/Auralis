@@ -5,6 +5,8 @@ import { buildLyricsModel, computeEntryProgress, findActiveLyricIndex, formatTim
 import { OfflineCacheManager } from './offline.js';
 import { EQ_BANDS, EQ_PRESETS, Player } from './player.js';
 import { bindLxSettingsEvents, buildLxSettingsHtml, lxHitToTrack, mountLxSearch } from './lx.js';
+import { openCoverPickerModal } from './cover_picker.js';
+import { episodeToTrack, renderPodcastsHome, renderPodcastShowDetail, renderPodcastInfoPanel } from './podcasts.js';
 import {
   formatUnifiedQuality,
   getDownloadDestination,
@@ -327,8 +329,10 @@ const els = {
   playerStarBtn: $('playerStarBtn'),
   shuffleBtn: $('shuffleBtn'),
   prevBtn: $('prevBtn'),
+  skipBack15Btn: $('skipBack15Btn'),
   playPauseBtn: $('playPauseBtn'),
   playIcon: $('playIcon'),
+  skipFwd30Btn: $('skipFwd30Btn'),
   nextBtn: $('nextBtn'),
   repeatBtn: $('repeatBtn'),
   currentTime: $('currentTime'),
@@ -360,6 +364,90 @@ const els = {
 let lastPublishAt = 0;
 let lastSessionSaveAt = 0;
 let suppressConnectPublish = false;
+let _lastPodProgressSaveAt = 0;
+let _activePodcastTrack = null;
+let _lastPodPosSec = 0;
+let _lastPodDurSec = 0;
+let _podcastLyricsCtrl = null;
+let _podcastNowCtrl = null;
+
+function syncPodcastControls(track = player.currentTrack()) {
+  const isPod = Boolean(track?.isPodcast);
+  els.skipBack15Btn?.classList.toggle('hidden', !isPod);
+  els.skipFwd30Btn?.classList.toggle('hidden', !isPod);
+}
+
+function savePodcastProgress(track, positionSec, durationSec, { force = false, completed = false } = {}) {
+  if (!track || !track.isPodcast || !track.episodeId) return;
+  const now = Date.now();
+  if (!force && !completed && now - _lastPodProgressSaveAt < 10000) return;
+  const pos = Math.max(0, Math.round(Number(positionSec) || 0));
+  const dur = Math.max(0, Math.round(Number(durationSec) || Number(track.duration) || 0));
+  if (!completed && pos <= 0 && !force) return;
+  _lastPodProgressSaveAt = now;
+  const isDone = Boolean(completed || (dur > 0 && pos >= dur * 0.95));
+  api.saveEpisodeProgress(track.episodeId, {
+    positionSec: isDone && dur > 0 ? dur : pos,
+    duration: dur,
+    completed: isDone,
+  }).catch(() => {});
+}
+
+function playPodcastEpisode(ep, show = null) {
+  if (!ep || !ep.id) return;
+  const tr = episodeToTrack(ep, show);
+  const startPositionSec = ep.completed ? 0 : (Number(ep.positionSec) || 0);
+  player.playQueue([tr], 0, { startPositionSec });
+}
+
+function podcastHelpers() {
+  return {
+    setViewHtml,
+    setViewTitle,
+    isAdmin: isAdminUser(),
+    openModal,
+    closeModal,
+    toast: showToast,
+    onPlayEpisode: (ep, show) => playPodcastEpisode(ep, show),
+    onOpenShow: (podcastId) => navigate('podcast', { id: podcastId }),
+    onBackToPodcasts: () => navigate('podcasts'),
+    formatTime,
+  };
+}
+
+function refreshTrackCoverInUI(trackId, res = null) {
+  if (!trackId) return;
+  const bust = Date.now();
+  const basePath = api.coverUrl(trackId);
+  const bustedUrl = `${basePath}?t=${bust}`;
+  const bustAllAlbum = Number(res?.updatedCount) > 1;
+  document.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') || '';
+    if (src === basePath || src.startsWith(`${basePath}?`)) {
+      delete img.dataset.fallbackApplied;
+      img.src = bustedUrl;
+    } else if (bustAllAlbum && src.startsWith('/api/cover/')) {
+      const clean = src.split('?')[0];
+      delete img.dataset.fallbackApplied;
+      img.src = `${clean}?t=${bust}`;
+    }
+  });
+  const cur = player.currentTrack();
+  if (cur && (cur.id === trackId || bustAllAlbum)) {
+    const curCover = cur.id === trackId ? bustedUrl : `${api.coverUrl(cur.id)}?t=${bust}`;
+    if (els.playerCover && !cur.isPodcast) {
+      delete els.playerCover.dataset.fallbackApplied;
+      els.playerCover.src = curCover;
+    }
+    if (els.stageCover && !cur.isPodcast) {
+      delete els.stageCover.dataset.fallbackApplied;
+      els.stageCover.src = curCover;
+    }
+    renderNowPlaying();
+    if (state.stageOpen) renderStage();
+  }
+  state.searchCache = null;
+}
 
 function pauseLocalSilently() {
   if (player.audio.paused) return;
@@ -554,6 +642,7 @@ function renderPlayerSubLinks(track) {
 
 const player = new Player($('audioEl'), {
   resolveUrl: (track, quality) => {
+    if (track && track.isPodcast && track.streamUrl) return track.streamUrl;
     if (track && track.sourceType === 'lx' && track.lxStreamUrl) return track.lxStreamUrl;
     return offline.resolvePlaybackUrl(track, quality);
   },
@@ -575,7 +664,7 @@ const player = new Player($('audioEl'), {
     els.stagePlayBtn?.classList.toggle('is-buffering', Boolean(isBuffering));
   },
   onQueueExhausted: async (cur) => {
-    if (!cur || !cur.id || cur.sourceType === 'lx') return [];
+    if (!cur || !cur.id || cur.sourceType === 'lx' || cur.isPodcast) return [];
     try {
       const recentIds = player.queue.slice(-30).map((t) => t.id).filter(Boolean);
       const res = await api.similarTracks(cur.id, recentIds);
@@ -592,6 +681,14 @@ const player = new Player($('audioEl'), {
   onEQChange: () => syncAudioEqUI(),
   onPlaybackRateChange: () => syncAudioEqUI(),
   onTrackChange: (track) => {
+    if (_activePodcastTrack && _activePodcastTrack.episodeId !== track?.episodeId) {
+      savePodcastProgress(_activePodcastTrack, _lastPodPosSec, _lastPodDurSec, { force: true });
+    }
+    _activePodcastTrack = track?.isPodcast ? track : null;
+    _lastPodPosSec = 0;
+    _lastPodDurSec = Number(track?.duration) || 0;
+    _lastPodProgressSaveAt = 0;
+    syncPodcastControls(track);
     syncPlayerIdleState();
     els.playerTitle.textContent = track.title;
     renderPlayerSubLinks(track);
@@ -600,6 +697,7 @@ const player = new Player($('audioEl'), {
     els.playerCover.src = cover;
     syncPlayerStarBtn();
     syncQualityBadge();
+    syncAudioEqUI();
     state.stageManualScrollUntil = 0;
     state.drawerManualScrollUntil = 0;
     loadLyrics(track.id, true, track);
@@ -612,6 +710,13 @@ const player = new Player($('audioEl'), {
       applyAmbientFromCover(cover);
     }
   },
+  onTrackEnded: (track) => {
+    if (track?.isPodcast) {
+      const dur = Number(player.audio.duration) || _lastPodDurSec || Number(track.duration) || 0;
+      savePodcastProgress(track, dur, dur, { force: true, completed: true });
+      _activePodcastTrack = null;
+    }
+  },
   onQualityChange: () => {
     syncQualityBadge();
     renderNowPlaying();
@@ -621,6 +726,12 @@ const player = new Player($('audioEl'), {
   },
   onStateChange: (playing) => {
     if (playing) suppressConnectPublish = false;
+    else {
+      const cur = player.currentTrack();
+      if (cur?.isPodcast) {
+        savePodcastProgress(cur, player.audio.currentTime || _lastPodPosSec, player.audio.duration || _lastPodDurSec, { force: true });
+      }
+    }
     document.documentElement.classList.toggle('is-playing', Boolean(playing));
     const iconSvg = playing
       ? '<path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>'
@@ -649,6 +760,14 @@ const player = new Player($('audioEl'), {
       }
     }
     syncLyricsHighlight(cur * 1000);
+    const activeTr = player.currentTrack();
+    if (activeTr?.isPodcast) {
+      _lastPodPosSec = cur;
+      if (Number.isFinite(dur) && dur > 0) _lastPodDurSec = dur;
+      savePodcastProgress(activeTr, cur, dur, { force: false });
+      _podcastLyricsCtrl?.updateTime?.(cur);
+      _podcastNowCtrl?.updateTime?.(cur);
+    }
     publishConnectState(false);
     savePlaybackSession(false);
   },
@@ -1090,17 +1209,21 @@ function closeAudioEqPopover() {
 function syncAudioEqUI() {
   const rate = player.getPlaybackRate();
   const eq = player.getEQ();
-  const eqActive = eq.supported && eq.gains.some((g) => Math.abs(g) >= 0.05);
+  const voiceBoost = Boolean(eq.supported && player.getVoiceBoost());
+  const eqActive = eq.supported && (eq.gains.some((g) => Math.abs(g) >= 0.05) || voiceBoost);
   const rateActive = Math.abs(rate - 1) >= 0.01;
   if (els.audioEqBtn) {
     els.audioEqBtn.classList.toggle('active', rateActive || eqActive);
     els.audioEqBtn.title = eq.supported
-      ? `倍速 ${rate}x · 均衡器 ${EQ_PRESET_LABELS[eq.preset] || '自定义'}`
+      ? `倍速 ${rate}x · 均衡器 ${EQ_PRESET_LABELS[eq.preset] || '自定义'}${voiceBoost ? ' · 人声增强' : ''}`
       : `播放倍速 ${rate}x`;
   }
   if (els.audioEqBadge) {
     if (rateActive) {
       els.audioEqBadge.textContent = `${rate}x`;
+      els.audioEqBadge.classList.remove('hidden');
+    } else if (voiceBoost) {
+      els.audioEqBadge.textContent = '人声';
       els.audioEqBadge.classList.remove('hidden');
     } else if (eqActive) {
       els.audioEqBadge.textContent = 'EQ';
@@ -1116,6 +1239,8 @@ function renderAudioEqPopover() {
   if (!els.audioEqPopover) return;
   const rate = player.getPlaybackRate();
   const eq = player.getEQ();
+  const voiceBoost = player.getVoiceBoost();
+  const isPod = Boolean(player.currentTrack()?.isPodcast);
   const speeds = [0.75, 1, 1.25, 1.5, 2];
   els.audioEqPopover.innerHTML = `
     <div class="sleep-pop-head">
@@ -1123,12 +1248,16 @@ function renderAudioEqPopover() {
       <span class="badge ${Math.abs(rate - 1) >= 0.01 ? 'badge-accent' : ''}">${rate.toFixed(rate % 1 === 0 ? 1 : 2).replace(/0$/, '')}x</span>
     </div>
     <div class="eq-section">
-      <div class="eq-section-label">播放倍速</div>
+      <div class="eq-section-label">${isPod ? '播客倍速（独立记忆）' : '播放倍速'}</div>
       <div class="speed-pill-row">
         ${speeds.map((s) => `<button type="button" class="sleep-opt-btn ${Math.abs(rate - s) < 0.01 ? 'active' : ''}" data-play-rate="${s}">${s}x</button>`).join('')}
       </div>
     </div>
     ${eq.supported ? `
+      <label class="voice-boost-row" for="voiceBoostToggle">
+        <span>人声增强 (播客)</span>
+        <input type="checkbox" id="voiceBoostToggle" ${voiceBoost ? 'checked' : ''} />
+      </label>
       <div class="eq-section">
         <div class="eq-section-head">
           <span class="eq-section-label">5 段均衡器 (桌面端)</span>
@@ -1155,9 +1284,14 @@ function renderAudioEqPopover() {
   els.audioEqPopover.querySelectorAll('[data-play-rate]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const r = player.setPlaybackRate(Number(btn.dataset.playRate));
-      showToast(`播放倍速已设为 ${r}x`);
+      showToast(`${isPod ? '播客' : '播放'}倍速已设为 ${r}x`);
       renderAudioEqPopover();
     });
+  });
+  $('voiceBoostToggle')?.addEventListener('change', (e) => {
+    const enabled = player.setVoiceBoost(e.target.checked);
+    showToast(enabled ? '已开启人声增强 (播客)' : '已关闭人声增强');
+    syncAudioEqUI();
   });
   $('eqResetFlatBtn')?.addEventListener('click', () => {
     player.setEQ('flat');
@@ -2070,6 +2204,7 @@ async function triggerTrackDownload(track) {
 }
 
 function renderNowPlaying() {
+  _podcastNowCtrl = null;
   const cur = player.currentTrack();
   if (!cur) {
     els.drawerNow.innerHTML = `
@@ -2083,6 +2218,31 @@ function renderNowPlaying() {
       const list = state.tracksCache && state.tracksCache.length ? state.tracksCache : [];
       if (list.length) player.playQueue(list, 0); else navigate('tracks');
     });
+    return;
+  }
+  if (cur.isPodcast) {
+    const panel = renderPodcastInfoPanel(cur, {
+      onSeek: (sec) => player.seekSeconds(sec),
+      formatTime,
+    });
+    els.drawerNow.innerHTML = `
+      <div class="now-cover-wrap" id="nowCoverOpenShow" title="查看播客节目">
+        <img class="now-cover" src="${escapeHtml(cur.cover || '/icons/icon.svg')}" alt="" />
+      </div>
+      <div class="now-header-row">
+        <div style="min-width:0">
+          <h3 class="now-title">${escapeHtml(cur.title)}</h3>
+          <p class="now-sub">${cur.podcastId ? `<button class="meta-link" id="nowJumpPodcastBtn" type="button">${escapeHtml(cur.album || cur.artist || '播客')}</button>` : escapeHtml(cur.album || cur.artist || '播客')}</p>
+        </div>
+      </div>
+      <div id="nowPodcastInfoHost">${panel.html}</div>
+    `;
+    if (cur.podcastId) {
+      $('nowCoverOpenShow')?.addEventListener('click', () => navigate('podcast', { id: cur.podcastId }));
+      $('nowJumpPodcastBtn')?.addEventListener('click', () => navigate('podcast', { id: cur.podcastId }));
+    }
+    _podcastNowCtrl = panel.bind($('nowPodcastInfoHost'));
+    _podcastNowCtrl?.updateTime?.(player.audio.currentTime || 0);
     return;
   }
   const isStarred = state.starredIds.has(cur.id);
@@ -2462,6 +2622,13 @@ async function loadLyrics(trackId, scrape = false, trackObj = null, { force = fa
   const seq = ++state.lyricsSeq;
   state.activeLyricIdx = -1;
   const tr = trackObj || player.currentTrack();
+  if (tr?.isPodcast) {
+    state.lyrics = { synced: false, raw: '', lines: [], source: '' };
+    state.lyricsModel = { entries: [], hasTranslations: false, hasKaraoke: false };
+    renderLyrics();
+    if (state.stageOpen) renderStageLyrics();
+    return;
+  }
   const isLx = tr?.sourceType === 'lx';
   try {
     let res;
@@ -2550,9 +2717,21 @@ function bindManualScrollGuard(scrollEl, target) {
 }
 
 function renderLyrics() {
+  _podcastLyricsCtrl = null;
   const { synced, raw, source } = state.lyrics;
   const entries = state.lyricsModel.entries || [];
   const cur = player.currentTrack();
+
+  if (cur?.isPodcast) {
+    const panel = renderPodcastInfoPanel(cur, {
+      onSeek: (sec) => player.seekSeconds(sec),
+      formatTime,
+    });
+    els.drawerLyrics.innerHTML = `<div class="drawer-lyrics-wrap">${panel.html}</div>`;
+    _podcastLyricsCtrl = panel.bind(els.drawerLyrics);
+    _podcastLyricsCtrl?.updateTime?.(player.audio.currentTime || 0);
+    return;
+  }
 
   const sourceHint = source === 'local' ? '本地 LRC' : source === 'webdav' ? 'WebDAV LRC' : source === 'embedded' ? '内嵌歌词' : source === 'custom' ? '自定义' : source === 'lrclib' || source === 'cache' ? '在线匹配' : '';
   const curOffsetMs = getLyricsOffsetMs(cur?.id);
@@ -3359,6 +3538,7 @@ async function renderCmdPalette(rawQuery) {
     { kind: 'action', title: '前往艺人', sub: '页面跳转 · artists', run: () => navigate('artists') },
     { kind: 'action', title: '前往歌曲', sub: '页面跳转 · tracks', run: () => navigate('tracks') },
     { kind: 'action', title: '前往歌单', sub: '页面跳转 · playlists', run: () => navigate('playlists') },
+    { kind: 'action', title: '前往播客', sub: '订阅、收听与管理播客 · podcasts', run: () => navigate('podcasts') },
     { kind: 'action', title: '前往听歌统计', sub: '页面跳转 · stats', run: () => navigate('stats') },
     { kind: 'action', title: '前往离线曲库', sub: '页面跳转 · offline', run: () => navigate('offline') },
     { kind: 'action', title: '前往搜索与浏览', sub: '快捷键 /', run: () => navigate('search', { q: '' }) },
@@ -3712,7 +3892,7 @@ function parseRouteHash() {
   if (view === 'smart') view = 'smart-playlist';
   const validViews = new Set([
     'home', 'albums', 'album', 'artists', 'artist', 'tracks', 'stats', 'offline',
-    'playlists', 'playlist', 'smart-playlist', 'search', 'settings',
+    'playlists', 'playlist', 'smart-playlist', 'podcasts', 'podcast', 'search', 'settings',
   ]);
   if (!validViews.has(view)) return { view: 'home', params: {} };
   const params = {};
@@ -3792,12 +3972,13 @@ async function navigate(view, params = {}, opts = {}) {
     tracksScrollObserver = null;
   }
   document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view], .nav-label-btn[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === view);
+    const isMatch = btn.dataset.view === view || (view === 'podcast' && btn.dataset.view === 'podcasts');
+    btn.classList.toggle('active', isMatch);
   });
   renderSidebarPlaylistsDOM();
 
   if (!opts.silent && view !== 'settings') {
-    const skKind = ['album', 'artist', 'playlist', 'smart-playlist'].includes(view)
+    const skKind = ['album', 'artist', 'playlist', 'smart-playlist', 'podcast'].includes(view)
       ? 'detail'
       : ['tracks', 'search'].includes(view)
         ? 'table'
@@ -3820,6 +4001,8 @@ async function navigate(view, params = {}, opts = {}) {
     else if (view === 'playlists') await renderPlaylistsView();
     else if (view === 'playlist') await renderPlaylistDetail(params.id);
     else if (view === 'smart-playlist') await renderSmartPlaylistDetail(params.id);
+    else if (view === 'podcasts') await renderPodcastsHome(podcastHelpers());
+    else if (view === 'podcast') await renderPodcastShowDetail(params.id, podcastHelpers());
     else if (view === 'settings') await renderSettings();
     else if (view === 'search') await renderSearch(params.q !== undefined ? params.q : state.search, opts);
     if (view !== 'offline' && state.isOffline && navigator.onLine !== false) {
@@ -5484,6 +5667,10 @@ async function renderSearch(q, opts = {}) {
           <div class="replace-quality-row" role="group" aria-label="替换目标音质">
             <span class="replace-quality-label">替换音质</span>
             ${pillsHtml}
+            <label class="replace-keep-cover-opt" style="display:inline-flex;align-items:center;gap:5px;margin-left:10px;font-size:12px;cursor:pointer;user-select:none">
+              <input type="checkbox" id="replaceKeepCoverCheck" ${replaceTarget.hasCover ? 'checked' : ''} />
+              <span>保留原封面</span>
+            </label>
           </div>
         </div>
         <div class="playlist-backfill-actions">
@@ -5955,6 +6142,8 @@ async function renderSearch(q, opts = {}) {
           const prevLabel = btn ? btn.textContent : '';
           if (btn) { btn.disabled = true; btn.textContent = '替换中…'; }
           try {
+            const keepCoverEl = $('replaceKeepCoverCheck');
+            const keepCover = keepCoverEl ? Boolean(keepCoverEl.checked) : Boolean(target.hasCover);
             const saved = await api.lxSaveToLibrary({
               token: hit.token,
               streamToken: r?.streamToken || '',
@@ -5967,6 +6156,7 @@ async function renderSearch(q, opts = {}) {
               album: target.album || hit.albumName || '',
               duration: parseLxIntervalSec(hit.interval),
               cover: hit.cover || '',
+              keepCover,
               saveLyrics: true,
             });
             if (saved?.track) {
@@ -7153,7 +7343,10 @@ function openEditTrackModal(track) {
         </div>
       </div>
       <div class="field" style="margin-bottom:12px">
-        <label>替换封面图片（可选，JPEG / PNG / WebP，最大 8MB）</label>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+          <label style="margin:0">替换封面图片（可选，JPEG / PNG / WebP，最大 8MB）</label>
+          <button type="button" class="btn btn-secondary btn-sm" id="editTrackCoverPickerBtn">在线搜封面</button>
+        </div>
         <input type="file" id="editTrackCoverFile" accept="image/jpeg,image/png,image/webp" />
       </div>
       <div class="modal-actions" style="flex-wrap:wrap">
@@ -7164,6 +7357,14 @@ function openEditTrackModal(track) {
     </form>
   `);
   $('modalCancelBtn')?.addEventListener('click', closeModal);
+  $('editTrackCoverPickerBtn')?.addEventListener('click', () => {
+    openCoverPickerModal(track, {
+      openModal,
+      closeModal,
+      toast: showToast,
+      onUpdated: (res) => refreshTrackCoverInUI(track.id, res),
+    });
+  });
   $('editTrackEnrichBtn')?.addEventListener('click', async () => {
     const btn = $('editTrackEnrichBtn');
     const form = $('editTrackForm');
@@ -7483,6 +7684,7 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
     <button class="context-menu-item" data-cm="download" type="button">${icon('download', 14)} ${track.sourceType === 'lx' ? `下载在线音频（${escapeHtml(shortUnifiedQuality(player.downloadQuality))}）` : '下载原文件'}</button>` : ''}
     ${canManageTrack ? `<div class="context-menu-sep"></div>
     <button class="context-menu-item" data-cm="replace-source" type="button">${icon('search', 14)} 更换音源（替换文件）</button>
+    <button class="context-menu-item" data-cm="pick-cover" type="button">${icon('album', 14)} 在线换封面…</button>
     <button class="context-menu-item" data-cm="edit-track" type="button">${icon('edit', 14)} 编辑曲目信息…</button>
     <button class="context-menu-item danger" data-cm="delete-track" type="button">${icon('trash', 14)} 删除曲目…</button>` : ''}
     ${opts.playlistId ? `<div class="context-menu-sep"></div><button class="context-menu-item danger" data-cm="remove-pl" type="button">${icon('minus', 14)} 移出当前歌单</button>` : ''}
@@ -7534,6 +7736,13 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
           navigate('artist', { id: track.artistId });
         } else if (action === 'add-pl') {
           openAddToPlaylistModal(track.id, track);
+        } else if (action === 'use-cover-only') {
+          const target = state.replaceTarget?.track;
+          if (target && hit.cover) {
+            await api.setTrackCoverUrl(target.id, { url: hit.cover, applyToAlbum: false });
+            refreshTrackCoverInUI(target.id);
+            showToast(`已为「${target.title}」更换封面`, 'success');
+          }
         } else if (action === 'star') {
           await toggleStarTrack(track.id, track);
         } else if (action === 'cache') {
@@ -7552,6 +7761,13 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
           triggerTrackDownload(track);
         } else if (action === 'replace-source') {
           enterReplaceTrackSourceMode(track);
+        } else if (action === 'pick-cover') {
+          openCoverPickerModal(track, {
+            openModal,
+            closeModal,
+            toast: showToast,
+            onUpdated: (res) => refreshTrackCoverInUI(track.id, res),
+          });
         } else if (action === 'edit-track') {
           openEditTrackModal(track);
         } else if (action === 'delete-track') {
@@ -7573,9 +7789,12 @@ function openLxContextMenu(hit, event, helpers = {}) {
   if (!els.contextMenu || !hit) return;
   const trackId = `lx:${hit.token}`;
   const isStarred = isTrackStarredByIdOrMeta(trackId, hit);
+  const canUseCoverOnly = Boolean(state.replaceTarget?.track && hit.cover);
   els.contextMenu.innerHTML = `
     <button class="context-menu-item" data-lx-cm="play-next" type="button">${icon('playNext', 14)} 下一首播放</button>
     <button class="context-menu-item" data-lx-cm="add-queue" type="button">${icon('queue', 14)} 加入待播队列</button>
+    ${canUseCoverOnly ? `<div class="context-menu-sep"></div>
+    <button class="context-menu-item" data-lx-cm="use-cover-only" type="button">${icon('album', 14)} 仅采用此封面</button>` : ''}
     <div class="context-menu-sep"></div>
     <button class="context-menu-item" data-lx-cm="star" type="button">${icon(isStarred ? 'heartFill' : 'heart', 14)} ${isStarred ? '取消收藏' : '收藏歌曲'}</button>
     <button class="context-menu-item" data-lx-cm="add-pl" type="button">${icon('plus', 14)} 添加到播放列表…</button>
@@ -7607,6 +7826,13 @@ function openLxContextMenu(hit, event, helpers = {}) {
           const tr = lxHitToTrack(hit, r);
           player.addToQueue(tr);
           showToast(`已将「${tr.title}」加入待播队列`, 'success');
+        } else if (action === 'use-cover-only') {
+          const target = state.replaceTarget?.track;
+          if (target && hit.cover) {
+            await api.setTrackCoverUrl(target.id, { url: hit.cover, applyToAlbum: false });
+            refreshTrackCoverInUI(target.id);
+            showToast(`已为「${target.title}」更换封面`, 'success');
+          }
         } else if (action === 'star') {
           const tr = lxHitToTrack(hit);
           await toggleStarTrack(tr.id, tr);
@@ -8449,7 +8675,10 @@ function bindEvents() {
 
   els.playPauseBtn.addEventListener('click', () => player.togglePlay());
   els.prevBtn.addEventListener('click', () => player.prev());
+  els.skipBack15Btn?.addEventListener('click', () => player.skipBy(-15));
+  els.skipFwd30Btn?.addEventListener('click', () => player.skipBy(30));
   els.nextBtn.addEventListener('click', () => player.next());
+  syncPodcastControls();
   els.shuffleBtn.addEventListener('click', () => {
     const on = player.toggleShuffle();
     els.shuffleBtn.classList.toggle('active', on);

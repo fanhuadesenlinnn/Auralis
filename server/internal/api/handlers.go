@@ -38,6 +38,7 @@ import (
 	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/metadata"
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/podcast"
 	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
 	"openmusic/server/internal/transcode"
@@ -79,6 +80,7 @@ type Server struct {
 	Enricher       *metadata.Enricher
 	Hub            *connect.Hub
 	LX             *lxsource.Manager
+	Podcasts       *podcast.Manager
 	Sessions       *auth.SessionManager
 	TranscodeCache *transcode.Cache
 	dlMgr          *downloadManager
@@ -123,6 +125,10 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		coverNeg:       make(map[string]time.Time),
 	}
 	s.dlMgr = newDownloadManager(s)
+	s.Podcasts = podcast.NewManager(cfg.DataDir, s.overseasHTTPClient)
+	if s.Podcasts != nil {
+		s.Podcasts.StartAutoRefresh(2 * time.Hour)
+	}
 	s.applyOutboundProxyToClients()
 	return s
 }
@@ -131,6 +137,9 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 func (s *Server) Close() {
 	if s.dlMgr != nil {
 		s.dlMgr.Close()
+	}
+	if s.Podcasts != nil {
+		_ = s.Podcasts.Close()
 	}
 }
 
@@ -453,6 +462,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/connect/devices", s.protect(s.handleConnectDevices))
 	mux.HandleFunc("/api/ws/connect", s.protect(s.handleConnectWS))
 	mux.HandleFunc("/api/lx/", s.protect(s.handleLX))
+	s.registerPodcastRoutes(mux)
 }
 
 var (
@@ -2138,6 +2148,16 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 		}
 		s.invalidateCoverCache(id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "cover-candidates" {
+		s.handleTrackCoverCandidates(w, r, id)
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "cover-url" {
+		s.handleTrackCoverURL(w, r, id)
 		return
 	}
 

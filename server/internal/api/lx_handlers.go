@@ -328,6 +328,7 @@ type saveToLibraryParams struct {
 	ReplaceTrackID        string `json:"replaceTrackId,omitempty"`
 	ReplacePlaylistID     string `json:"replacePlaylistId,omitempty"`
 	AllowShortClip        bool   `json:"allowShortClip,omitempty"`
+	KeepCover             bool   `json:"keepCover,omitempty"`
 }
 
 // detectTrialClip checks whether a downloaded audio file is likely a VIP 30s-60s
@@ -345,9 +346,17 @@ func detectTrialClip(actualDur, expectedDur int, bytesWritten int64) (bool, stri
 	return false, ""
 }
 
-func (s *Server) cleanupReplacedTrack(ctx context.Context, oldTrack, newTrack model.Track) {
+func (s *Server) cleanupReplacedTrack(ctx context.Context, oldTrack, newTrack model.Track, keepCover bool) {
 	if oldTrack.ID == "" {
 		return
+	}
+	// Preserve custom cover artwork across audio replacements when requested,
+	// or automatically when the old track had a custom cover override and the new audio has no cover.
+	customDir := filepath.Clean(filepath.Join(s.Cfg.DataDir, "custom_covers")) + string(os.PathSeparator)
+	oldHasCustomCover := oldTrack.CoverPath != "" && strings.HasPrefix(filepath.Clean(oldTrack.CoverPath), customDir)
+	shouldKeepCover := keepCover || (oldHasCustomCover && !newTrack.HasCover)
+	if shouldKeepCover && newTrack.ID != "" {
+		s.carryOverTrackCover(oldTrack, newTrack)
 	}
 	if oldTrack.Location != "" && oldTrack.Location != newTrack.Location {
 		if oldTrack.SourceType == model.SourceWebDAV {
@@ -363,6 +372,64 @@ func (s *Server) cleanupReplacedTrack(ctx context.Context, oldTrack, newTrack mo
 	}
 	s.invalidateCoverCache(oldTrack.ID)
 	s.invalidateCoverCache(newTrack.ID)
+}
+
+func (s *Server) carryOverTrackCover(oldTrack, newTrack model.Track) {
+	srcPath := strings.TrimSpace(oldTrack.CoverPath)
+	if srcPath == "" {
+		if cached, ok := s.findCachedCoverFile(oldTrack.ID); ok {
+			srcPath = cached
+		}
+	}
+	if srcPath == "" {
+		return
+	}
+	// Remote WebDAV cover path: carry over directly as override.
+	if strings.HasPrefix(srcPath, "http://") || strings.HasPrefix(srcPath, "https://") {
+		p := srcPath
+		_, _ = s.Store.SaveTrackOverride(model.TrackOverride{
+			TrackID:   newTrack.ID,
+			CoverPath: &p,
+		})
+		return
+	}
+	// Local cover file: copy into custom_covers/<safeNewID>.<ext> so it survives old track cleanup.
+	data, err := os.ReadFile(srcPath)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	ext, ok := detectCoverImageExt(data)
+	if !ok {
+		ext = strings.ToLower(filepath.Ext(srcPath))
+		if ext != ".jpg" && ext != ".png" && ext != ".webp" {
+			ext = ".jpg"
+		}
+	}
+	finalPath, err := s.saveCustomCoverFile(newTrack.ID, data, ext)
+	if err != nil {
+		return
+	}
+	_, _ = s.Store.SaveTrackOverride(model.TrackOverride{
+		TrackID:   newTrack.ID,
+		CoverPath: &finalPath,
+	})
+}
+
+func (s *Server) tryAutoFetchITunesCover(ctx context.Context, tr model.Track) bool {
+	if strings.TrimSpace(tr.Title) == "" {
+		return false
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	matches, err := s.getEnricher().Lookup(lookupCtx, tr.Title, tr.Artist)
+	if err != nil || len(matches) == 0 {
+		return false
+	}
+	best := matches[0]
+	if best.Confidence < 0.72 || strings.TrimSpace(best.CoverURL) == "" {
+		return false
+	}
+	return s.cacheExternalTrackCover(lookupCtx, tr.ID, best.CoverURL)
 }
 
 type saveToLibraryResult struct {
@@ -811,6 +878,11 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 				tr.HasCover = true
 			}
 		}
+		if !tr.HasCover && strings.TrimSpace(body.Cover) == "" {
+			if s.tryAutoFetchITunesCover(ctx, tr) {
+				tr.HasCover = true
+			}
+		}
 
 		if err := s.Store.UpsertTrack(tr); err != nil {
 			return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("写入曲库索引失败: %w", err)
@@ -818,7 +890,10 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		if hasReplace {
 			_ = s.Store.RebindTrackReferences(oldTrackID, oldCanonKey, tr)
 			if hasOldLibraryTrack {
-				s.cleanupReplacedTrack(ctx, oldTrack, tr)
+				s.cleanupReplacedTrack(ctx, oldTrack, tr, body.KeepCover)
+				if updated, err := s.Store.GetTrack(tr.ID); err == nil {
+					tr = updated
+				}
 			}
 		}
 		return saveToLibraryResult{
@@ -966,6 +1041,11 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 			tr.HasCover = true
 		}
 	}
+	if !tr.HasCover && strings.TrimSpace(body.Cover) == "" {
+		if s.tryAutoFetchITunesCover(ctx, tr) {
+			tr.HasCover = true
+		}
+	}
 
 	if err := s.Store.UpsertTrack(tr); err != nil {
 		return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("写入曲库索引失败: %w", err)
@@ -973,7 +1053,10 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	if hasReplace {
 		_ = s.Store.RebindTrackReferences(oldTrackID, oldCanonKey, tr)
 		if hasOldLibraryTrack {
-			s.cleanupReplacedTrack(ctx, oldTrack, tr)
+			s.cleanupReplacedTrack(ctx, oldTrack, tr, body.KeepCover)
+			if updated, err := s.Store.GetTrack(tr.ID); err == nil {
+				tr = updated
+			}
 		}
 	}
 	relPath, _ := filepath.Rel(absRoot, absFinal)
@@ -1048,7 +1131,7 @@ func (s *Server) cacheExternalTrackCover(ctx context.Context, trackID, coverURL 
 	if trackID == "" || coverURL == "" {
 		return false
 	}
-	if err := lxsource.ValidateExternalAudioURL(coverURL); err != nil {
+	if err := validateExternalCoverURL(coverURL); err != nil {
 		return false
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -1058,7 +1141,7 @@ func (s *Server) cacheExternalTrackCover(ctx context.Context, trackID, coverURL 
 		return false
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis cover fetcher)")
-	resp, err := lxStreamHTTPClient.Do(req)
+	resp, err := s.coverHTTPClient(coverURL, 8*time.Second).Do(req)
 	if err != nil {
 		return false
 	}

@@ -259,4 +259,51 @@ export const api = {
   },
   lxResolve: (token, quality) => request('/api/lx/resolve', { method: 'POST', body: JSON.stringify({ token, quality }) }),
   lxSaveToLibrary: (payload) => request('/api/lx/save-to-library', { method: 'POST', body: JSON.stringify(payload) }),
+
+  // ── Cover Decoupling ────────────────────────────────────────────────────
+  trackCoverCandidates: (id, payload = {}) =>
+    request('/api/tracks/' + encodeURIComponent(id) + '/cover-candidates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  setTrackCoverUrl: (id, payload = {}) =>
+    request('/api/tracks/' + encodeURIComponent(id) + '/cover-url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // ── Podcasts ────────────────────────────────────────────────────────────
+  podcastSearch: (q) => request('/api/podcasts/search?q=' + encodeURIComponent(q)),
+  podcasts: () => request('/api/podcasts'),
+  subscribePodcast: (feedUrl) =>
+    request('/api/podcasts', { method: 'POST', body: JSON.stringify({ feedUrl }) }),
+  refreshAllPodcasts: () => request('/api/podcasts/refresh', { method: 'POST' }),
+  importPodcastOpml: (content) =>
+    request('/api/podcasts/opml/import', { method: 'POST', body: JSON.stringify({ content }) }),
+  exportPodcastOpmlUrl: () => '/api/podcasts/opml/export',
+  podcastLatestEpisodes: (filter = 'all', limit = 60) =>
+    request('/api/podcasts/episodes/latest?filter=' + encodeURIComponent(filter) + '&limit=' + limit),
+  podcastDetail: (id) => request('/api/podcasts/' + encodeURIComponent(id)),
+  updatePodcast: (id, payload) =>
+    request('/api/podcasts/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deletePodcast: (id) =>
+    request('/api/podcasts/' + encodeURIComponent(id), { method: 'DELETE' }),
+  refreshPodcast: (id) =>
+    request('/api/podcasts/' + encodeURIComponent(id) + '/refresh', { method: 'POST' }),
+  podcastEpisode: (id) => request('/api/podcasts/episodes/' + encodeURIComponent(id)),
+  saveEpisodeProgress: (id, payload) =>
+    request('/api/podcasts/episodes/' + encodeURIComponent(id) + '/progress', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  podcastEpisodeStreamUrl: (id) => '/api/podcasts/episodes/' + encodeURIComponent(id) + '/stream',
+  downloadPodcastEpisode: (id) =>
+    request('/api/podcasts/episodes/' + encodeURIComponent(id) + '/download', { method: 'POST' }),
+  deletePodcastEpisodeDownload: (id) =>
+    request('/api/podcasts/episodes/' + encodeURIComponent(id) + '/download', { method: 'DELETE' }),
+  podcastEpisodeTranscript: (id) =>
+    request('/api/podcasts/episodes/' + encodeURIComponent(id) + '/transcript'),
 };

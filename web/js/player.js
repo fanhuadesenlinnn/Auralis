@@ -61,11 +61,18 @@ export class Player {
     this.volume = Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1 ? savedVol : 0.85;
     this.muted = localStorage.getItem('openmusic_muted') === 'true';
 
-    // Playback speed (0.75x - 2.0x)
-    const savedRate = Number(localStorage.getItem('openmusic_playback_rate'));
-    this.playbackRate = Number.isFinite(savedRate) && savedRate >= 0.75 && savedRate <= 2.0
-      ? Math.round(savedRate * 100) / 100
-      : 1;
+    // Separate playback speed memory: music (default 1.0x) vs podcasts (default 1.25x)
+    const parseSavedRate = (raw, fallback) => {
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0.75 && n <= 2.5
+        ? Math.round(n * 100) / 100
+        : fallback;
+    };
+    const rawMusicRate = localStorage.getItem('openmusic_speed') ?? localStorage.getItem('openmusic_playback_rate');
+    this.musicPlaybackRate = parseSavedRate(rawMusicRate, 1.0);
+    this.podcastPlaybackRate = parseSavedRate(localStorage.getItem('openmusic_podcast_speed'), 1.25);
+    this.playbackRate = this.musicPlaybackRate;
+    this.voiceBoost = localStorage.getItem('openmusic_voice_boost') === 'true';
 
     // Auto-continue / Radio when queue ends
     this.autoContinue = localStorage.getItem('openmusic_auto_continue') !== 'false';
@@ -111,10 +118,12 @@ export class Player {
     this._lxRefreshAttemptedFor = null;
     this._lxRefreshing = false;
 
-    // Desktop-only Web Audio API graph: ReplayGain + 5-band EQ + Limiter
+    // Desktop-only Web Audio API graph: ReplayGain + 5-band EQ + Voice Boost + Limiter
     this.audioCtx = null;
     this.gainNodes = [null, null];
     this.eqFilters = [];
+    this.voiceBoostLowCut = null;
+    this.voiceBoostPresence = null;
     this.limiterNode = null;
     this.isMobile = this.detectMobileBrowser();
     this._loadSavedEQ();
@@ -496,13 +505,33 @@ export class Player {
     return this.playbackRate;
   }
 
+  _applyTrackPlaybackRate(track) {
+    const nextRate = track?.isPodcast ? this.podcastPlaybackRate : this.musicPlaybackRate;
+    const changed = Math.abs(this.playbackRate - nextRate) >= 0.005;
+    this.playbackRate = nextRate;
+    this.decks.forEach((el) => {
+      el.playbackRate = nextRate;
+    });
+    if (changed) {
+      this.cb.onPlaybackRateChange?.(nextRate);
+    }
+    return nextRate;
+  }
+
   setPlaybackRate(rate) {
     const parsed = Number(rate);
     const clamped = Number.isFinite(parsed)
-      ? Math.max(0.75, Math.min(2.0, Math.round(parsed * 100) / 100))
+      ? Math.max(0.75, Math.min(2.5, Math.round(parsed * 100) / 100))
       : 1;
     this.playbackRate = clamped;
-    localStorage.setItem('openmusic_playback_rate', String(clamped));
+    if (this.currentTrack()?.isPodcast) {
+      this.podcastPlaybackRate = clamped;
+      localStorage.setItem('openmusic_podcast_speed', String(clamped));
+    } else {
+      this.musicPlaybackRate = clamped;
+      localStorage.setItem('openmusic_speed', String(clamped));
+      localStorage.setItem('openmusic_playback_rate', String(clamped));
+    }
     this.decks.forEach((el) => {
       el.playbackRate = clamped;
     });
@@ -545,8 +574,44 @@ export class Player {
       gains: [...this.eqGains],
       bands: [...EQ_BANDS],
       presets: EQ_PRESETS,
+      voiceBoost: Boolean(this.voiceBoost),
       supported: !this.isMobile,
     };
+  }
+
+  getVoiceBoost() {
+    return Boolean(this.voiceBoost);
+  }
+
+  setVoiceBoost(enabled) {
+    this.voiceBoost = Boolean(enabled);
+    localStorage.setItem('openmusic_voice_boost', String(this.voiceBoost));
+    if (!this.isMobile && this.voiceBoost) {
+      this.ensureAudioGraph(this.currentTrack(), true);
+    }
+    this.applyVoiceBoost();
+    this.cb.onEQChange?.(this.getEQ());
+    return this.voiceBoost;
+  }
+
+  applyVoiceBoost() {
+    if (this.voiceBoostLowCut) {
+      this.voiceBoostLowCut.gain.value = this.voiceBoost ? -3.0 : 0.0;
+    }
+    if (this.voiceBoostPresence) {
+      this.voiceBoostPresence.gain.value = this.voiceBoost ? 3.5 : 0.0;
+    }
+    if (this.limiterNode) {
+      if (this.voiceBoost) {
+        this.limiterNode.threshold.value = -10.0;
+        this.limiterNode.knee.value = 12.0;
+        this.limiterNode.ratio.value = 4.0;
+      } else {
+        this.limiterNode.threshold.value = -1.0;
+        this.limiterNode.knee.value = 0.0;
+        this.limiterNode.ratio.value = 12.0;
+      }
+    }
   }
 
   setEQ(gainsOrPreset) {
@@ -596,7 +661,7 @@ export class Player {
     if (this.isMobile || this.audioCtx || typeof AudioContext === 'undefined') return;
     if (track && track.sourceType === 'lx') return;
 
-    const needsEQ = forceForEQ || this._hasActiveEQ();
+    const needsEQ = forceForEQ || this._hasActiveEQ() || this.voiceBoost;
     const hasRg = Boolean(
       track &&
       this.replayGainMode !== 'off' &&
@@ -627,18 +692,34 @@ export class Player {
         filters[i].connect(filters[i + 1]);
       }
 
-      // Soft brickwall limiter prevents clipping when EQ boost + ReplayGain stack
+      // Dedicated podcast Voice Boost filters: -3dB @ 60Hz, +3.5dB @ 1kHz-3kHz (2kHz peaking)
+      const voiceLowCut = ctx.createBiquadFilter();
+      voiceLowCut.type = 'lowshelf';
+      voiceLowCut.frequency.value = 60;
+      voiceLowCut.gain.value = this.voiceBoost ? -3.0 : 0.0;
+
+      const voicePresence = ctx.createBiquadFilter();
+      voicePresence.type = 'peaking';
+      voicePresence.frequency.value = 2000;
+      voicePresence.Q.value = 0.8;
+      voicePresence.gain.value = this.voiceBoost ? 3.5 : 0.0;
+
+      // Soft brickwall limiter (or light compression when Voice Boost is active)
       const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -1.0;
-      limiter.knee.value = 0.0;
-      limiter.ratio.value = 12.0;
+      limiter.threshold.value = this.voiceBoost ? -10.0 : -1.0;
+      limiter.knee.value = this.voiceBoost ? 12.0 : 0.0;
+      limiter.ratio.value = this.voiceBoost ? 4.0 : 12.0;
       limiter.attack.value = 0.003;
       limiter.release.value = 0.15;
 
-      filters[filters.length - 1].connect(limiter);
+      filters[filters.length - 1].connect(voiceLowCut);
+      voiceLowCut.connect(voicePresence);
+      voicePresence.connect(limiter);
       limiter.connect(ctx.destination);
 
       this.eqFilters = filters;
+      this.voiceBoostLowCut = voiceLowCut;
+      this.voiceBoostPresence = voicePresence;
       this.limiterNode = limiter;
 
       this.decks.forEach((el, idx) => {
@@ -652,6 +733,8 @@ export class Player {
     } catch {
       this.audioCtx = null;
       this.eqFilters = [];
+      this.voiceBoostLowCut = null;
+      this.voiceBoostPresence = null;
       this.limiterNode = null;
       this.gainNodes = [null, null];
     }
@@ -895,6 +978,7 @@ export class Player {
       return;
     }
     this.audio.preload = 'auto';
+    this._applyTrackPlaybackRate(track);
     this.setDeckUrl(this.activeDeckIdx, url);
     this.audio.volume = this.muted ? 0 : this.volume;
     this.audio.playbackRate = this.playbackRate;
@@ -961,6 +1045,7 @@ export class Player {
     this._restoringSession = false;
     const startPos = Number(opts?.startPositionSec);
     this._pendingRestorePos = Number.isFinite(startPos) && startPos > 0.5 ? startPos : 0;
+    this._applyTrackPlaybackRate(track);
     this.ensureAudioGraph(track);
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
@@ -1047,7 +1132,7 @@ export class Player {
     }
 
     // Scrobble once after 30s or 50% of REAL elapsed playback (seeking to 0:31 will not falsely scrobble)
-    if (this.scrobbledTrackId !== track.id && Number.isFinite(dur) && dur > 5) {
+    if (!track.isPodcast && this.scrobbledTrackId !== track.id && Number.isFinite(dur) && dur > 5) {
       if (this._playedSec >= 30 || this._playedSec >= dur * 0.5) {
         this.scrobbledTrackId = track.id;
         api.scrobble(track.id, {
@@ -1117,6 +1202,7 @@ export class Player {
     this.audio = incoming;
     this.preloadedTrackId = null;
     this._resetTrackPlayCounters();
+    this._applyTrackPlaybackRate(nextTrack);
 
     incoming.volume = 0;
     incoming.playbackRate = this.playbackRate;
@@ -1189,6 +1275,18 @@ export class Player {
     this._pendingRestorePos = 0;
     if (!Number.isFinite(this.audio.duration)) return;
     this.audio.currentTime = Math.max(0, Math.min(this.audio.duration, sec));
+  }
+
+  skipBy(deltaSec) {
+    const delta = Number(deltaSec) || 0;
+    if (!delta) return;
+    this._pendingRestorePos = 0;
+    const cur = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : 0;
+    const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0 ? this.audio.duration : Infinity;
+    const target = Math.max(0, Math.min(dur, cur + delta));
+    this.audio.currentTime = target;
+    this.cb.onTimeUpdate?.(target, this.audio.duration);
+    this.updatePositionState(this.audio, true);
   }
 
   setVolume(val) {
@@ -1412,6 +1510,7 @@ export class Player {
 
   handleEnded() {
     if (this.crossfading) return;
+    this.cb.onTrackEnded?.(this.currentTrack());
     if (this.sleepAfterTrack) {
       this.cancelSleepTimer();
       this.audio.pause();
