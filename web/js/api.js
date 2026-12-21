@@ -69,6 +69,9 @@ export const api = {
     request('/api/library/enrich-covers', { method: 'POST', body: JSON.stringify(payload) }),
   upgradeLibraryLossless: (payload = {}) =>
     request('/api/library/upgrade-lossless', { method: 'POST', body: JSON.stringify(payload) }),
+  libraryAudit: () => request('/api/library/audit'),
+  repairLibraryAudit: (payload = {}) =>
+    request('/api/library/audit/repair', { method: 'POST', body: JSON.stringify(payload) }),
   clearDownloads: (scope = 'finished') =>
     request(`/api/downloads?scope=${encodeURIComponent(scope)}`, { method: 'DELETE' }),
   networkSettings: () => request('/api/settings/network'),

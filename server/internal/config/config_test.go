@@ -42,7 +42,7 @@ func TestLoadDefaults(t *testing.T) {
 	if !cfg.LyricsScraperEnabled || cfg.LyricsScraperURL != "https://lrclib.net" {
 		t.Errorf("lyrics defaults = %v/%q", cfg.LyricsScraperEnabled, cfg.LyricsScraperURL)
 	}
-	if cfg.Version != "1.3.0" {
+	if cfg.Version != "1.3.1" {
 		t.Errorf("Version = %q", cfg.Version)
 	}
 }

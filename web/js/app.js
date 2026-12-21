@@ -6374,6 +6374,7 @@ async function renderSettings(opts = {}) {
             <button class="btn btn-secondary btn-sm" id="enrichMissingBtn" type="button" title="联网查询 iTunes 补全缺失专辑的曲目">补全缺失专辑</button>
             <button class="btn btn-secondary btn-sm" id="enrichMissingCoversBtn" type="button" title="多源精准识别并补全无封面曲目的高清封面">补全缺失封面</button>
             <button class="btn btn-secondary btn-sm" id="upgradeLibraryLosslessBtn" type="button" title="跨所有已启用的 LX 音源，将非无损曲目尝试升级为真无损（只升不降）">全库升级无损</button>
+            <button class="btn btn-secondary btn-sm" id="openLibraryAuditBtn" type="button" title="检测曲库中疑似 30s/60s 试听、假无损或残缺曲目并支持一键修复">异常曲目检测</button>
             <button class="btn btn-secondary btn-sm" id="openDuplicatesBtn" type="button">重复曲目检测</button>
             <a class="btn btn-secondary btn-sm" id="downloadBackupBtn" href="${api.backupUrl()}" download>${icon('backup', 14)} 下载曲库备份</a>
           </div>
@@ -6921,6 +6922,7 @@ async function renderSettings(opts = {}) {
       if (btn) { btn.disabled = false; btn.textContent = '全库升级无损'; }
     }
   });
+  $('openLibraryAuditBtn')?.addEventListener('click', openLibraryAuditModal);
   $('openDuplicatesBtn')?.addEventListener('click', openDuplicatesModal);
   els.viewContainer.querySelectorAll('[data-scan-src-id]').forEach((btn) => {
     btn.addEventListener('click', () => triggerScan(btn.dataset.scanSrcId));
@@ -7358,6 +7360,86 @@ function closeContextMenu() {
   if (!els.contextMenu) return;
   els.contextMenu.classList.add('hidden');
   els.contextMenu.innerHTML = '';
+}
+
+async function openLibraryAuditModal() {
+  openModal(`
+    <h3 style="margin:0 0 8px">异常曲目检测</h3>
+    <p class="panel-desc" style="margin:0 0 12px">自动扫描疑似 30s/60s 试听片段、伪装扩展名假无损或无法解析时长的异常文件，支持一键原位重下修复。</p>
+    <div id="libraryAuditBody" class="source-meta" style="padding:18px 4px">正在扫描曲库…</div>
+  `);
+  const bodyEl = $('libraryAuditBody');
+  try {
+    const res = await api.libraryAudit();
+    const issues = res?.issues || [];
+    if (!bodyEl) return;
+    if (!issues.length) {
+      bodyEl.innerHTML = `<div style="padding:16px 0;text-align:center;color:var(--text-secondary)">未发现疑似试听、假无损或残缺曲目，曲库状态非常健康。</div>`;
+      return;
+    }
+    const c = res.counts || {};
+    const summaryParts = [];
+    if (c.suspected_trial) summaryParts.push(`疑似试听 ${c.suspected_trial} 首`);
+    if (c.fake_lossless) summaryParts.push(`疑似假无损 ${c.fake_lossless} 首`);
+    if (c.broken) summaryParts.push(`异常文件 ${c.broken} 首`);
+    bodyEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <div style="font-size:13px;color:var(--text-secondary)">共检出 <strong>${issues.length}</strong> 首异常曲目（${summaryParts.join(' · ')}）</div>
+        <button type="button" class="btn btn-primary btn-sm" id="repairAllAuditBtn">一键全部重下修复 (${issues.length})</button>
+      </div>
+      <div style="max-height:52vh;overflow:auto;display:flex;flex-direction:column;gap:8px">
+        ${issues.map((item, idx) => {
+          const tr = item.track || {};
+          const tagText = item.kind === 'suspected_trial' ? '疑似试听' : item.kind === 'fake_lossless' ? '假无损' : '异常';
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border-subtle,rgba(255,255,255,0.08));border-radius:10px">
+            <div style="min-width:0">
+              <div style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(tr.title || '未知曲目')} <span class="track-trial-tag">${tagText}</span></div>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${escapeHtml(tr.artist || '未知艺人')} · ${escapeHtml(item.reason || '')}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button type="button" class="btn btn-secondary btn-sm" data-audit-replace="${idx}">手动替换</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-audit-del="${idx}">删除</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    `;
+    $('repairAllAuditBtn')?.addEventListener('click', async () => {
+      const btn = $('repairAllAuditBtn');
+      if (btn) { btn.disabled = true; btn.textContent = '正在加入队列…'; }
+      try {
+        const rep = await api.repairLibraryAudit({});
+        if (rep?.queued > 0) {
+          showToast(`已将 ${rep.queued} 首异常曲目加入后台自动替换队列`, 'success');
+          refreshDownloadJobs().catch(() => {});
+          closeModal();
+        } else {
+          showToast('相关曲目已在后台队列中', 'info');
+          if (btn) { btn.disabled = false; btn.textContent = `一键全部重下修复 (${issues.length})`; }
+        }
+      } catch (err) {
+        showToast(`启动修复失败: ${err.message}`, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = `一键全部重下修复 (${issues.length})`; }
+      }
+    });
+    bodyEl.querySelectorAll('[data-audit-replace]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tr = issues[Number(btn.dataset.auditReplace)]?.track;
+        if (!tr) return;
+        closeModal();
+        enterReplaceTrackSourceMode(tr);
+      });
+    });
+    bodyEl.querySelectorAll('[data-audit-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tr = issues[Number(btn.dataset.auditDel)]?.track;
+        if (!tr) return;
+        openDeleteTrackModal(tr, { onDeleted: () => openLibraryAuditModal() });
+      });
+    });
+  } catch (err) {
+    if (bodyEl) bodyEl.innerHTML = `<div class="source-meta" style="color:var(--danger)">扫描失败: ${escapeHtml(err.message)}</div>`;
+  }
 }
 
 async function openDuplicatesModal() {

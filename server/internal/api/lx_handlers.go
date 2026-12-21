@@ -419,6 +419,10 @@ func verifyDownloadedAudioForAutoBackfill(meta scanner.AudioMeta, baseName, want
 // trial/preview snippet rather than the full song.
 func detectTrialClip(actualDur, expectedDur int, bytesWritten int64) (bool, string) {
 	if actualDur <= 0 {
+		// Even if duration could not be parsed, a <1MB file for a >=90s track is almost certainly a 30s-60s trial clip.
+		if expectedDur >= 90 && bytesWritten > 0 && bytesWritten < 1024*1024 {
+			return true, fmt.Sprintf("该音源仅返回 %.0f KB 疑似试听片段（完整版约 %d 秒），已自动拦截", float64(bytesWritten)/1024, expectedDur)
+		}
 		return false, ""
 	}
 	if expectedDur >= 90 && actualDur <= 65 && float64(actualDur) < float64(expectedDur)*0.55 {
@@ -798,9 +802,17 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		if copyErr != nil || closeErr != nil || written == 0 {
 			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("下载上游音频失败或文件为空")
 		}
+		// Sniff magic bytes to correct mismatched extensions (e.g. 30s MP3 stream saved as .flac)
+		if actualExt := detectAudioExtFromMagic(tmpPath); actualExt != "" && actualExt != ext {
+			newTmp := strings.TrimSuffix(tmpPath, filepath.Ext(tmpPath)) + actualExt
+			if os.Rename(tmpPath, newTmp) == nil {
+				tmpPath = newTmp
+				ext = actualExt
+			}
+		}
 		// Inspect audio metadata BEFORE uploading so VIP 30s-60s trial clips and bait-and-switch files are rejected early.
 		parsedMeta, hasParsedMeta := scanner.ReadAudioMetadata(tmpPath)
-		if !body.AllowShortClip && hasParsedMeta {
+		if !body.AllowShortClip {
 			if isTrial, reason := detectTrialClip(parsedMeta.Duration, body.Duration, written); isTrial {
 				return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
 			}
@@ -1044,8 +1056,18 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	if copyErr != nil || closeErr != nil || written == 0 {
 		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("写入音频文件失败或文件为空")
 	}
+	if actualExt := detectAudioExtFromMagic(tmpPath); actualExt != "" && actualExt != ext {
+		newTmp := strings.TrimSuffix(tmpPath, filepath.Ext(tmpPath)) + actualExt
+		if os.Rename(tmpPath, newTmp) == nil {
+			tmpPath = newTmp
+			ext = actualExt
+			if nextFinal, fErr := filepath.Abs(filepath.Join(absTargetDir, baseName+ext)); fErr == nil && strings.HasPrefix(nextFinal, absRoot+string(os.PathSeparator)) {
+				absFinal = nextFinal
+			}
+		}
+	}
 	preMeta, hasPreMeta := scanner.ReadAudioMetadata(tmpPath)
-	if !body.AllowShortClip && hasPreMeta {
+	if !body.AllowShortClip {
 		if isTrial, reason := detectTrialClip(preMeta.Duration, body.Duration, written); isTrial {
 			return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
 		}
