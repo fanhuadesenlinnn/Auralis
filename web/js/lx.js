@@ -48,17 +48,18 @@ const SVG_MORE = '<svg class="svg-icon" viewBox="0 0 24 24" width="15" height="1
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 /** Build the compact LX card shown inside Settings > 媒体库与设置. */
-export function buildLxSettingsHtml(st) {
+export function buildLxSettingsHtml(st, extraHtml = '') {
   const scripts = st?.scripts || [];
   const enabled = !!st?.enabled;
   const cards = scripts.map((sc) => {
+    const formatLabel = sc.format === 'musicfree' ? 'MusicFree' : 'LX';
     const caps = (sc.sources || []).map((s) => {
       const acts = (s.actions || []).map((a) => a === 'search' ? '搜索' : a === 'musicUrl' ? '播放' : a).join('/');
       return `<span class="lx-cap" title="${esc(s.name)} · ${acts} · ${esc((s.qualitys || []).join(' / '))}">${esc(s.name)} <small>${esc(acts)}</small></span>`;
     }).join('');
     return `<div class="lx-script-card" data-lx-script="${esc(sc.id)}">
       <div class="lx-script-main">
-        <div class="lx-script-title"><strong>${esc(sc.name)}</strong><span class="lx-version">${esc(sc.version || '—')}</span>${sc.enabled ? '<span class="lx-on">已启用</span>' : '<span class="lx-off">已停用</span>'}</div>
+        <div class="lx-script-title"><strong>${esc(sc.name)}</strong><span class="badge badge-muted" style="font-size:10px;padding:1px 6px;text-transform:none">${formatLabel}</span><span class="lx-version">${esc(sc.version || '—')}</span>${sc.enabled ? '<span class="lx-on">已启用</span>' : '<span class="lx-off">已停用</span>'}</div>
         <div class="lx-script-desc">${esc(sc.description || '')}${sc.author ? ` · ${esc(sc.author)}` : ''}</div>
         <div class="lx-cap-row">${caps || '<span class="lx-cap">无平台声明</span>'}</div>
         <div class="lx-test-result hidden" data-lx-test-result="${esc(sc.id)}"></div>
@@ -75,21 +76,22 @@ export function buildLxSettingsHtml(st) {
   return `<div class="panel-card lx-settings-card" id="lxSettingsCard">
     <div class="lx-settings-head">
       <div>
-        <h3>LX 音乐源 <span class="lx-optional">可选</span></h3>
-        <p class="panel-desc">导入 LX Music 自定义源 JS 脚本，作为可选的在线搜索音源；关闭后不影响本地曲库与现有功能。</p>
+        <h3>在线音源与插件 <span class="lx-optional">可选</span></h3>
+        <p class="panel-desc">支持自动识别 LX（洛雪）与 MusicFree 规范的 .js 音源插件，作为可选的在线搜索音源；关闭后不影响本地曲库与现有功能。</p>
       </div>
-      <label class="lx-switch" title="启用或关闭 LX 在线音源">
+      <label class="lx-switch" title="启用或关闭在线音源插件">
         <input id="lxGlobalToggle" type="checkbox" ${enabled ? 'checked' : ''} />
         <span class="lx-switch-track"></span><span class="lx-switch-label">${enabled ? '已启用' : '未启用'}</span>
       </label>
     </div>
     ${st?.nodeAvailable === false ? '<p class="lx-warning">服务端未检测到 Node.js，LX 脚本宿主机不可用（需要 Node 18+）。</p>' : ''}
-    <div class="lx-script-list">${cards || '<div class="lx-empty">还没有导入 LX 自定义源。请粘贴第三方 LX 自定义源脚本 URL 后点击「导入」。</div>'}</div>
+    <div class="lx-script-list">${cards || '<div class="lx-empty">还没有导入在线音源插件。支持自动识别 LX（洛雪）与 MusicFree 规范的 .js 音源插件，请粘贴脚本 URL 后点击「导入」。</div>'}</div>
     <div class="lx-import-row">
-      <input id="lxImportUrl" type="url" placeholder="粘贴 LX 自定义源脚本 URL，例如 https://…/latest.js" />
+      <input id="lxImportUrl" type="url" placeholder="支持自动识别 LX（洛雪）与 MusicFree 规范的 .js 音源插件 URL" />
       <button class="btn btn-primary btn-sm" id="lxImportBtn" type="button">导入</button>
     </div>
-    <p class="lx-footnote">本软件不内置任何第三方 LX 音源。导入后会自动检测并过滤失效/非音频链接；如某平台无法播放，可尝试其他平台结果或更换音源脚本。</p>
+    <p class="lx-footnote">本软件不内置任何第三方音源插件。导入后会自动检测并过滤失效/非音频链接；如某平台无法播放，可尝试其他平台结果或更换音源脚本。</p>
+    ${extraHtml}
   </div>`;
 }
 

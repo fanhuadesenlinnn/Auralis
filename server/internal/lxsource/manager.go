@@ -46,9 +46,10 @@ type SourceInfo struct {
 	SupportSearchSuggestions bool     `json:"supportSearchSuggestions,omitempty"`
 }
 
-// Script is one imported LX custom-source script.
+// Script is one imported LX or MusicFree custom-source script.
 type Script struct {
 	ID          string       `json:"id"`
+	Format      string       `json:"format,omitempty"`
 	URL         string       `json:"url,omitempty"`
 	Name        string       `json:"name"`
 	Description string       `json:"description,omitempty"`
@@ -60,6 +61,13 @@ type Script struct {
 	Enabled     bool         `json:"enabled"`
 	ImportedAt  string       `json:"importedAt"`
 	Sources     []SourceInfo `json:"sources"`
+}
+
+func (s Script) normalizedFormat() string {
+	if strings.EqualFold(strings.TrimSpace(s.Format), "musicfree") {
+		return "musicfree"
+	}
+	return "lx"
 }
 
 // State is persisted at <DATA_DIR>/lx/sources.json.
@@ -353,52 +361,141 @@ func (m *Manager) ImportURL(ctx context.Context, rawURL string) (*Script, error)
 	return m.ImportCode(ctx, string(body), rawURL)
 }
 
-// ImportCode validates/imports an LX custom source script.
+// ImportCode validates/imports an LX custom source script or MusicFree JS plugin.
 func (m *Manager) ImportCode(ctx context.Context, code, sourceURL string) (*Script, error) {
 	if strings.TrimSpace(code) == "" {
 		return nil, errors.New("empty script")
 	}
+	meta := parseMeta(code)
+	sha := hashHex(code)
+
 	probe, err := runHost(ctx, map[string]any{"mode": "probe", "code": code, "timeoutMs": 10000})
+	if err == nil && probe.OK && len(probe.Sources) > 0 {
+		if meta.Name == "" {
+			meta.Name = "LX source"
+		}
+		m.mu.Lock()
+		st := m.loadLocked()
+		id := m.nextIDLocked(sourceURL, sha)
+		sc := Script{
+			ID:          id,
+			Format:      "lx",
+			URL:         sourceURL,
+			Name:        meta.Name,
+			Description: meta.Description,
+			Version:     meta.Version,
+			Author:      meta.Author,
+			Homepage:    meta.Homepage,
+			SHA256:      sha,
+			Size:        len(code),
+			Enabled:     true,
+			ImportedAt:  time.Now().Format(time.RFC3339),
+			Sources:     toSourceInfos(probe.Sources),
+		}
+		replaced := false
+		for i := range st.Scripts {
+			if st.Scripts[i].ID == id {
+				st.Scripts[i] = sc
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			st.Scripts = append(st.Scripts, sc)
+		}
+		st.Enabled = true
+		if err := m.writeCode(id, code); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if err := m.saveLocked(st); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.mu.Unlock()
+		return &sc, nil
+	}
+
+	// Fallback: try probing as a CommonJS MusicFree plugin.
+	mfProbe, mfErr := runHost(ctx, map[string]any{"mode": "mf_probe", "code": code, "timeoutMs": 10000})
+	if mfErr == nil && mfProbe.OK {
+		var mfMeta struct {
+			Platform            string   `json:"platform"`
+			Version             string   `json:"version"`
+			Author              string   `json:"author"`
+			SupportedSearchType []string `json:"supportedSearchType"`
+		}
+		_ = json.Unmarshal(mfProbe.Result, &mfMeta)
+		platform := strings.TrimSpace(mfMeta.Platform)
+		if platform == "" {
+			platform = meta.Name
+		}
+		if platform == "" {
+			platform = "MusicFree Plugin"
+		}
+		version := strings.TrimSpace(mfMeta.Version)
+		if version == "" {
+			version = meta.Version
+		}
+		author := strings.TrimSpace(mfMeta.Author)
+		if author == "" {
+			author = meta.Author
+		}
+		m.mu.Lock()
+		st := m.loadLocked()
+		id := m.nextIDLocked(sourceURL, sha)
+		sc := Script{
+			ID:          id,
+			Format:      "musicfree",
+			URL:         sourceURL,
+			Name:        platform,
+			Description: meta.Description,
+			Version:     version,
+			Author:      author,
+			Homepage:    meta.Homepage,
+			SHA256:      sha,
+			Size:        len(code),
+			Enabled:     true,
+			ImportedAt:  time.Now().Format(time.RFC3339),
+			Sources: []SourceInfo{{
+				Key:      "mf:" + id,
+				Name:     platform,
+				Type:     "music",
+				Actions:  []string{"musicUrl"},
+				Qualitys: []string{"flac", "320k", "128k"},
+			}},
+		}
+		replaced := false
+		for i := range st.Scripts {
+			if st.Scripts[i].ID == id {
+				st.Scripts[i] = sc
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			st.Scripts = append(st.Scripts, sc)
+		}
+		st.Enabled = true
+		if err := m.writeCode(id, code); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if err := m.saveLocked(st); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.mu.Unlock()
+		return &sc, nil
+	}
+
 	if err != nil {
 		return nil, err
 	}
 	if !probe.OK {
 		return nil, fmt.Errorf("LX source init failed: %s", probe.Error)
 	}
-	if len(probe.Sources) == 0 {
-		return nil, errors.New("LX source sent no sources in inited")
-	}
-	meta := parseMeta(code)
-	if meta.Name == "" {
-		meta.Name = "LX source"
-	}
-	sha := hashHex(code)
-	m.mu.Lock()
-	st := m.loadLocked()
-	id := m.nextIDLocked(sourceURL, sha)
-	sc := Script{ID: id, URL: sourceURL, Name: meta.Name, Description: meta.Description, Version: meta.Version, Author: meta.Author, Homepage: meta.Homepage, SHA256: sha, Size: len(code), Enabled: true, ImportedAt: time.Now().Format(time.RFC3339), Sources: toSourceInfos(probe.Sources)}
-	replaced := false
-	for i := range st.Scripts {
-		if st.Scripts[i].ID == id {
-			st.Scripts[i] = sc
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		st.Scripts = append(st.Scripts, sc)
-	}
-	st.Enabled = true
-	if err := m.writeCode(id, code); err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
-	if err := m.saveLocked(st); err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
-	m.mu.Unlock()
-	return &sc, nil
+	return nil, errors.New("LX source sent no sources in inited")
 }
 
 func toSourceInfos(raw map[string]json.RawMessage) []SourceInfo {
@@ -613,9 +710,59 @@ func qualitysFromItem(it map[string]any) []string {
 	return out
 }
 
+func formatMFDuration(v any) string {
+	switch d := v.(type) {
+	case string:
+		s := strings.TrimSpace(d)
+		if s == "" {
+			return ""
+		}
+		if strings.Contains(s, ":") {
+			return s
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+			sec := int(f + 0.5)
+			return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+		}
+		return ""
+	case float64:
+		if d <= 0 {
+			return ""
+		}
+		sec := int(d + 0.5)
+		return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+	case int:
+		if d <= 0 {
+			return ""
+		}
+		return fmt.Sprintf("%02d:%02d", d/60, d%60)
+	default:
+		return ""
+	}
+}
+
+func mfQualitiesFromItem(it map[string]any) []string {
+	if qm, ok := it["qualities"].(map[string]any); ok && len(qm) > 0 {
+		out := make([]string, 0, 3)
+		if qm["super"] != nil {
+			out = append(out, "flac")
+		}
+		if qm["high"] != nil {
+			out = append(out, "320k")
+		}
+		if qm["standard"] != nil || qm["low"] != nil {
+			out = append(out, "128k")
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{"flac", "320k", "128k"}
+}
+
 // Search uses LX Music's built-in provider search (kw/kg/tx/wy/mg) — the same
-// five providers and paging limits LX Desktop exposes — then resolves the
-// chosen hit through whichever enabled LX custom source supports its platform.
+// five providers and paging limits LX Desktop exposes — plus any enabled
+// MusicFree JS plugins, then resolves the chosen hit through the owning source.
 func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page, limit int) SearchResponse {
 	out := SearchResponse{Results: []SearchResult{}}
 	keyword = strings.TrimSpace(keyword)
@@ -632,70 +779,221 @@ func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page
 	if limit < 1 || limit > 50 {
 		limit = 30
 	}
-	if sourceFilter != "" && sourceFilter != "all" {
-		if !contains([]string{"kw", "kg", "tx", "wy", "mg"}, sourceFilter) {
-			return out
-		}
-	} else {
+	sourceFilter = strings.TrimSpace(sourceFilter)
+	if sourceFilter == "" {
 		sourceFilter = "all"
 	}
-	h, herr := runHost(ctx, map[string]any{"mode": "builtin_search", "query": keyword, "source": sourceFilter, "page": page, "limit": limit})
-	if herr != nil {
-		out.Errors = append(out.Errors, "LX 源接口反馈搜索异常："+herr.Error())
+	isBuiltinFilter := sourceFilter == "all" || contains([]string{"kw", "kg", "tx", "wy", "mg"}, sourceFilter)
+	isMFFilter := sourceFilter == "all" || strings.HasPrefix(sourceFilter, "mf:")
+	if !isBuiltinFilter && !isMFFilter {
 		return out
 	}
-	if !h.OK {
-		out.Errors = append(out.Errors, "LX 源接口反馈搜索失败："+shortErr(h.Error))
-		return out
+
+	var mfScripts []Script
+	if isMFFilter {
+		for _, sc := range st.Scripts {
+			if !sc.Enabled || sc.normalizedFormat() != "musicfree" {
+				continue
+			}
+			if sourceFilter == "all" || sourceFilter == "mf:"+sc.ID {
+				mfScripts = append(mfScripts, sc)
+			}
+		}
 	}
-	var srcs []struct {
+
+	type builtinSrc struct {
 		Source string           `json:"source"`
 		List   []map[string]any `json:"list"`
 		Total  int              `json:"total"`
 		Error  string           `json:"error"`
 	}
-	if err := json.Unmarshal(h.Result, &srcs); err != nil {
-		out.Errors = append(out.Errors, "LX 源接口返回数据解析失败："+err.Error())
-		return out
-	}
-	for _, sr := range srcs {
-		if sr.Error != "" {
-			out.Errors = append(out.Errors, fmt.Sprintf("LX 源接口（%s）反馈失败：%s", builtinSourceName(sr.Source), shortErr(sr.Error)))
-			continue
-		}
-		for _, it := range sr.List {
-			name := str(it["name"])
-			singer := str(it["singer"])
-			album := str(it["albumName"])
-			if album == "" {
-				if mm, ok := it["meta"].(map[string]any); ok {
-					album = str(mm["albumName"])
+	var (
+		resMu       sync.Mutex
+		builtinSrcs []builtinSrc
+		mfTotal     int
+		wg          sync.WaitGroup
+	)
+
+	if isBuiltinFilter {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, herr := runHost(ctx, map[string]any{"mode": "builtin_search", "query": keyword, "source": sourceFilter, "page": page, "limit": limit})
+			if herr != nil {
+				resMu.Lock()
+				out.Errors = append(out.Errors, "LX 源接口反馈搜索异常："+herr.Error())
+				resMu.Unlock()
+				return
+			}
+			if !h.OK {
+				resMu.Lock()
+				out.Errors = append(out.Errors, "LX 源接口反馈搜索失败："+shortErr(h.Error))
+				resMu.Unlock()
+				return
+			}
+			var srcs []builtinSrc
+			if err := json.Unmarshal(h.Result, &srcs); err != nil {
+				resMu.Lock()
+				out.Errors = append(out.Errors, "LX 源接口返回数据解析失败："+err.Error())
+				resMu.Unlock()
+				return
+			}
+			var localResults []SearchResult
+			var localErrors []string
+			for _, sr := range srcs {
+				if sr.Error != "" {
+					localErrors = append(localErrors, fmt.Sprintf("LX 源接口（%s）反馈失败：%s", builtinSourceName(sr.Source), shortErr(sr.Error)))
+					continue
+				}
+				for _, it := range sr.List {
+					name := str(it["name"])
+					singer := str(it["singer"])
+					album := str(it["albumName"])
+					if album == "" {
+						if mm, ok := it["meta"].(map[string]any); ok {
+							album = str(mm["albumName"])
+						}
+					}
+					interval := str(it["interval"])
+					cover := str(it["img"])
+					if cover == "" {
+						if mm, ok := it["meta"].(map[string]any); ok {
+							cover = str(mm["picUrl"])
+						}
+					}
+					q := qualitysFromItem(it)
+					now := time.Now()
+					m.mu.Lock()
+					m.searchSeq++
+					seq := m.searchSeq
+					tok := "lxs-" + fmt.Sprintf("%d-%s", seq, hashHex(fmt.Sprintf("builtin|%s|%s|%s|%s", sr.Source, name, singer, fmt.Sprint(it["id"])))[:12])
+					m.hits[tok] = cachedHit{Source: sr.Source, MusicInfo: it, Qualitys: q, CreatedAt: now}
+					m.pruneHitsLocked(now)
+					m.mu.Unlock()
+					localResults = append(localResults, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: sr.Source, SourceName: builtinSourceName(sr.Source), ScriptID: "", ScriptName: "LX 内置搜索", Cover: cover, Qualitys: q})
 				}
 			}
-			interval := str(it["interval"])
-			cover := str(it["img"])
-			if cover == "" {
-				if mm, ok := it["meta"].(map[string]any); ok {
-					cover = str(mm["picUrl"])
-				}
-			}
-			q := qualitysFromItem(it)
-			now := time.Now()
-			m.mu.Lock()
-			m.searchSeq++
-			seq := m.searchSeq
-			tok := "lxs-" + fmt.Sprintf("%d-%s", seq, hashHex(fmt.Sprintf("builtin|%s|%s|%s|%s", sr.Source, name, singer, fmt.Sprint(it["id"])))[:12])
-			m.hits[tok] = cachedHit{Source: sr.Source, MusicInfo: it, Qualitys: q, CreatedAt: now}
-			m.pruneHitsLocked(now)
-			m.mu.Unlock()
-			out.Results = append(out.Results, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: sr.Source, SourceName: builtinSourceName(sr.Source), ScriptID: "", ScriptName: "LX 内置搜索", Cover: cover, Qualitys: q})
-		}
+			resMu.Lock()
+			builtinSrcs = srcs
+			out.Errors = append(out.Errors, localErrors...)
+			out.Results = append(out.Results, localResults...)
+			resMu.Unlock()
+		}()
 	}
+
+	for _, sc := range mfScripts {
+		sc := sc
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			code, err := m.readCode(sc.ID)
+			if err != nil {
+				resMu.Lock()
+				out.Errors = append(out.Errors, fmt.Sprintf("MusicFree 插件「%s」读取失败：%s", sc.Name, shortErr(err.Error())))
+				resMu.Unlock()
+				return
+			}
+			h, herr := runHost(ctx, map[string]any{
+				"mode":      "mf_search",
+				"code":      code,
+				"query":     keyword,
+				"page":      page,
+				"timeoutMs": 12000,
+			})
+			if herr != nil {
+				resMu.Lock()
+				out.Errors = append(out.Errors, fmt.Sprintf("MusicFree 插件「%s」搜索异常：%s", sc.Name, shortErr(herr.Error())))
+				resMu.Unlock()
+				return
+			}
+			if !h.OK {
+				resMu.Lock()
+				out.Errors = append(out.Errors, fmt.Sprintf("MusicFree 插件「%s」搜索失败：%s", sc.Name, shortErr(h.Error)))
+				resMu.Unlock()
+				return
+			}
+			var mfRes struct {
+				IsEnd bool             `json:"isEnd"`
+				Data  []map[string]any `json:"data"`
+			}
+			if err := json.Unmarshal(h.Result, &mfRes); err != nil {
+				resMu.Lock()
+				out.Errors = append(out.Errors, fmt.Sprintf("MusicFree 插件「%s」搜索结果解析失败：%s", sc.Name, shortErr(err.Error())))
+				resMu.Unlock()
+				return
+			}
+			srcKey := "mf:" + sc.ID
+			localResults := make([]SearchResult, 0, len(mfRes.Data))
+			for _, it := range mfRes.Data {
+				if len(localResults) >= limit {
+					break
+				}
+				name := strings.TrimSpace(str(it["title"]))
+				if name == "" {
+					name = strings.TrimSpace(str(it["name"]))
+				}
+				if name == "" {
+					continue
+				}
+				singer := strings.TrimSpace(str(it["artist"]))
+				if singer == "" {
+					singer = strings.TrimSpace(str(it["singer"]))
+				}
+				album := strings.TrimSpace(str(it["album"]))
+				if album == "" {
+					album = strings.TrimSpace(str(it["albumName"]))
+				}
+				interval := formatMFDuration(it["duration"])
+				cover := strings.TrimSpace(str(it["artwork"]))
+				if cover == "" {
+					cover = strings.TrimSpace(str(it["cover"]))
+				}
+				if cover == "" {
+					cover = strings.TrimSpace(str(it["img"]))
+				}
+				quals := mfQualitiesFromItem(it)
+				now := time.Now()
+				m.mu.Lock()
+				m.searchSeq++
+				seq := m.searchSeq
+				tok := "mfs-" + fmt.Sprintf("%d-%s", seq, hashHex(fmt.Sprintf("mf|%s|%s|%s|%s", sc.ID, name, singer, fmt.Sprint(it["id"])))[:12])
+				m.hits[tok] = cachedHit{
+					ScriptID:  sc.ID,
+					Source:    srcKey,
+					MusicInfo: it,
+					Qualitys:  quals,
+					CreatedAt: now,
+				}
+				m.pruneHitsLocked(now)
+				m.mu.Unlock()
+				localResults = append(localResults, SearchResult{
+					Token:      tok,
+					Name:       name,
+					Singer:     singer,
+					AlbumName:  album,
+					Interval:   interval,
+					Source:     srcKey,
+					SourceName: sc.Name,
+					ScriptID:   sc.ID,
+					ScriptName: sc.Name,
+					Cover:      cover,
+					Qualitys:   quals,
+				})
+			}
+			resMu.Lock()
+			mfTotal += len(mfRes.Data)
+			out.Results = append(out.Results, localResults...)
+			resMu.Unlock()
+		}()
+	}
+
+	wg.Wait()
+
 	if sourceFilter == "all" && len(out.Results) > 1 {
 		out.Results = m.rankAndGroupSearchResults(st, keyword, out.Results)
 	}
-	sumTotal := 0
-	for _, sr := range srcs {
+	sumTotal := mfTotal
+	for _, sr := range builtinSrcs {
 		sumTotal += sr.Total
 	}
 	if sumTotal < len(out.Results) {
@@ -763,6 +1061,11 @@ func (m *Manager) rankAndGroupSearchResults(st State, keyword string, results []
 	for _, src := range []string{"kw", "kg", "tx", "wy", "mg"} {
 		if len(m.candidateScripts(st, src)) > 0 {
 			supportedPlatform[src] = true
+		}
+	}
+	for _, sc := range st.Scripts {
+		if sc.Enabled && sc.normalizedFormat() == "musicfree" {
+			supportedPlatform["mf:"+sc.ID] = true
 		}
 	}
 	lowerKw := strings.ToLower(strings.TrimSpace(keyword))
@@ -1102,6 +1405,9 @@ func (m *Manager) ResolveTokenWithOptions(ctx context.Context, token, quality st
 	if !st.Enabled {
 		return nil, errors.New("LX 在线音源已关闭，请先在「媒体库与设置」中开启")
 	}
+	if strings.HasPrefix(hit.Source, "mf:") {
+		return m.resolveMusicFreeToken(ctx, st, hit, quality, opts)
+	}
 	srcName := builtinSourceName(hit.Source)
 	candidates := m.candidateScripts(st, hit.Source)
 	if len(candidates) == 0 {
@@ -1230,6 +1536,126 @@ func (m *Manager) ResolveTokenWithOptions(ctx context.Context, token, quality st
 		return nil, ErrNoLosslessSource
 	}
 	return nil, errors.New(friendlyResolveErrorWithScript(srcName, lastScriptName, lastErr))
+}
+
+func normalizeMFRequestedQuality(q string) string {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "super", "flac", "flac24bit", "hires", "master", "atmos":
+		return "flac"
+	case "high", "320k":
+		return "320k"
+	case "standard", "low", "128k":
+		return "128k"
+	default:
+		return "flac"
+	}
+}
+
+func (m *Manager) resolveMusicFreeToken(ctx context.Context, st State, hit cachedHit, quality string, opts ResolveOptions) (*ResolveResult, error) {
+	scriptID := strings.TrimSpace(hit.ScriptID)
+	if scriptID == "" {
+		scriptID = strings.TrimPrefix(hit.Source, "mf:")
+	}
+	sc, ok := m.entryFor(st, scriptID)
+	if !ok || !sc.Enabled {
+		return nil, fmt.Errorf("MusicFree 插件不可用：对应的音源插件未启用或已删除")
+	}
+	code, err := m.readCode(sc.ID)
+	if err != nil {
+		return nil, fmt.Errorf("读取 MusicFree 插件「%s」失败：%w", sc.Name, err)
+	}
+
+	type mfStep struct {
+		lxQ string
+		mfQ string
+	}
+	var steps []mfStep
+	if opts.LosslessOnly {
+		steps = []mfStep{{lxQ: "flac", mfQ: "super"}}
+	} else {
+		reqQ := normalizeMFRequestedQuality(quality)
+		order := orderedQualities([]string{"flac", "320k", "128k"}, reqQ)
+		for _, q := range order {
+			switch q {
+			case "flac":
+				steps = append(steps, mfStep{lxQ: "flac", mfQ: "super"})
+			case "320k":
+				steps = append(steps, mfStep{lxQ: "320k", mfQ: "high"})
+			case "128k":
+				steps = append(steps, mfStep{lxQ: "128k", mfQ: "standard"})
+				steps = append(steps, mfStep{lxQ: "128k", mfQ: "low"})
+			}
+		}
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+
+	var lastErr string
+	for _, step := range steps {
+		if rctx.Err() != nil {
+			if opts.LosslessOnly {
+				return nil, ErrNoLosslessSource
+			}
+			return nil, errors.New(friendlyResolveErrorWithScript(sc.Name, sc.Name, "timeout"))
+		}
+		start := time.Now()
+		h, herr := runHost(rctx, map[string]any{
+			"mode":      "mf_media",
+			"code":      code,
+			"musicItem": hit.MusicInfo,
+			"quality":   step.mfQ,
+			"timeoutMs": 10000,
+		})
+		elapsed := time.Since(start)
+		if herr != nil {
+			m.health.record(sc.ID, hit.Source, step.lxQ, false, elapsed)
+			lastErr = herr.Error()
+			continue
+		}
+		if !h.OK {
+			m.health.record(sc.ID, hit.Source, step.lxQ, false, elapsed)
+			lastErr = h.Error
+			continue
+		}
+		u := extractURL(h.Result)
+		if u == "" {
+			m.health.record(sc.ID, hit.Source, step.lxQ, false, elapsed)
+			lastErr = "empty URL"
+			continue
+		}
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			m.health.record(sc.ID, hit.Source, step.lxQ, false, elapsed)
+			lastErr = "返回了无效的音频链接协议"
+			continue
+		}
+		if err := probeAudioURL(rctx, u); err != nil {
+			m.health.record(sc.ID, hit.Source, step.lxQ, false, elapsed)
+			lastErr = err.Error()
+			continue
+		}
+		m.health.record(sc.ID, hit.Source, step.lxQ, true, elapsed)
+		artist := str(hit.MusicInfo["artist"])
+		if artist == "" {
+			artist = str(hit.MusicInfo["singer"])
+		}
+		title := str(hit.MusicInfo["title"])
+		if title == "" {
+			title = str(hit.MusicInfo["name"])
+		}
+		tok := m.newTicket(u, sanitizeFilename(fmt.Sprintf("%s - %s [%s]", artist, title, step.lxQ))+lxQualityExt(step.lxQ))
+		return &ResolveResult{
+			URL:       u,
+			StreamURL: "/api/lx/stream?token=" + tok,
+			Quality:   step.lxQ,
+			ScriptID:  sc.ID,
+			Source:    hit.Source,
+		}, nil
+	}
+	if opts.LosslessOnly {
+		return nil, ErrNoLosslessSource
+	}
+	return nil, errors.New(friendlyResolveErrorWithScript(sc.Name, sc.Name, lastErr))
 }
 
 // ScriptPlatformTestResult describes the availability probe for one platform declared by an LX script.

@@ -6,9 +6,10 @@ import "time"
 type SourceType string
 
 const (
-	SourceLocal  SourceType = "local"
-	SourceWebDAV SourceType = "webdav"
-	SourceOnline SourceType = "online"
+	SourceLocal    SourceType = "local"
+	SourceWebDAV   SourceType = "webdav"
+	SourceOnline   SourceType = "online"
+	SourceSubsonic SourceType = "subsonic"
 )
 
 // UserRole defines RBAC permissions for multi-user access.

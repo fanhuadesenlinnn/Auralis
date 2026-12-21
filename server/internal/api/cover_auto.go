@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -107,6 +108,28 @@ func validateCoverImageBytes(data []byte) bool {
 	return true
 }
 
+const maxAutoCoverBytes = 2 * 1024 * 1024
+
+func (s *Server) autoCoverHTTPClient(rawURL string, timeout time.Duration) *http.Client {
+	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if h == "coverartarchive.org" || strings.HasSuffix(h, ".coverartarchive.org") ||
+			h == "archive.org" || strings.HasSuffix(h, ".archive.org") ||
+			h == "musicbrainz.org" || strings.HasSuffix(h, ".musicbrainz.org") {
+			base := s.overseasHTTPClient(timeout)
+			cp := *base
+			cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return http.ErrUseLastResponse
+				}
+				return validateExternalCoverURL(req.URL.String())
+			}
+			return &cp
+		}
+	}
+	return s.coverHTTPClient(rawURL, timeout)
+}
+
 func (s *Server) fetchAndPersistTrackCover(ctx context.Context, trackID, coverURL string) bool {
 	coverURL = strings.TrimSpace(coverURL)
 	if trackID == "" || coverURL == "" {
@@ -122,7 +145,7 @@ func (s *Server) fetchAndPersistTrackCover(ctx context.Context, trackID, coverUR
 		return false
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis cover fetcher)")
-	resp, err := s.coverHTTPClient(coverURL, 8*time.Second).Do(req)
+	resp, err := s.autoCoverHTTPClient(coverURL, 8*time.Second).Do(req)
 	if err != nil {
 		return false
 	}
@@ -130,8 +153,8 @@ func (s *Server) fetchAndPersistTrackCover(ctx context.Context, trackID, coverUR
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 5*1024*1024))
-	if err != nil || !validateCoverImageBytes(data) {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoCoverBytes+1))
+	if err != nil || len(data) > maxAutoCoverBytes || !validateCoverImageBytes(data) {
 		return false
 	}
 	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
@@ -228,6 +251,26 @@ func (s *Server) tryAutoFetchBestCover(ctx context.Context, tr model.Track) bool
 			}
 			sc := scoreCoverCandidate(tr.Title, tr.Artist, tr.Album, tr.Duration, r.Name, r.Singer, r.AlbumName, parseLXIntervalSec(r.Interval), 0)
 			addCand(r.Cover, sc)
+		}
+	}
+
+	// Tier 2c: MusicBrainz + Cover Art Archive (500px lightweight cover)
+	extCfg := s.getExtSourcesConfig()
+	if extCfg.MusicBrainzEnabled {
+		bestSoFar := 0.0
+		for _, c := range cands {
+			if c.Score > bestSoFar {
+				bestSoFar = c.Score
+			}
+		}
+		if bestSoFar < 0.88 {
+			if mbURL, mbAlbum, ok := lookupMusicBrainzCover(lookupCtx, s.overseasHTTPClient(8*time.Second), coreTitle, tr.Artist, tr.Album); ok {
+				sc := scoreCoverCandidate(tr.Title, tr.Artist, tr.Album, tr.Duration, coreTitle, tr.Artist, mbAlbum, tr.Duration, 0.85)
+				if sc < 0.72 {
+					sc = 0.72
+				}
+				addCand(mbURL, sc)
+			}
 		}
 	}
 

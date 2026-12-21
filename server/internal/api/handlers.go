@@ -442,6 +442,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/cleanup-orphans", s.requireAdmin(s.handleCleanupOrphans))
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
+	mux.HandleFunc("/api/settings/ext-sources", s.requireAdmin(s.handleExtSourcesSettings))
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
 	mux.HandleFunc("/api/backup/export", s.requireAdmin(s.handleBackupExport))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
@@ -696,6 +697,18 @@ func (s *Server) scanSingleSource(ctx context.Context, src model.Source, forceFu
 			return fmt.Errorf("%s: save failed: %v", src.Name, err)
 		}
 		_ = s.Store.SetMeta(sigKey, wantSig)
+	case model.SourceSubsonic:
+		tracks, err := syncSubsonicSource(ctx, src)
+		if err != nil {
+			return fmt.Errorf("%s: %v", src.Name, err)
+		}
+		s.scanMu.Lock()
+		s.scanState.Phase = "saving"
+		s.scanMu.Unlock()
+		if err := s.Store.SyncSourceTracks(src.ID, tracks); err != nil {
+			return fmt.Errorf("%s: save failed: %v", src.Name, err)
+		}
+		_ = s.Store.SetMeta(sigKey, wantSig)
 	}
 	return nil
 }
@@ -895,6 +908,20 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 			}
 			return
 		}
+		if tr.SourceType == model.SourceSubsonic {
+			src, err := s.Store.GetSource(tr.SourceID)
+			if err != nil {
+				http.Error(w, "source not found", http.StatusNotFound)
+				return
+			}
+			openSrc := func() (io.ReadCloser, error) {
+				return openSubsonicStream(r.Context(), tr, src)
+			}
+			if err := transcode.StreamReaderCached(r.Context(), w, r, s.TranscodeCache, tr.ID, s.Cfg.FFmpegPath, openSrc, spec, offsetSec); err != nil {
+				http.Error(w, fmt.Sprintf("transcode error: %v", err), http.StatusBadGateway)
+			}
+			return
+		}
 		if off, isID3MP4 := scanner.ID3MP4Offset(tr.Location); isID3MP4 {
 			// ID3v2-prefixed MP4: feed the MP4 portion (after the tag) to FFmpeg.
 			openSrc := func() (io.ReadCloser, error) {
@@ -929,6 +956,17 @@ func (s *Server) StreamTrack(w http.ResponseWriter, r *http.Request, id string) 
 		}
 		if err := s.WebDAV.Stream(w, r, tr.Location, src, tr.ContentType); err != nil {
 			http.Error(w, fmt.Sprintf("webdav stream error: %v", err), http.StatusBadGateway)
+		}
+		return
+	}
+	if tr.SourceType == model.SourceSubsonic {
+		src, err := s.Store.GetSource(tr.SourceID)
+		if err != nil {
+			http.Error(w, "source not found", http.StatusNotFound)
+			return
+		}
+		if err := streamSubsonicTrack(w, r, tr, src); err != nil {
+			http.Error(w, fmt.Sprintf("subsonic stream error: %v", err), http.StatusBadGateway)
 		}
 		return
 	}
@@ -1490,6 +1528,16 @@ func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 	}
 
 	for _, cand := range candidates {
+		if strings.HasPrefix(cand.CoverPath, "subsonic:") {
+			coverID := strings.TrimPrefix(cand.CoverPath, "subsonic:")
+			if coverID != "" {
+				if src, err := s.Store.GetSource(cand.SourceID); err == nil {
+					if serveSubsonicCover(w, r, coverID, src) {
+						return
+					}
+				}
+			}
+		}
 		path, data, mt, ok := s.resolveTrackCover(r.Context(), cand)
 		if ok && s.serveCoverPathOrBytes(w, r, cand.ID, path, data, mt, reqSize) {
 			return
@@ -3112,6 +3160,25 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local path is required"})
 				return
 			}
+		} else if req.Type == model.SourceSubsonic {
+			if err := validateSubsonicURL(req.URL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Password) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password are required for subsonic source"})
+				return
+			}
+			probe := model.Source{
+				Type:     model.SourceSubsonic,
+				URL:      strings.TrimSpace(req.URL),
+				Username: strings.TrimSpace(req.Username),
+				Password: req.Password,
+			}
+			if err := pingSubsonicSource(r.Context(), probe); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("subsonic connection failed: %v", err)})
+				return
+			}
 		} else {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported source type"})
 			return
@@ -3168,6 +3235,14 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			}
 			entries, _ := os.ReadDir(src.Path)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "local directory accessible", "discoveredFiles": len(entries)})
+			return
+		}
+		if src.Type == model.SourceSubsonic {
+			if err := pingSubsonicSource(r.Context(), src); err != nil {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Subsonic connection succeeded"})
 			return
 		}
 		count, err := s.WebDAV.Test(r.Context(), src)
@@ -3265,6 +3340,13 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 		}
 		if existing.Type == model.SourceWebDAV && strings.TrimSpace(req.URL) != "" {
 			if err := webdav.ValidateURL(req.URL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			existing.URL = strings.TrimSpace(req.URL)
+		}
+		if existing.Type == model.SourceSubsonic && strings.TrimSpace(req.URL) != "" {
+			if err := validateSubsonicURL(req.URL); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}

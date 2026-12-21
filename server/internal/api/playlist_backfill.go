@@ -182,8 +182,11 @@ func (s *Server) enqueuePlaylistBackfillEx(
 	if err != nil {
 		return out, err
 	}
-	if s.LX == nil || !s.LX.Snapshot().Enabled {
-		return out, errors.New("未启用可用的 LX 音源，请先在设置中导入并启用 LX 音源脚本")
+	extCfg := s.getExtSourcesConfig()
+	hasTier1 := s.LX != nil && s.LX.Snapshot().Enabled
+	hasTier2 := extCfg.BilibiliEnabled || extCfg.YTMEnabled
+	if !hasTier1 && !hasTier2 {
+		return out, errors.New("未启用可用的 LX 音源或内置扩展兜底源，请先在设置中启用")
 	}
 	if quality == "" {
 		quality = "flac"
@@ -370,7 +373,8 @@ func (m *downloadManager) runAutoResolveDownload(
 	baseParams saveToLibraryParams,
 	onProgress downloadProgressFunc,
 ) (saveToLibraryResult, error) {
-	if m.srv.LX == nil || !m.srv.LX.Snapshot().Enabled {
+	hasTier1 := m.srv.LX != nil && m.srv.LX.Snapshot().Enabled
+	if job.LosslessOnly && !hasTier1 {
 		return saveToLibraryResult{}, errors.New("未启用可用的 LX 音源")
 	}
 	job.Status = "searching"
@@ -395,132 +399,375 @@ func (m *downloadManager) runAutoResolveDownload(
 		}
 	}
 
-	type scored struct {
-		res           lxsource.SearchResult
-		score         float64
-		learnedArtist string
-	}
-	rankResults := func(results []lxsource.SearchResult, artistHint string, allowCrossLang bool) []scored {
-		var out []scored
-		for _, r := range results {
-			sc, learned := scoreLXCandidateV2(r, job.Title, artistHint, job.Album, job.Duration, allowCrossLang)
-			if sc >= 0.74 {
-				out = append(out, scored{res: r, score: sc, learnedArtist: learned})
+	var tier1Err error
+	if hasTier1 {
+		type scored struct {
+			res           lxsource.SearchResult
+			score         float64
+			learnedArtist string
+		}
+		rankResults := func(results []lxsource.SearchResult, artistHint string, allowCrossLang bool) []scored {
+			var out []scored
+			for _, r := range results {
+				sc, learned := scoreLXCandidateV2(r, job.Title, artistHint, job.Album, job.Duration, allowCrossLang)
+				if sc >= 0.74 {
+					out = append(out, scored{res: r, score: sc, learnedArtist: learned})
+				}
+			}
+			return out
+		}
+
+		// Round 1: search CoreTitle + effectiveArtist
+		query := coreTitle
+		if effectiveArtist != "" && !strings.EqualFold(effectiveArtist, "unknown artist") {
+			query = coreTitle + " " + effectiveArtist
+		}
+		sr := m.srv.LX.Search(ctx, query, "all", 1, 15)
+		ranked := rankResults(sr.Results, effectiveArtist, false)
+
+		// Round 2: if Round 1 found no high-confidence match, search CoreTitle alone
+		// and allow cross-language Album+Duration anchor matching for Latin artist + CJK title.
+		if len(ranked) == 0 && effectiveArtist != "" {
+			sr2 := m.srv.LX.Search(ctx, coreTitle, "all", 1, 20)
+			allowCrossLang := isMostlyLatin(rawArtist) && hasCJKChars(coreTitle)
+			ranked = rankResults(sr2.Results, effectiveArtist, allowCrossLang)
+			if len(sr.Results) == 0 && len(sr2.Results) == 0 {
+				tier1Err = errors.New("未在已启用的 LX 源中搜到该歌曲")
+			}
+		} else if len(sr.Results) == 0 {
+			tier1Err = errors.New("未在已启用的 LX 源中搜到该歌曲")
+		}
+
+		if len(ranked) == 0 && tier1Err == nil {
+			tier1Err = errors.New("未找到高匹配度的 LX 音源结果")
+		}
+
+		// In LosslessOnly mode, prioritize candidates that declare lossless quality;
+		// if none declare lossless, return ErrNoLosslessSource immediately without downloading.
+		if job.LosslessOnly {
+			if len(ranked) == 0 {
+				return saveToLibraryResult{}, tier1Err
+			}
+			var losslessCands []scored
+			for _, c := range ranked {
+				if lxMaxQualityRank(c.res.Qualitys) >= 3 {
+					losslessCands = append(losslessCands, c)
+				}
+			}
+			if len(losslessCands) == 0 {
+				return saveToLibraryResult{}, lxsource.ErrNoLosslessSource
+			}
+			ranked = losslessCands
+		}
+
+		if len(ranked) > 0 {
+			sort.Slice(ranked, func(i, j int) bool {
+				if math.Abs(ranked[i].score-ranked[j].score) <= 0.04 {
+					qi := lxMaxQualityRank(ranked[i].res.Qualitys)
+					qj := lxMaxQualityRank(ranked[j].res.Qualitys)
+					if qi != qj {
+						return qi > qj
+					}
+				}
+				return ranked[i].score > ranked[j].score
+			})
+			if len(ranked) > 6 {
+				ranked = ranked[:6]
+			}
+
+			// Acquire bounded download semaphore for Tier 1 downloads.
+			res, allNoLossless, lastErr, ok := func() (saveToLibraryResult, bool, error, bool) {
+				if m.dlSem != nil {
+					select {
+					case m.dlSem <- struct{}{}:
+						defer func() { <-m.dlSem }()
+					case <-ctx.Done():
+						return saveToLibraryResult{}, false, ctx.Err(), false
+					}
+				}
+				var last error
+				allNoLL := job.LosslessOnly
+				for _, cand := range ranked {
+					if ctx.Err() != nil {
+						return saveToLibraryResult{}, false, ctx.Err(), false
+					}
+					p := baseParams
+					p.Token = cand.res.Token
+					p.StrictMatchTitle = job.Title
+					p.StrictMatchArtist = effectiveArtist
+					p.StrictMatchDuration = job.Duration
+					if p.Cover == "" {
+						p.Cover = cand.res.Cover
+					}
+					if p.Album == "" {
+						p.Album = cand.res.AlbumName
+					}
+					if p.Duration == 0 {
+						p.Duration = parseLXIntervalSec(cand.res.Interval)
+					}
+					r, _, err := m.srv.executeSaveToLibrary(ctx, p, onProgress)
+					if err == nil {
+						// Learn cross-language artist alias so remaining tracks by the same artist hit Round 1 in 0ms.
+						if cand.learnedArtist != "" && rawArtist != "" && m.srv.Store != nil {
+							_ = m.srv.Store.SaveArtistAlias(rawArtist, cand.learnedArtist, "auto_anchor")
+						}
+						// Gentle pacing so bulk playlist backfill doesn't hammer LX endpoints.
+						select {
+						case <-ctx.Done():
+						case <-time.After(150 * time.Millisecond):
+						}
+						return r, false, nil, true
+					}
+					if !errors.Is(err, lxsource.ErrNoLosslessSource) {
+						allNoLL = false
+					}
+					last = err
+				}
+				return saveToLibraryResult{}, allNoLL, last, false
+			}()
+			if ok {
+				return res, nil
+			}
+			if ctx.Err() != nil {
+				return saveToLibraryResult{}, ctx.Err()
+			}
+			if allNoLossless {
+				return saveToLibraryResult{}, lxsource.ErrNoLosslessSource
+			}
+			if lastErr != nil {
+				tier1Err = fmt.Errorf("尝试 %d 个 LX 候选均失败：%v", len(ranked), lastErr)
+			} else {
+				tier1Err = errors.New("未找到可下载的 LX 音频资源")
 			}
 		}
-		return out
+	} else {
+		tier1Err = errors.New("未启用可用的 LX 音源")
 	}
 
-	// Round 1: search CoreTitle + effectiveArtist
+	// Tier 2 Fallback: ONLY when !job.LosslessOnly and Tier 1 yielded no downloadable candidate.
+	if !job.LosslessOnly {
+		if res, err := m.tryTier2FallbackDownload(ctx, job, coreTitle, effectiveArtist, baseParams, onProgress); err == nil {
+			return res, nil
+		}
+	}
+
+	if tier1Err != nil {
+		return saveToLibraryResult{}, tier1Err
+	}
+	return saveToLibraryResult{}, errors.New("未找到可下载的音频资源")
+}
+
+func (m *downloadManager) tryTier2FallbackDownload(
+	ctx context.Context,
+	job *model.DownloadJob,
+	coreTitle, effectiveArtist string,
+	baseParams saveToLibraryParams,
+	onProgress downloadProgressFunc,
+) (saveToLibraryResult, error) {
+	if job.LosslessOnly || m == nil || m.srv == nil {
+		return saveToLibraryResult{}, errors.New("tier 2 fallback disabled for lossless-only jobs")
+	}
+	extCfg := m.srv.getExtSourcesConfig()
+	if !extCfg.BilibiliEnabled && !extCfg.YTMEnabled {
+		return saveToLibraryResult{}, errors.New("tier 2 fallback sources disabled")
+	}
+
 	query := coreTitle
 	if effectiveArtist != "" && !strings.EqualFold(effectiveArtist, "unknown artist") {
 		query = coreTitle + " " + effectiveArtist
 	}
-	sr := m.srv.LX.Search(ctx, query, "all", 1, 15)
-	ranked := rankResults(sr.Results, effectiveArtist, false)
 
-	// Round 2: if Round 1 found no high-confidence match, search CoreTitle alone
-	// and allow cross-language Album+Duration anchor matching for Latin artist + CJK title.
-	if len(ranked) == 0 && effectiveArtist != "" {
-		sr2 := m.srv.LX.Search(ctx, coreTitle, "all", 1, 20)
-		allowCrossLang := isMostlyLatin(rawArtist) && hasCJKChars(coreTitle)
-		ranked = rankResults(sr2.Results, effectiveArtist, allowCrossLang)
-		if len(sr.Results) == 0 && len(sr2.Results) == 0 {
-			return saveToLibraryResult{}, errors.New("未在已启用的 LX 源中搜到该歌曲")
-		}
-	} else if len(sr.Results) == 0 {
-		return saveToLibraryResult{}, errors.New("未在已启用的 LX 源中搜到该歌曲")
+	type scoredExt struct {
+		hit   extAudioHit
+		score float64
 	}
-
-	if len(ranked) == 0 {
-		return saveToLibraryResult{}, errors.New("未找到高匹配度的 LX 音源结果")
-	}
-
-	// In LosslessOnly mode, prioritize candidates that declare lossless quality;
-	// if none declare lossless, return ErrNoLosslessSource immediately without downloading.
-	if job.LosslessOnly {
-		var losslessCands []scored
-		for _, c := range ranked {
-			if lxMaxQualityRank(c.res.Qualitys) >= 3 {
-				losslessCands = append(losslessCands, c)
+	rankExt := func(hits []extAudioHit) []scoredExt {
+		var out []scoredExt
+		for _, h := range hits {
+			sc := scoreExtAudioCandidate(h, job.Title, effectiveArtist, job.Duration)
+			if sc >= 0.68 {
+				out = append(out, scoredExt{hit: h, score: sc})
 			}
 		}
-		if len(losslessCands) == 0 {
-			return saveToLibraryResult{}, lxsource.ErrNoLosslessSource
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].score > out[j].score
+		})
+		if len(out) > 3 {
+			out = out[:3]
 		}
-		ranked = losslessCands
+		return out
 	}
 
-	sort.Slice(ranked, func(i, j int) bool {
-		if math.Abs(ranked[i].score-ranked[j].score) <= 0.04 {
-			qi := lxMaxQualityRank(ranked[i].res.Qualitys)
-			qj := lxMaxQualityRank(ranked[j].res.Qualitys)
-			if qi != qj {
-				return qi > qj
+	tryDownload := func(rawURL string, headers map[string]string, hit extAudioHit) (saveToLibraryResult, error) {
+		if m.dlSem != nil {
+			select {
+			case m.dlSem <- struct{}{}:
+				defer func() { <-m.dlSem }()
+			case <-ctx.Done():
+				return saveToLibraryResult{}, ctx.Err()
 			}
-		}
-		return ranked[i].score > ranked[j].score
-	})
-	if len(ranked) > 6 {
-		ranked = ranked[:6]
-	}
-
-	// Acquire bounded download semaphore so heavy file writes don't saturate disk/WebDAV
-	// while other workers continue lightweight search & lossless probing concurrently.
-	if m.dlSem != nil {
-		select {
-		case m.dlSem <- struct{}{}:
-			defer func() { <-m.dlSem }()
-		case <-ctx.Done():
-			return saveToLibraryResult{}, ctx.Err()
-		}
-	}
-
-	var lastErr error
-	allNoLossless := job.LosslessOnly
-	for _, cand := range ranked {
-		if ctx.Err() != nil {
-			return saveToLibraryResult{}, ctx.Err()
 		}
 		p := baseParams
-		p.Token = cand.res.Token
+		p.Token = hit.Source + ":" + hit.ID
+		p.Quality = "128k"
 		p.StrictMatchTitle = job.Title
 		p.StrictMatchArtist = effectiveArtist
 		p.StrictMatchDuration = job.Duration
 		if p.Cover == "" {
-			p.Cover = cand.res.Cover
+			p.Cover = hit.Cover
 		}
-		if p.Album == "" {
-			p.Album = cand.res.AlbumName
+		if p.Album == "" && hit.Album != "" {
+			p.Album = hit.Album
 		}
-		if p.Duration == 0 {
-			p.Duration = parseLXIntervalSec(cand.res.Interval)
+		if p.Duration == 0 && hit.Duration > 0 {
+			p.Duration = hit.Duration
 		}
-		res, _, err := m.srv.executeSaveToLibrary(ctx, p, onProgress)
-		if err == nil {
-			// Learn cross-language artist alias so remaining tracks by the same artist hit Round 1 in 0ms.
-			if cand.learnedArtist != "" && rawArtist != "" && m.srv.Store != nil {
-				_ = m.srv.Store.SaveArtistAlias(rawArtist, cand.learnedArtist, "auto_anchor")
-			}
-			// Gentle pacing so bulk playlist backfill doesn't hammer LX endpoints.
-			select {
-			case <-ctx.Done():
-			case <-time.After(150 * time.Millisecond):
-			}
-			return res, nil
-		}
-		if !errors.Is(err, lxsource.ErrNoLosslessSource) {
-			allNoLossless = false
-		}
-		lastErr = err
+		res, _, err := m.srv.executeSaveFromExternalURL(ctx, rawURL, headers, p, onProgress)
+		return res, err
 	}
-	if allNoLossless {
-		return saveToLibraryResult{}, lxsource.ErrNoLosslessSource
+
+	var lastErr error
+	if extCfg.BilibiliEnabled {
+		if hits, err := searchBilibiliAudio(ctx, query, 10); err == nil {
+			for _, cand := range rankExt(hits) {
+				if ctx.Err() != nil {
+					return saveToLibraryResult{}, ctx.Err()
+				}
+				rawURL, headers, rErr := resolveBilibiliAudioURL(ctx, cand.hit.ID)
+				if rErr != nil {
+					lastErr = rErr
+					continue
+				}
+				if res, dErr := tryDownload(rawURL, headers, cand.hit); dErr == nil {
+					return res, nil
+				} else {
+					lastErr = dErr
+				}
+			}
+		} else {
+			lastErr = err
+		}
 	}
+
+	if extCfg.YTMEnabled {
+		if hits, err := searchYouTubeMusic(ctx, m.srv.overseasHTTPClient(12*time.Second), query, 8); err == nil {
+			for _, cand := range rankExt(hits) {
+				if ctx.Err() != nil {
+					return saveToLibraryResult{}, ctx.Err()
+				}
+				rawURL, rErr := resolveYouTubeAudioURL(ctx, cand.hit.ID, m.srv.getOutboundProxyRaw())
+				if rErr != nil {
+					lastErr = rErr
+					continue
+				}
+				headers := map[string]string{
+					"User-Agent":          extChromeUA,
+					"X-Auralis-Use-Proxy": "1",
+				}
+				if res, dErr := tryDownload(rawURL, headers, cand.hit); dErr == nil {
+					return res, nil
+				} else {
+					lastErr = dErr
+				}
+			}
+		} else {
+			lastErr = err
+		}
+	}
+
 	if lastErr != nil {
-		return saveToLibraryResult{}, fmt.Errorf("尝试 %d 个 LX 候选均失败：%v", len(ranked), lastErr)
+		return saveToLibraryResult{}, lastErr
 	}
-	return saveToLibraryResult{}, errors.New("未找到可下载的 LX 音频资源")
+	return saveToLibraryResult{}, errors.New("tier 2 fallback found no matching candidate")
+}
+
+// scoreExtAudioCandidate scores a Tier 2 (Bilibili / YouTube Music) search hit
+// using core title matching, artist presence, unwanted-variant filtering, and
+// a strict <= 45s duration guardrail.
+func scoreExtAudioCandidate(hit extAudioHit, wantTitle, wantArtist string, wantDuration int) float64 {
+	if wantDuration > 0 && hit.Duration > 0 {
+		diff := hit.Duration - wantDuration
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 45 {
+			return 0
+		}
+	}
+
+	wpt := splitTitleAndIntent(wantTitle)
+	cpt := splitTitleAndIntent(hit.Title)
+	coreWant := wpt.CoreTitle
+	if coreWant == "" {
+		coreWant = strings.TrimSpace(wantTitle)
+	}
+	tSim := lxTextSim(coreWant, cpt.CoreTitle)
+	if rawSim := lxTextSim(wantTitle, hit.Title); rawSim > tSim {
+		tSim = rawSim
+	}
+	normCoreWant := lxNormalize(coreWant)
+	normHitTitle := lxNormalize(hit.Title)
+	if tSim < 0.72 && normCoreWant != "" && strings.Contains(normHitTitle, normCoreWant) {
+		if len([]rune(normCoreWant)) >= 2 {
+			tSim = 0.75
+		}
+	}
+	if tSim < 0.55 {
+		return 0
+	}
+
+	score := tSim * 0.62
+	wantArtist = strings.TrimSpace(wantArtist)
+	if wantArtist != "" && !strings.EqualFold(wantArtist, "unknown artist") {
+		aSim := artistListSimV2(wantArtist, hit.Artist)
+		if aSim < 0.72 {
+			for _, part := range splitArtists(wantArtist) {
+				if len([]rune(part)) >= 2 && strings.Contains(normHitTitle, part) {
+					if aSim < 0.72 {
+						aSim = 0.72
+					}
+					break
+				}
+			}
+		}
+		if aSim < 0.45 {
+			return 0
+		}
+		score += aSim * 0.38
+	} else {
+		score = tSim * 0.85
+	}
+
+	lowerWant := strings.ToLower(wantTitle)
+	normWant := lxNormalize(wantTitle)
+	lowerCand := strings.ToLower(hit.Title)
+	for _, bad := range []string{
+		"伴奏", "纯音乐", "instrumental", "karaoke", "dj版", "dj ", "翻唱", "cover",
+		"铃声", "高潮", "剪辑", "remix", "sped up", "slowed", "0.8x", "1.2x",
+		"钢琴版", "吉他版", "口琴", "女声版", "男声版", "烟嗓", "戏腔", "bgm", "和声", "demo", "片段",
+	} {
+		if hasUnwantedVariant(lowerCand, normHitTitle, bad) && !hasUnwantedVariant(lowerWant, normWant, bad) {
+			score -= 0.35
+		}
+	}
+	if hasUnwantedVariant(lowerCand, normHitTitle, "live") && !hasUnwantedVariant(lowerWant, normWant, "live") {
+		score -= 0.12
+	}
+
+	if wantDuration > 0 && hit.Duration > 0 {
+		diff := hit.Duration - wantDuration
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= 5 {
+			score += 0.08
+		} else if diff <= 15 {
+			score += 0.04
+		} else if diff > 30 {
+			score -= 0.12
+		}
+	}
+	return math.Max(0, math.Min(1, score))
 }
 
 var reArtistSplit = regexp.MustCompile(`(?i)\s*(?:[/,，、&;；]|\b(?:feat\.?|ft\.?|featuring)\b)\s*`)

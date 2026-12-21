@@ -6401,7 +6401,7 @@ async function renderSettings(opts = {}) {
   const isAdmin = isAdminUser();
   setViewTitle(isAdmin ? '媒体库与设置' : '偏好设置');
   applyAmbientColor(defaultAccentRGB());
-  const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes, netSettings] = await Promise.all([
+  const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes, netSettings, extSourcesRes] = await Promise.all([
     isAdmin ? api.sources().catch(() => ({ sources: [] })) : Promise.resolve({ sources: [] }),
     api.subsonicInfo(),
     isAdmin ? api.users().catch(() => ({ users: [] })) : Promise.resolve({ users: [] }),
@@ -6409,8 +6409,18 @@ async function renderSettings(opts = {}) {
     api.health().catch(() => null),
     api.downloadTargets().catch(() => ({ targets: [] })),
     isAdmin ? api.networkSettings().catch(() => ({ proxyUrl: '', configured: false })) : Promise.resolve({ proxyUrl: '', configured: false }),
+    isAdmin
+      ? api.extSourcesSettings().catch(() => ({ bilibiliEnabled: true, bilibiliSearch: false, ytmEnabled: true, ytmSearch: false, musicbrainzEnabled: true }))
+      : Promise.resolve({ bilibiliEnabled: true, bilibiliSearch: false, ytmEnabled: true, ytmSearch: false, musicbrainzEnabled: true }),
   ]);
   const lxStatus = lxRes || { enabled: false, scripts: [] };
+  const extSources = {
+    bilibiliEnabled: extSourcesRes?.bilibiliEnabled !== false,
+    bilibiliSearch: Boolean(extSourcesRes?.bilibiliSearch),
+    ytmEnabled: extSourcesRes?.ytmEnabled !== false,
+    ytmSearch: Boolean(extSourcesRes?.ytmSearch),
+    musicbrainzEnabled: extSourcesRes?.musicbrainzEnabled !== false,
+  };
   if (state.navSeq !== seq) return;
   const sources = sourcesRes.sources || [];
   const users = usersRes.users || [];
@@ -6469,37 +6479,42 @@ async function renderSettings(opts = {}) {
         <div class="media-dir-head">
           <div style="min-width:0">
             <h3 style="margin:0 0 4px">媒体目录</h3>
-            <p class="panel-desc" style="margin:0">统一管理本地文件夹与 WebDAV 远程目录；可写本地目录与 WebDAV 均支持作为下载保存目标。</p>
+            <p class="panel-desc" style="margin:0">统一管理本地文件夹、WebDAV 与远程曲库；可写本地目录与 WebDAV 均支持作为下载保存目标。</p>
           </div>
           <div class="media-dir-head-actions">
             <button class="btn btn-primary btn-sm" id="openAddLocalModalBtn" type="button">+ 本地文件夹</button>
             <button class="btn btn-secondary btn-sm" id="openAddWebdavModalBtn" type="button">+ WebDAV</button>
+            <button class="btn btn-secondary btn-sm" id="openAddSubsonicModalBtn" type="button">+ 远程曲库</button>
             <button class="btn btn-ghost btn-sm" id="settingsScanBtn" type="button">扫描全部</button>
           </div>
         </div>
         <div id="sourcesList">
           ${sources.length ? sources.map((src) => {
             const isWebdav = src.type === 'webdav';
-            const dlInfo = !isWebdav ? dlTargetById.get(src.id) : null;
+            const isSubsonic = src.type === 'subsonic';
+            const dlInfo = !isWebdav && !isSubsonic ? dlTargetById.get(src.id) : null;
             const isEnabled = src.enabled !== false;
             const roTip = '环境变量挂载的默认目录不可在界面修改或删除';
             const albumModeLabel = src.albumMode === 'folder' ? '按文件夹' : '按标签';
             const fnLabel = src.filenamePattern === 'artist-title' ? '歌手-歌名' : '歌名-歌手';
+            const typeBadge = isSubsonic
+              ? '<span class="badge badge-accent">远程曲库</span>'
+              : `<span class="badge ${isWebdav ? 'badge-accent' : ''}">${isWebdav ? 'WebDAV' : '本地'}</span>`;
             return `
             <div class="source-item ${!isEnabled ? 'is-disabled' : ''}">
               <div class="source-main">
                 <div class="source-name">
                   <span>${escapeHtml(src.name)}</span>
-                  <span class="badge ${isWebdav ? 'badge-accent' : ''}">${isWebdav ? 'WebDAV' : '本地'}</span>
-                  <span class="badge badge-muted">${albumModeLabel}</span>
-                  <span class="badge badge-muted">${fnLabel}</span>
-                  ${!isWebdav && dlInfo ? (dlInfo.writable ? '<span class="badge badge-ok">可写</span>' : '<span class="badge badge-warn">只读</span>') : ''}
+                  ${typeBadge}
+                  ${!isSubsonic ? `<span class="badge badge-muted">${albumModeLabel}</span>` : ''}
+                  ${!isSubsonic ? `<span class="badge badge-muted">${fnLabel}</span>` : ''}
+                  ${!isWebdav && !isSubsonic && dlInfo ? (dlInfo.writable ? '<span class="badge badge-ok">可写</span>' : '<span class="badge badge-warn">只读</span>') : ''}
                   ${isWebdav && isEnabled ? '<span class="badge badge-ok">支持写入</span>' : ''}
                   ${src.readOnly ? '<span class="badge badge-muted" title="只读保护目录">只读保护</span>' : ''}
                   ${!isEnabled ? '<span class="badge badge-muted">已停用</span>' : ''}
                 </div>
                 <div class="source-meta">
-                  ${escapeHtml(isWebdav ? src.url : src.path)} · ${src.trackCount || 0} 首曲目${src.hasPassword ? ' · 已保存密码' : ''}
+                  ${escapeHtml(isWebdav || isSubsonic ? src.url : src.path)} · ${src.trackCount || 0} 首曲目${src.hasPassword ? ' · 已保存密码' : ''}
                 </div>
               </div>
               <div class="source-actions">
@@ -6513,10 +6528,42 @@ async function renderSettings(opts = {}) {
                 <button class="btn btn-danger btn-sm" type="button" data-del-id="${escapeHtml(src.id)}" ${src.readOnly ? `disabled title="${roTip}"` : ''}>删除</button>
               </div>
             </div>`;
-          }).join('') : '<div class="empty-state" style="padding:24px 12px"><p style="margin:0">尚未添加任何媒体目录，点击右上角「+ 本地文件夹」或「+ WebDAV」开始。</p></div>'}
+          }).join('') : '<div class="empty-state" style="padding:24px 12px"><p style="margin:0">尚未添加任何媒体目录，点击右上角「+ 本地文件夹」「+ WebDAV」或「+ 远程曲库」开始。</p></div>'}
         </div>
       </div>
-      <div class="settings-cat-wrap" data-settings-cat="sources" style="min-width:0;max-width:100%">${buildLxSettingsHtml(lxStatus)}</div>
+      <div class="settings-cat-wrap" data-settings-cat="sources" style="min-width:0;max-width:100%">${buildLxSettingsHtml(lxStatus, `
+        <div id="extSourcesBlock" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px">内置扩展源与元数据增强</div>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="extBiliEnabledCheck" ${extSources.bilibiliEnabled ? 'checked' : ''} />
+                <span>Bilibili 音频兜底</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer${extSources.bilibiliEnabled ? '' : ';opacity:0.55'}">
+                <input type="checkbox" id="extBiliSearchCheck" ${extSources.bilibiliSearch ? 'checked' : ''} ${extSources.bilibiliEnabled ? '' : 'disabled'} />
+                <span>参与在线搜索</span>
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="extYtmEnabledCheck" ${extSources.ytmEnabled ? 'checked' : ''} />
+                <span>YouTube Music 兜底（自动复用境外代理）</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer${extSources.ytmEnabled ? '' : ';opacity:0.55'}">
+                <input type="checkbox" id="extYtmSearchCheck" ${extSources.ytmSearch ? 'checked' : ''} ${extSources.ytmEnabled ? '' : 'disabled'} />
+                <span>参与在线搜索</span>
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="extMbEnabledCheck" ${extSources.musicbrainzEnabled ? 'checked' : ''} />
+                <span>MusicBrainz / Cover Art Archive 封面增强（500px 轻量图）</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      `)}</div>
       ` : ''}
       <div class="panel-card" data-settings-cat="playback">
         <h3>外观与歌词展示</h3>
@@ -6806,6 +6853,42 @@ async function renderSettings(opts = {}) {
   renderConnectPanel();
   if (isAdmin) {
     bindLxSettingsEvents(els.viewContainer, { rerender: () => renderSettings({ preserveScroll: true }), toast: showToast, confirm: openConfirmModal, scripts: lxStatus.scripts || [] });
+    const extBiliEn = $('extBiliEnabledCheck');
+    const extBiliSearch = $('extBiliSearchCheck');
+    const extYtmEn = $('extYtmEnabledCheck');
+    const extYtmSearch = $('extYtmSearchCheck');
+    const extMbEn = $('extMbEnabledCheck');
+    const syncExtSubState = () => {
+      if (extBiliSearch && extBiliEn) {
+        extBiliSearch.disabled = !extBiliEn.checked;
+        if (extBiliSearch.parentElement) extBiliSearch.parentElement.style.opacity = extBiliEn.checked ? '' : '0.55';
+      }
+      if (extYtmSearch && extYtmEn) {
+        extYtmSearch.disabled = !extYtmEn.checked;
+        if (extYtmSearch.parentElement) extYtmSearch.parentElement.style.opacity = extYtmEn.checked ? '' : '0.55';
+      }
+    };
+    const saveExtSources = async (changedInput) => {
+      syncExtSubState();
+      const payload = {
+        bilibiliEnabled: Boolean(extBiliEn?.checked),
+        bilibiliSearch: Boolean(extBiliSearch?.checked),
+        ytmEnabled: Boolean(extYtmEn?.checked),
+        ytmSearch: Boolean(extYtmSearch?.checked),
+        musicbrainzEnabled: Boolean(extMbEn?.checked),
+      };
+      try {
+        await api.saveExtSourcesSettings(payload);
+        showToast('已保存扩展源设置', 'success');
+      } catch (err) {
+        if (changedInput) changedInput.checked = !changedInput.checked;
+        syncExtSubState();
+        showToast(`保存失败: ${err.message}`, 'error');
+      }
+    };
+    [extBiliEn, extBiliSearch, extYtmEn, extYtmSearch, extMbEn].forEach((cb) => {
+      cb?.addEventListener('change', () => saveExtSources(cb));
+    });
     $('saveOutboundProxyBtn')?.addEventListener('click', async () => {
       const input = $('outboundProxyInput');
       const btn = $('saveOutboundProxyBtn');
@@ -7197,8 +7280,65 @@ async function renderSettings(opts = {}) {
     });
   };
 
+  const openAddSubsonicSourceModal = (existing = null) => {
+    const isEdit = Boolean(existing);
+    openModal(`
+      <h3 style="margin:0 0 6px">${isEdit ? '编辑远程曲库 (OpenSubsonic)' : '添加远程曲库 (OpenSubsonic)'}</h3>
+      <p class="panel-desc" style="margin:0 0 14px">接入 Navidrome、Jellyfin（Subsonic 插件）或其他 OpenSubsonic / Subsonic 兼容服务，支持索引与串流播放。</p>
+      <form id="subsonicSourceModalForm">
+        <div class="form-grid">
+          <div class="field">
+            <label>名称</label>
+            <input name="name" required value="${escapeHtml(existing?.name || '')}" placeholder="例如：Navidrome 远程曲库" />
+          </div>
+          <div class="field">
+            <label>服务地址 (URL)</label>
+            <input name="url" type="url" required value="${escapeHtml(existing?.url || '')}" placeholder="https://music.example.com" />
+          </div>
+          <div class="field">
+            <label>用户名</label>
+            <input name="username" required value="${escapeHtml(existing?.username || '')}" placeholder="admin" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label>密码${isEdit && existing?.hasPassword ? '（留空保持不变）' : ''}</label>
+            <input name="password" type="password" ${isEdit ? '' : 'required'} placeholder="••••••" autocomplete="new-password" />
+          </div>
+        </div>
+        <div class="modal-actions" style="margin-top:18px;flex-wrap:wrap">
+          <button class="btn btn-ghost" type="button" id="cancelSubsonicModalBtn">取消</button>
+          <button class="btn btn-primary" type="submit">${isEdit ? '保存更改' : '确认添加'}</button>
+        </div>
+      </form>
+    `);
+    $('cancelSubsonicModalBtn')?.addEventListener('click', closeModal);
+    $('subsonicSourceModalForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const name = String(fd.get('name') || '').trim();
+      const url = String(fd.get('url') || '').trim();
+      const username = String(fd.get('username') || '').trim();
+      const password = String(fd.get('password') || '');
+      try {
+        if (isEdit) {
+          const payload = { name, url, username };
+          if (password !== '') payload.password = password;
+          await api.updateSource(existing.id, payload);
+          showToast('已保存远程曲库设置', 'success');
+        } else {
+          await api.createSource({ name, type: 'subsonic', url, username, password, enabled: true });
+          showToast('已添加远程曲库', 'success');
+        }
+        closeModal();
+        renderSettings({ preserveScroll: true });
+      } catch (err) {
+        showToast(`${isEdit ? '保存' : '添加'}失败: ${err.message}`, 'error');
+      }
+    });
+  };
+
   $('openAddLocalModalBtn')?.addEventListener('click', () => openSourceModal('local'));
   $('openAddWebdavModalBtn')?.addEventListener('click', () => openSourceModal('webdav'));
+  $('openAddSubsonicModalBtn')?.addEventListener('click', () => openAddSubsonicSourceModal());
 
   els.viewContainer.querySelectorAll('[data-toggle-src-id]').forEach((input) => {
     input.addEventListener('change', async () => {
@@ -7220,7 +7360,10 @@ async function renderSettings(opts = {}) {
   els.viewContainer.querySelectorAll('[data-edit-src-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const src = sources.find((s) => s.id === btn.dataset.editSrcId);
-      if (src && !src.readOnly) openSourceModal(src.type, src);
+      if (src && !src.readOnly) {
+        if (src.type === 'subsonic') openAddSubsonicSourceModal(src);
+        else openSourceModal(src.type, src);
+      }
     });
   });
 

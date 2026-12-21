@@ -69,9 +69,348 @@ function makeRequestImpl(defaultTimeoutMs) {
   };
 }
 
-// Cache compiled & initialized LX script contexts by SHA-256 of code in daemon mode.
+// Cache compiled & initialized LX & MusicFree script contexts by SHA-256 of code in daemon mode.
 const scriptCache = new Map();
 const MAX_SCRIPT_CACHE = 24;
+
+function putScriptCache(key, entry) {
+  if (scriptCache.size >= MAX_SCRIPT_CACHE) {
+    const oldest = scriptCache.keys().next().value;
+    scriptCache.delete(oldest);
+  }
+  scriptCache.set(key, entry);
+}
+
+function makeAxiosShim(defaultTimeoutMs) {
+  function buildURL(baseURL, url, params) {
+    let full = String(url || '');
+    if (baseURL && !/^https?:\/\//i.test(full)) {
+      full = String(baseURL).replace(/\/+$/, '') + '/' + full.replace(/^\/+/, '');
+    }
+    if (params && typeof params === 'object') {
+      const u = new URL(full);
+      for (const [k, v] of Object.entries(params)) {
+        if (v === undefined || v === null) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) u.searchParams.append(k, String(item));
+        } else {
+          u.searchParams.set(k, String(v));
+        }
+      }
+      full = u.toString();
+    }
+    return full;
+  }
+
+  function createInstance(defaults = {}) {
+    async function request(urlOrConfig, maybeConfig) {
+      let cfg;
+      if (typeof urlOrConfig === 'string') {
+        cfg = Object.assign({}, defaults, maybeConfig || {}, { url: urlOrConfig });
+      } else {
+        cfg = Object.assign({}, defaults, urlOrConfig || {});
+      }
+      const headers = Object.assign(
+        { 'User-Agent': 'Mozilla/5.0 (Auralis MusicFree host)', 'Accept': '*/*' },
+        defaults.headers || {},
+        cfg.headers || {},
+      );
+      const method = String(cfg.method || 'GET').toUpperCase();
+      const fullUrl = buildURL(cfg.baseURL, cfg.url, cfg.params);
+      const reqTimeout = Number(cfg.timeout) > 0 ? Number(cfg.timeout) : defaultTimeoutMs;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), Math.min(Math.max(reqTimeout, 1000), 25000));
+      try {
+        let body = cfg.data;
+        if (body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD') {
+          if (typeof body === 'object' && !(body instanceof FormData) && !(body instanceof URLSearchParams) && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)) {
+            const ctKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+            const ctVal = ctKey ? String(headers[ctKey]).toLowerCase() : '';
+            if (ctVal.includes('application/x-www-form-urlencoded')) {
+              body = new URLSearchParams(body).toString();
+            } else {
+              if (!ctKey) headers['Content-Type'] = 'application/json';
+              body = JSON.stringify(body);
+            }
+          }
+        } else {
+          body = undefined;
+        }
+        const res = await fetch(fullUrl, { method, headers, body, signal: ctrl.signal, redirect: 'follow' });
+        const respHeaders = {};
+        for (const [k, v] of res.headers.entries()) respHeaders[k] = v;
+        let data;
+        if (cfg.responseType === 'arraybuffer') {
+          data = await res.arrayBuffer();
+        } else {
+          const text = await res.text();
+          if (cfg.responseType === 'text') {
+            data = text;
+          } else {
+            const ct = String(res.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('json') || text.trimStart().startsWith('{') || text.trimStart().startsWith('[')) {
+              try { data = JSON.parse(text); } catch { data = text; }
+            } else {
+              data = text;
+            }
+          }
+        }
+        return { data, status: res.status, statusText: res.statusText, headers: respHeaders, config: cfg };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const axios = function axios(urlOrConfig, maybeConfig) {
+      return request(urlOrConfig, maybeConfig);
+    };
+    axios.request = request;
+    axios.get = (url, cfg) => request(Object.assign({}, cfg, { method: 'GET', url }));
+    axios.delete = (url, cfg) => request(Object.assign({}, cfg, { method: 'DELETE', url }));
+    axios.head = (url, cfg) => request(Object.assign({}, cfg, { method: 'HEAD', url }));
+    axios.post = (url, data, cfg) => request(Object.assign({}, cfg, { method: 'POST', url, data }));
+    axios.put = (url, data, cfg) => request(Object.assign({}, cfg, { method: 'PUT', url, data }));
+    axios.patch = (url, data, cfg) => request(Object.assign({}, cfg, { method: 'PATCH', url, data }));
+    axios.create = (newDefaults) => createInstance(Object.assign({}, defaults, newDefaults || {}));
+    axios.defaults = defaults;
+    axios.default = axios;
+    return axios;
+  }
+
+  return createInstance({});
+}
+
+function makeCryptoJSShim() {
+  function toBuf(input) {
+    if (Buffer.isBuffer(input)) return input;
+    if (input && Buffer.isBuffer(input._buf)) return input._buf;
+    if (input instanceof Uint8Array) return Buffer.from(input);
+    return Buffer.from(String(input ?? ''), 'utf8');
+  }
+  function wrapBuf(buf) {
+    return {
+      _buf: buf,
+      sigBytes: buf.length,
+      toString(encoder) {
+        if (encoder && typeof encoder.stringify === 'function') return encoder.stringify(this);
+        return buf.toString('hex');
+      },
+    };
+  }
+  const enc = {
+    Utf8: {
+      parse: (s) => wrapBuf(Buffer.from(String(s ?? ''), 'utf8')),
+      stringify: (wa) => toBuf(wa).toString('utf8'),
+    },
+    Hex: {
+      parse: (s) => wrapBuf(Buffer.from(String(s ?? ''), 'hex')),
+      stringify: (wa) => toBuf(wa).toString('hex'),
+    },
+    Base64: {
+      parse: (s) => wrapBuf(Buffer.from(String(s ?? ''), 'base64')),
+      stringify: (wa) => toBuf(wa).toString('base64'),
+    },
+    Latin1: {
+      parse: (s) => wrapBuf(Buffer.from(String(s ?? ''), 'latin1')),
+      stringify: (wa) => toBuf(wa).toString('latin1'),
+    },
+  };
+  const hashFn = (alg) => (msg) => wrapBuf(crypto.createHash(alg).update(toBuf(msg)).digest());
+  const hmacFn = (alg) => (msg, key) => wrapBuf(crypto.createHmac(alg, toBuf(key)).update(toBuf(msg)).digest());
+  const CryptoJS = {
+    enc,
+    MD5: hashFn('md5'),
+    SHA1: hashFn('sha1'),
+    SHA256: hashFn('sha256'),
+    SHA512: hashFn('sha512'),
+    HmacMD5: hmacFn('md5'),
+    HmacSHA1: hmacFn('sha1'),
+    HmacSHA256: hmacFn('sha256'),
+    mode: { CBC: 'cbc', ECB: 'ecb', CTR: 'ctr' },
+    pad: { Pkcs7: 'pkcs7', NoPadding: 'nopadding' },
+    AES: {
+      encrypt(msg, key, cfg = {}) {
+        const k = toBuf(key);
+        const mode = String(cfg.mode || 'cbc').toLowerCase();
+        const algo = `aes-${k.length * 8}-${mode}`;
+        const iv = mode === 'ecb' ? null : (cfg.iv ? toBuf(cfg.iv) : Buffer.alloc(16));
+        const cipher = crypto.createCipheriv(algo, k, iv);
+        if (cfg.padding === 'nopadding') cipher.setAutoPadding(false);
+        const out = Buffer.concat([cipher.update(toBuf(msg)), cipher.final()]);
+        const wa = wrapBuf(out);
+        return { ciphertext: wa, toString: (fmt) => fmt ? fmt.stringify(wa) : out.toString('base64') };
+      },
+      decrypt(cipherParams, key, cfg = {}) {
+        const k = toBuf(key);
+        const mode = String(cfg.mode || 'cbc').toLowerCase();
+        const algo = `aes-${k.length * 8}-${mode}`;
+        const iv = mode === 'ecb' ? null : (cfg.iv ? toBuf(cfg.iv) : Buffer.alloc(16));
+        const raw = typeof cipherParams === 'string'
+          ? Buffer.from(cipherParams, 'base64')
+          : toBuf(cipherParams?.ciphertext || cipherParams);
+        const decipher = crypto.createDecipheriv(algo, k, iv);
+        if (cfg.padding === 'nopadding') decipher.setAutoPadding(false);
+        const out = Buffer.concat([decipher.update(raw), decipher.final()]);
+        return wrapBuf(out);
+      },
+    },
+  };
+  CryptoJS.default = CryptoJS;
+  return CryptoJS;
+}
+
+function makeDayjsShim() {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  function wrapDate(d) {
+    const dt = d instanceof Date ? d : new Date(d === undefined ? Date.now() : d);
+    return {
+      format(fmt = 'YYYY-MM-DDTHH:mm:ss') {
+        return String(fmt)
+          .replace(/YYYY/g, String(dt.getFullYear()))
+          .replace(/MM/g, pad2(dt.getMonth() + 1))
+          .replace(/DD/g, pad2(dt.getDate()))
+          .replace(/HH/g, pad2(dt.getHours()))
+          .replace(/mm/g, pad2(dt.getMinutes()))
+          .replace(/ss/g, pad2(dt.getSeconds()));
+      },
+      unix: () => Math.floor(dt.getTime() / 1000),
+      valueOf: () => dt.getTime(),
+      year: () => dt.getFullYear(),
+      month: () => dt.getMonth(),
+      date: () => dt.getDate(),
+      hour: () => dt.getHours(),
+      minute: () => dt.getMinutes(),
+      second: () => dt.getSeconds(),
+      toISOString: () => dt.toISOString(),
+      toDate: () => dt,
+    };
+  }
+  const dayjs = (input) => wrapDate(input);
+  dayjs.unix = (sec) => wrapDate(Number(sec) * 1000);
+  dayjs.default = dayjs;
+  return dayjs;
+}
+
+function makeHeShim() {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  function decode(str) {
+    return String(str ?? '').replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (m, entity) => {
+      if (entity[0] === '#') {
+        const code = entity[1] === 'x' || entity[1] === 'X'
+          ? parseInt(entity.slice(2), 16)
+          : parseInt(entity.slice(1), 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+      }
+      return Object.prototype.hasOwnProperty.call(named, entity) ? named[entity] : m;
+    });
+  }
+  function encode(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+  return { decode, encode, unescape: decode, escape: encode, default: { decode, encode, unescape: decode, escape: encode } };
+}
+
+function makeQsShim() {
+  function stringify(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) sp.append(k, String(item ?? ''));
+      } else {
+        sp.append(k, String(v ?? ''));
+      }
+    }
+    return sp.toString();
+  }
+  function parse(str) {
+    const out = {};
+    const sp = new URLSearchParams(String(str ?? '').replace(/^\?/, ''));
+    for (const [k, v] of sp.entries()) {
+      if (Object.prototype.hasOwnProperty.call(out, k)) {
+        out[k] = Array.isArray(out[k]) ? [...out[k], v] : [out[k], v];
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+  return { stringify, parse, default: { stringify, parse } };
+}
+
+function makeRequireShim(defaultTimeoutMs) {
+  const axiosShim = makeAxiosShim(defaultTimeoutMs);
+  const cryptoJSShim = makeCryptoJSShim();
+  const dayjsShim = makeDayjsShim();
+  const heShim = makeHeShim();
+  const qsShim = makeQsShim();
+  const modules = {
+    axios: axiosShim,
+    'crypto-js': cryptoJSShim,
+    dayjs: dayjsShim,
+    he: heShim,
+    qs: qsShim,
+    querystring: qsShim,
+    crypto,
+    zlib,
+    buffer: { Buffer },
+    url: { URL, URLSearchParams },
+  };
+  return function requireShim(name) {
+    const key = String(name || '').replace(/^node:/, '');
+    if (Object.prototype.hasOwnProperty.call(modules, key)) {
+      return modules[key];
+    }
+    throw new Error(`Unsupported MusicFree module: ${name}`);
+  };
+}
+
+async function getOrInitMFPlugin(code, timeoutMs, useCache) {
+  const raw = String(code || '');
+  const key = 'mf:' + crypto.createHash('sha256').update(raw).digest('hex');
+  if (useCache && scriptCache.has(key)) {
+    return scriptCache.get(key);
+  }
+  const moduleObj = { exports: {} };
+  const ctx = {
+    console: silentConsole,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    URL, URLSearchParams, TextEncoder, TextDecoder, Buffer, AbortController, FormData, Headers, Request, Response,
+    fetch, atob, btoa,
+    module: moduleObj,
+    exports: moduleObj.exports,
+    require: makeRequireShim(timeoutMs),
+    process: { env: {} },
+  };
+  ctx.globalThis = ctx;
+  ctx.global = ctx;
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  new vm.Script(raw, { filename: 'musicfree-plugin.js' }).runInContext(ctx, { timeout: 8000 });
+  await new Promise((r) => setImmediate(r));
+  const exported = moduleObj.exports && moduleObj.exports.default && typeof moduleObj.exports.default === 'object'
+    ? moduleObj.exports.default
+    : moduleObj.exports;
+  if (!exported || typeof exported !== 'object') {
+    throw new Error('MusicFree plugin did not export an object');
+  }
+  const platform = typeof exported.platform === 'string' ? exported.platform.trim() : '';
+  if (!platform || (typeof exported.search !== 'function' && typeof exported.getMediaSource !== 'function')) {
+    throw new Error('not a valid MusicFree plugin (missing platform or search/getMediaSource)');
+  }
+  const entry = { mod: exported, platform };
+  if (useCache) {
+    putScriptCache(key, entry);
+  }
+  return entry;
+}
 
 async function getOrInitScript(code, timeoutMs, useCache) {
   const raw = String(code || '');
@@ -132,11 +471,7 @@ async function getOrInitScript(code, timeoutMs, useCache) {
   await new Promise((r) => setImmediate(r));
   const entry = { initedData, requestHandler };
   if (useCache) {
-    if (scriptCache.size >= MAX_SCRIPT_CACHE) {
-      const oldest = scriptCache.keys().next().value;
-      scriptCache.delete(oldest);
-    }
-    scriptCache.set(hash, entry);
+    putScriptCache(hash, entry);
   }
   return entry;
 }
@@ -152,6 +487,36 @@ async function handleRequest(input, isDaemon) {
       return { ok: true, result: out };
     }
     const timeoutMs = Math.min(Math.max(Number(input.timeoutMs) || 12000, 2000), 25000);
+    if (input.mode === 'mf_probe' || input.mode === 'mf_search' || input.mode === 'mf_media') {
+      const { mod, platform } = await getOrInitMFPlugin(input.code, timeoutMs, isDaemon && input.mode !== 'mf_probe');
+      if (input.mode === 'mf_probe') {
+        const version = mod.version != null ? String(mod.version) : '';
+        const author = mod.author != null ? String(mod.author) : '';
+        const supportedSearchType = Array.isArray(mod.supportedSearchType)
+          ? mod.supportedSearchType.map((s) => String(s))
+          : ['music'];
+        return {
+          ok: true,
+          platform,
+          version,
+          author,
+          supportedSearchType,
+          result: { platform, version, author, supportedSearchType },
+        };
+      }
+      if (input.mode === 'mf_search') {
+        if (typeof mod.search !== 'function') throw new Error('MusicFree plugin has no search function');
+        const res = await mod.search(String(input.query || ''), Number(input.page) || 1, 'music');
+        const isEnd = !!(res && res.isEnd);
+        const data = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
+        return { ok: true, result: { isEnd, data } };
+      }
+      if (input.mode === 'mf_media') {
+        if (typeof mod.getMediaSource !== 'function') throw new Error('MusicFree plugin has no getMediaSource function');
+        const res = await mod.getMediaSource(input.musicItem, String(input.quality || 'standard'));
+        return { ok: true, result: res === undefined ? null : res };
+      }
+    }
     const { initedData, requestHandler } = await getOrInitScript(input.code, timeoutMs, isDaemon && input.mode === 'request');
     if (input.mode === 'probe') {
       if (!initedData || !initedData.sources) throw new Error('script did not send inited event');

@@ -144,6 +144,9 @@ export const api = {
     request('/api/settings/network', { method: 'PUT', body: JSON.stringify(payload) }),
   testNetworkProxy: (payload = {}) =>
     request('/api/settings/network/test', { method: 'POST', body: JSON.stringify(payload) }),
+  extSourcesSettings: () => request('/api/settings/ext-sources'),
+  saveExtSourcesSettings: (payload = {}) =>
+    request('/api/settings/ext-sources', { method: 'PUT', body: JSON.stringify(payload) }),
   uploadTrackCover: async (id, file) => {
     const fd = new FormData();
     fd.append('file', file);

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"openmusic/server/internal/lxsource"
@@ -26,11 +27,25 @@ import (
 // handleLX is the REST surface for the optional LX custom-source host.
 // All routes are under /api/lx/* and only active while the user enables LX in settings.
 func (s *Server) handleLX(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/lx/")
+	switch path {
+	case "search":
+		s.handleLXSearch(w, r)
+		return
+	case "resolve":
+		s.handleLXResolve(w, r)
+		return
+	case "stream":
+		s.handleLXStream(w, r)
+		return
+	case "save-to-library":
+		s.handleLXSaveToLibrary(w, r)
+		return
+	}
 	if s.LX == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "LX source manager unavailable"})
 		return
 	}
-	path := strings.TrimPrefix(r.URL.Path, "/api/lx/")
 	switch path {
 	case "status":
 		if r.Method != http.MethodGet {
@@ -92,37 +107,9 @@ func (s *Server) handleLX(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"script": sc})
 	case "search":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w)
-			return
-		}
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-		res := s.LX.Search(r.Context(), r.URL.Query().Get("q"), r.URL.Query().Get("source"), page, limit)
-		resp := map[string]any{"results": res.Results, "total": res.Total}
-		if len(res.Errors) > 0 {
-			resp["errors"] = res.Errors
-		}
-		writeJSON(w, http.StatusOK, resp)
+		s.handleLXSearch(w, r)
 	case "resolve":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w)
-			return
-		}
-		var body struct {
-			Token   string `json:"token"`
-			Quality string `json:"quality"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-			return
-		}
-		res, err := s.LX.ResolveToken(r.Context(), body.Token, body.Quality)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
+		s.handleLXResolve(w, r)
 	case "stream":
 		s.handleLXStream(w, r)
 	case "save-to-library":
@@ -204,13 +191,176 @@ func (s *Server) handleLXSourceByID(w http.ResponseWriter, r *http.Request, rest
 	}
 }
 
+func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+
+	var results []lxsource.SearchResult
+	var errs []string
+	total := 0
+
+	extCfg := s.getExtSourcesConfig()
+	wantLX := source != "bili" && source != "ytm"
+	wantBili := extCfg.BilibiliEnabled && extCfg.BilibiliSearch && (source == "" || source == "all" || source == "bili")
+	wantYTM := extCfg.YTMEnabled && extCfg.YTMSearch && (source == "" || source == "all" || source == "ytm")
+
+	extLimit := limit
+	if extLimit <= 0 || extLimit > 10 {
+		extLimit = 10
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	if wantLX && s.LX != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := s.LX.Search(r.Context(), q, source, page, limit)
+			mu.Lock()
+			results = append(results, res.Results...)
+			total += res.Total
+			errs = append(errs, res.Errors...)
+			mu.Unlock()
+		}()
+	}
+
+	if wantBili && q != "" && (page <= 1) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hits, err := searchBilibiliAudio(r.Context(), q, extLimit)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, "Bilibili: "+err.Error())
+				return
+			}
+			for _, h := range hits {
+				results = append(results, h.toLXSearchResult())
+			}
+			total += len(hits)
+		}()
+	}
+
+	if wantYTM && q != "" && (page <= 1) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hits, err := searchYouTubeMusic(r.Context(), s.overseasHTTPClient(12*time.Second), q, extLimit)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, "YouTube Music: "+err.Error())
+				return
+			}
+			for _, h := range hits {
+				results = append(results, h.toLXSearchResult())
+			}
+			total += len(hits)
+		}()
+	}
+
+	wg.Wait()
+	if results == nil {
+		results = []lxsource.SearchResult{}
+	}
+	resp := map[string]any{"results": results, "total": total}
+	if len(errs) > 0 {
+		resp["errors"] = errs
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleLXResolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		Token   string `json:"token"`
+		Quality string `json:"quality"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	tok := strings.TrimSpace(body.Token)
+	if strings.HasPrefix(tok, "bili:") {
+		bvid := strings.TrimPrefix(tok, "bili:")
+		rawURL, headers, err := resolveBilibiliAudioURL(r.Context(), bvid)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Bilibili 解析失败：" + err.Error()})
+			return
+		}
+		ticketTok := putExtStreamTicket(rawURL, bvid+".m4a", headers, false)
+		writeJSON(w, http.StatusOK, &lxsource.ResolveResult{
+			URL:       rawURL,
+			StreamURL: "/api/lx/stream?token=" + ticketTok,
+			Quality:   "128k",
+			ScriptID:  "builtin-bili",
+			Source:    "bili",
+		})
+		return
+	}
+	if strings.HasPrefix(tok, "ytm:") {
+		vid := strings.TrimPrefix(tok, "ytm:")
+		rawURL, err := resolveYouTubeAudioURL(r.Context(), vid, s.getOutboundProxyRaw())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "YouTube Music 解析失败：" + err.Error()})
+			return
+		}
+		ticketTok := putExtStreamTicket(rawURL, vid+".m4a", map[string]string{"User-Agent": extChromeUA}, true)
+		writeJSON(w, http.StatusOK, &lxsource.ResolveResult{
+			URL:       rawURL,
+			StreamURL: "/api/lx/stream?token=" + ticketTok,
+			Quality:   "128k",
+			ScriptID:  "builtin-ytm",
+			Source:    "ytm",
+		})
+		return
+	}
+	if s.LX == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "LX source manager unavailable"})
+		return
+	}
+	res, err := s.LX.ResolveToken(r.Context(), tok, body.Quality)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w)
 		return
 	}
-	rawURL, name, ok := s.LX.GetTicket(r.URL.Query().Get("token"))
-	if !ok {
+	tok := r.URL.Query().Get("token")
+	var rawURL, name string
+	var extraHeaders map[string]string
+	useProxy := false
+	if extT, ok := getExtStreamTicket(tok); ok {
+		rawURL = extT.URL
+		name = extT.Name
+		extraHeaders = extT.Headers
+		useProxy = extT.UseOverseasProxy
+	} else if s.LX != nil {
+		u, n, ok := s.LX.GetTicket(tok)
+		if !ok {
+			http.Error(w, "LX 源接口播放令牌已失效或不存在，请重新解析", http.StatusNotFound)
+			return
+		}
+		rawURL = u
+		name = n
+	} else {
 		http.Error(w, "LX 源接口播放令牌已失效或不存在，请重新解析", http.StatusNotFound)
 		return
 	}
@@ -227,7 +377,12 @@ func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Range", rng)
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX playback proxy)")
-	resp, err := lxStreamHTTPClient.Do(req)
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := s.extDownloadHTTPClient(useProxy).Do(req)
 	if err != nil {
 		http.Error(w, "LX 源接口音频连接失败："+err.Error(), http.StatusBadGateway)
 		return
@@ -568,6 +723,134 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		return saveToLibraryResult{}, http.StatusBadRequest, fmt.Errorf("token or streamToken is required")
 	}
 
+	// Resolve upstream audio URL (supports ext_ tickets, bili:/ytm: tokens, and LX tokens)
+	var rawURL, suggestedName, resolvedQuality string
+	var extraHeaders map[string]string
+
+	if st := strings.TrimSpace(body.StreamToken); st != "" {
+		if extT, ok := getExtStreamTicket(st); ok {
+			if body.LosslessOnly {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, lxsource.ErrNoLosslessSource
+			}
+			rawURL = extT.URL
+			suggestedName = extT.Name
+			resolvedQuality = "128k"
+			extraHeaders = make(map[string]string, len(extT.Headers)+1)
+			for k, v := range extT.Headers {
+				extraHeaders[k] = v
+			}
+			if extT.UseOverseasProxy {
+				extraHeaders["X-Auralis-Use-Proxy"] = "1"
+			}
+		} else if s.LX != nil {
+			if u, name, ok := s.LX.GetTicket(st); ok {
+				rawURL = u
+				suggestedName = name
+				resolvedQuality = body.Quality
+			}
+		}
+	}
+
+	tok := strings.TrimSpace(body.Token)
+	if rawURL == "" && tok != "" {
+		switch {
+		case strings.HasPrefix(tok, "ext_"):
+			if extT, ok := getExtStreamTicket(tok); ok {
+				if body.LosslessOnly {
+					return saveToLibraryResult{}, http.StatusUnprocessableEntity, lxsource.ErrNoLosslessSource
+				}
+				rawURL = extT.URL
+				suggestedName = extT.Name
+				resolvedQuality = "128k"
+				extraHeaders = make(map[string]string, len(extT.Headers)+1)
+				for k, v := range extT.Headers {
+					extraHeaders[k] = v
+				}
+				if extT.UseOverseasProxy {
+					extraHeaders["X-Auralis-Use-Proxy"] = "1"
+				}
+			}
+		case strings.HasPrefix(tok, "bili:"):
+			if body.LosslessOnly {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, lxsource.ErrNoLosslessSource
+			}
+			bvid := strings.TrimPrefix(tok, "bili:")
+			u, hdrs, err := resolveBilibiliAudioURL(ctx, bvid)
+			if err != nil {
+				return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("Bilibili 音频解析失败：%w", err)
+			}
+			rawURL = u
+			extraHeaders = hdrs
+			suggestedName = bvid + ".m4a"
+			resolvedQuality = "128k"
+		case strings.HasPrefix(tok, "ytm:"):
+			if body.LosslessOnly {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, lxsource.ErrNoLosslessSource
+			}
+			vid := strings.TrimPrefix(tok, "ytm:")
+			u, err := resolveYouTubeAudioURL(ctx, vid, s.getOutboundProxyRaw())
+			if err != nil {
+				return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("YouTube Music 音频解析失败：%w", err)
+			}
+			rawURL = u
+			extraHeaders = map[string]string{
+				"User-Agent":          extChromeUA,
+				"X-Auralis-Use-Proxy": "1",
+			}
+			suggestedName = vid + ".m4a"
+			resolvedQuality = "128k"
+		default:
+			if s.LX != nil {
+				if u, name, ok := s.LX.GetTicket(tok); ok {
+					rawURL = u
+					suggestedName = name
+					resolvedQuality = body.Quality
+				} else {
+					res, err := s.LX.ResolveTokenWithOptions(ctx, tok, strings.TrimSpace(body.Quality), lxsource.ResolveOptions{LosslessOnly: body.LosslessOnly})
+					if err != nil {
+						if errors.Is(err, lxsource.ErrNoLosslessSource) {
+							return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
+						}
+						msg := err.Error()
+						if !strings.Contains(msg, "LX 源") {
+							msg = "LX 源接口解析失败：" + msg
+						}
+						return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("%s", msg)
+					}
+					rawURL = res.URL
+					resolvedQuality = res.Quality
+				}
+			}
+		}
+	}
+
+	if rawURL == "" {
+		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("LX 源接口未返回有效音频下载地址")
+	}
+	if resolvedQuality != "" {
+		body.Quality = resolvedQuality
+	}
+	if strings.TrimSpace(body.Title) == "" && suggestedName != "" {
+		body.Title = strings.TrimSuffix(suggestedName, filepath.Ext(suggestedName))
+	}
+	return s.executeSaveFromExternalURL(ctx, rawURL, extraHeaders, body, onProgress)
+}
+
+func (s *Server) executeSaveFromExternalURL(
+	ctx context.Context,
+	rawURL string,
+	extraHeaders map[string]string,
+	body saveToLibraryParams,
+	onProgress downloadProgressFunc,
+) (saveToLibraryResult, int, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("音频下载地址为空")
+	}
+	if err := lxsource.ValidateExternalAudioURL(rawURL); err != nil {
+		return saveToLibraryResult{}, http.StatusBadGateway, err
+	}
+
 	// 1. Resolve target local or WebDAV source
 	var targetSrc model.Source
 	var oldTrack model.Track
@@ -661,44 +944,10 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		return saveToLibraryResult{}, http.StatusForbidden, fmt.Errorf("目录「%s」为只读权限，无法直接写入，请挂载为读写或选择其他目录", targetSrc.Name)
 	}
 
-	// 2. Resolve upstream audio URL
-	var rawURL, suggestedName, resolvedQuality string
-	if st := strings.TrimSpace(body.StreamToken); st != "" && s.LX != nil {
-		if u, name, ok := s.LX.GetTicket(st); ok {
-			rawURL = u
-			suggestedName = name
-			resolvedQuality = body.Quality
-		}
-	}
-	if rawURL == "" && strings.TrimSpace(body.Token) != "" && s.LX != nil {
-		if u, name, ok := s.LX.GetTicket(strings.TrimSpace(body.Token)); ok {
-			rawURL = u
-			suggestedName = name
-			resolvedQuality = body.Quality
-		} else {
-			res, err := s.LX.ResolveTokenWithOptions(ctx, strings.TrimSpace(body.Token), strings.TrimSpace(body.Quality), lxsource.ResolveOptions{LosslessOnly: body.LosslessOnly})
-			if err != nil {
-				if errors.Is(err, lxsource.ErrNoLosslessSource) {
-					return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
-				}
-				msg := err.Error()
-				if !strings.Contains(msg, "LX 源") {
-					msg = "LX 源接口解析失败：" + msg
-				}
-				return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("%s", msg)
-			}
-			rawURL = res.URL
-			resolvedQuality = res.Quality
-		}
-	}
-	if rawURL == "" {
-		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("LX 源接口未返回有效音频下载地址")
-	}
-	if err := lxsource.ValidateExternalAudioURL(rawURL); err != nil {
-		return saveToLibraryResult{}, http.StatusBadGateway, err
-	}
+	suggestedName := ""
+	resolvedQuality := strings.TrimSpace(body.Quality)
 
-	// 3. Compute safe relative directory segments
+	// 2. Compute safe relative directory segments
 	relParts := sanitizeSubDirParts(body.SubDir)
 	if body.OrganizeByArtistAlbum || body.Organize {
 		artistPart := sanitizePathSegment(body.Artist)
@@ -712,13 +961,23 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		relParts = append(relParts, artistPart, albumPart)
 	}
 
-	// 4. Download audio stream
+	// 3. Download audio stream
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return saveToLibraryResult{}, http.StatusBadGateway, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX library saver)")
-	resp, err := lxStreamHTTPClient.Do(req)
+	useProxy := false
+	for k, v := range extraHeaders {
+		if strings.EqualFold(k, "X-Auralis-Use-Proxy") {
+			useProxy = v == "1" || strings.EqualFold(v, "true")
+			continue
+		}
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := s.extDownloadHTTPClient(useProxy).Do(req)
 	if err != nil {
 		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("LX 源接口音频下载失败：%w", err)
 	}
