@@ -11,6 +11,7 @@ import {
   getDownloadDowngradePolicy,
   isLxQualityDowngraded,
   lxQualityLabel,
+  normalizeQualityId,
   setDownloadDestination,
   setDownloadDowngradePolicy,
   setSessionAutoAcceptDowngrade,
@@ -275,6 +276,7 @@ const els = {
   stageCurrentTime: $('stageCurrentTime'),
   stageSeekBar: $('stageSeekBar'),
   stageDurationTime: $('stageDurationTime'),
+  stageQualityPill: $('stageQualityPill'),
   stageShuffleBtn: $('stageShuffleBtn'),
   stagePrevBtn: $('stagePrevBtn'),
   stagePlayBtn: $('stagePlayBtn'),
@@ -320,6 +322,7 @@ const els = {
   playerCoverWrap: $('playerCoverWrap'),
   playerCover: $('playerCover'),
   playerTitle: $('playerTitle'),
+  playerQualityChip: $('playerQualityChip'),
   playerArtist: $('playerArtist'),
   playerStarBtn: $('playerStarBtn'),
   shuffleBtn: $('shuffleBtn'),
@@ -356,6 +359,21 @@ const els = {
 
 let lastPublishAt = 0;
 let lastSessionSaveAt = 0;
+let suppressConnectPublish = false;
+
+function pauseLocalSilently() {
+  if (player.audio.paused) return;
+  suppressConnectPublish = true;
+  let cleared = false;
+  const clearGuard = () => {
+    if (cleared) return;
+    cleared = true;
+    suppressConnectPublish = false;
+  };
+  player.audio.addEventListener('pause', () => setTimeout(clearGuard, 0), { once: true });
+  setTimeout(clearGuard, 400);
+  player.audio.pause();
+}
 
 function savePlaybackSession(force = false) {
   const now = Date.now();
@@ -602,6 +620,7 @@ const player = new Player($('audioEl'), {
     }
   },
   onStateChange: (playing) => {
+    if (playing) suppressConnectPublish = false;
     document.documentElement.classList.toggle('is-playing', Boolean(playing));
     const iconSvg = playing
       ? '<path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>'
@@ -671,7 +690,21 @@ const connect = new ConnectClient({
   },
   onRemoteState: (remoteState) => {
     state.remoteState = remoteState || null;
+    const activeId = remoteState?.activeDeviceId || '';
+    const isOtherOnline = Boolean(
+      activeId &&
+      activeId !== connect.deviceId &&
+      (state.connectDevices || []).some((d) => d.deviceId === activeId)
+    );
+    if (isOtherOnline && remoteState?.playing === true && !player.audio.paused) {
+      const dev = (state.connectDevices || []).find((d) => d.deviceId === activeId);
+      const name = dev?.name || '其他设备';
+      pauseLocalSilently();
+      showToast(`已在 ${name} 开始播放，本机已暂停`, 'info');
+    }
+    renderConnectPopover();
     renderRemoteControlBanner();
+    if (state.view === 'settings') renderConnectPanel();
   },
   onTransfer: async (targetDeviceId, remoteState) => {
     if (remoteState) state.remoteState = remoteState;
@@ -699,20 +732,17 @@ const connect = new ConnectClient({
           }
         }
         if (tracks.length && startIdx >= 0) {
-          player.playQueue(tracks, startIdx);
           const targetSec = typeof remoteState.positionMs === 'number'
             ? remoteState.positionMs / 1000
             : (remoteState.positionSec || 0);
-          if (targetSec > 1) {
-            setTimeout(() => player.seekSeconds(targetSec), 350);
-          }
+          player.playQueue(tracks, startIdx, { startPositionSec: targetSec > 0.5 ? targetSec : 0 });
           showToast('已接管多端播放', 'success');
         }
       } catch {
         // ignore transfer error
       }
     } else if (targetDeviceId !== connect.deviceId && !player.audio.paused) {
-      player.audio.pause();
+      pauseLocalSilently();
       showToast('播放已切换至其他设备');
     }
     renderConnectPopover();
@@ -722,7 +752,17 @@ const connect = new ConnectClient({
   onCommand: (msg) => {
     if (msg.targetDeviceId && msg.targetDeviceId !== connect.deviceId) return;
     if (msg.type === 'command_play') player.audio.play().catch(() => {});
-    if (msg.type === 'command_pause') player.audio.pause();
+    if (msg.type === 'command_pause') {
+      if (msg.reason === 'superseded') {
+        if (!player.audio.paused) {
+          const name = msg.byDeviceName || '其他设备';
+          pauseLocalSilently();
+          showToast(`已在 ${name} 开始播放，本机已暂停`, 'info');
+        }
+      } else {
+        player.audio.pause();
+      }
+    }
     if (msg.type === 'command_next') player.next();
     if (msg.type === 'command_prev') player.prev();
     if (msg.type === 'command_volume' && typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
@@ -742,50 +782,70 @@ function renderRemoteControlBanner() {
   const el = els.remoteControlBanner;
   if (!el) return;
   const rs = state.remoteState;
-  const activeDevice = (state.connectDevices || []).find((d) => d.active);
-  const activeId = activeDevice?.deviceId || connect.activeDeviceId;
+  const activeId = rs?.activeDeviceId || '';
+  const activeDev = activeId ? (state.connectDevices || []).find((d) => d.deviceId === activeId) : null;
+  const isPlaying = Boolean(rs?.playing);
   const bannerKey = activeId + '|' + (rs?.trackId || '') + '|' + (rs?.title || '');
   const isOtherActive = Boolean(
     state.connectOnline &&
     rs &&
     activeId &&
     activeId !== connect.deviceId &&
-    (state.connectDevices || []).some((d) => d.deviceId === activeId) &&
-    rs.playing &&
+    activeDev &&
+    rs.trackId &&
     state.remoteBannerDismissedKey !== bannerKey
   );
   if (!isOtherActive) {
     el.classList.add('hidden');
     el.innerHTML = '';
+    el.dataset.bannerSig = '';
     document.body.classList.remove('has-remote-banner');
     return;
   }
-  const dev = (state.connectDevices || []).find((d) => d.deviceId === activeId);
-  const devName = dev?.name || '其他设备';
+  const devName = activeDev.name || '其他设备';
   const trackLabel = rs.title
     ? `${rs.title}${rs.artist ? ` - ${rs.artist}` : ''}`
-    : '正在播放';
-  const bannerSig = bannerKey + '|1|' + devName;
+    : '未知曲目';
+  const pausedTitle = rs.title || '未知曲目';
+  const bannerSig = bannerKey + '|' + (isPlaying ? '1' : '0') + '|' + devName;
   if (el.dataset.bannerSig === bannerSig && !el.classList.contains('hidden')) return;
   el.dataset.bannerSig = bannerSig;
-  el.innerHTML = `
-    <div class="remote-banner-info" id="remoteBannerInfo" title="点击打开设备列表">
-      <span class="remote-banner-dot is-playing" aria-hidden="true"></span>
-      <span class="remote-banner-text">正在 <strong>${escapeHtml(devName)}</strong> 上播放 · ${escapeHtml(trackLabel)}</span>
-    </div>
-    <div class="remote-banner-actions">
+  const statusHtml = isPlaying
+    ? `正在 <strong>${escapeHtml(devName)}</strong> 上播放 · ${escapeHtml(trackLabel)}`
+    : `已在 <strong>${escapeHtml(devName)}</strong> 上暂停 · ${escapeHtml(pausedTitle)}`;
+  const controlsHtml = isPlaying
+    ? `
+      <button type="button" class="remote-ctrl-btn" id="remotePrevBtn" title="远程上一首">上一首</button>
       <button type="button" class="remote-ctrl-btn" id="remoteTogglePlayBtn" title="暂停远程设备">暂停</button>
+      <button type="button" class="remote-ctrl-btn" id="remoteNextBtn" title="远程下一首">下一首</button>
       <button type="button" class="remote-takeover-btn" id="remoteTakeoverBtn">在此设备播放</button>
       <button type="button" class="remote-ctrl-btn" id="remoteDismissBtn" title="收起提示" aria-label="收起远程控制提示">✕</button>
+    `
+    : `
+      <button type="button" class="remote-ctrl-btn" id="remoteTogglePlayBtn" title="继续播放远程设备">继续播放</button>
+      <button type="button" class="remote-takeover-btn" id="remoteTakeoverBtn">在此设备播放</button>
+      <button type="button" class="remote-ctrl-btn" id="remoteDismissBtn" title="收起提示" aria-label="收起远程控制提示">✕</button>
+    `;
+  el.innerHTML = `
+    <div class="remote-banner-info" id="remoteBannerInfo" title="点击打开设备列表">
+      <span class="remote-banner-dot ${isPlaying ? 'is-playing' : ''}" aria-hidden="true"></span>
+      <span class="remote-banner-text">${statusHtml}</span>
     </div>
+    <div class="remote-banner-actions">${controlsHtml}</div>
   `;
   el.classList.remove('hidden');
   document.body.classList.add('has-remote-banner');
   $('remoteBannerInfo')?.addEventListener('click', () => {
     els.connectToggleBtn?.click();
   });
+  $('remotePrevBtn')?.addEventListener('click', () => {
+    connect.sendCommand('command_prev');
+  });
+  $('remoteNextBtn')?.addEventListener('click', () => {
+    connect.sendCommand('command_next');
+  });
   $('remoteTogglePlayBtn')?.addEventListener('click', () => {
-    connect.sendCommand('command_pause');
+    connect.sendCommand(isPlaying ? 'command_pause' : 'command_play');
   });
   $('remoteTakeoverBtn')?.addEventListener('click', () => {
     connect.transferTo(connect.deviceId);
@@ -797,6 +857,10 @@ function renderRemoteControlBanner() {
 }
 
 function publishConnectState(force) {
+  if (suppressConnectPublish) return;
+  if (player._restoringSession) return;
+  const isPlaying = !player.audio.paused;
+  if (!isPlaying && state.remoteState?.activeDeviceId !== connect.deviceId) return;
   const now = Date.now();
   if (!force && now - lastPublishAt < 4000) return;
   const cur = player.currentTrack();
@@ -811,7 +875,7 @@ function publishConnectState(force) {
     queue: player.queue,
     volume: player.volume,
     positionMs: Number.isFinite(player.audio.currentTime) ? Math.round(player.audio.currentTime * 1000) : 0,
-    playing: !player.audio.paused,
+    playing: isPlaying,
   });
 }
 
@@ -1394,62 +1458,223 @@ function loadNowArtistAbout(cur) {
   });
 }
 
-function describeActiveQuality(track) {
+const REPLACE_QUALITY_KEY = 'openmusic_replace_quality';
+
+function getReplaceQuality() {
+  try {
+    const saved = localStorage.getItem(REPLACE_QUALITY_KEY);
+    if (saved) return normalizeQualityId(saved);
+  } catch {}
+  return player.downloadQuality;
+}
+
+function setReplaceQuality(q) {
+  const norm = normalizeQualityId(q || player.downloadQuality);
+  try { localStorage.setItem(REPLACE_QUALITY_KEY, norm); } catch {}
+  return norm;
+}
+
+function describeTrackQuality(track) {
   if (!track) {
-    const localQ = toLocalStreamQuality(player.quality);
+    const pref = normalizeQualityId(player.quality);
+    const localQ = toLocalStreamQuality(pref);
+    const tier = pref === 'hires' ? 'hires' : pref === 'original' ? 'lossless' : pref === 'mp3-320' ? 'high' : 'standard';
     return {
-      pill: shortUnifiedQuality(player.quality),
-      detail: `全局音质偏好 · ${formatUnifiedQuality(player.quality)}`,
-      mode: localQ === 'original' ? 'lossless' : 'transcode',
+      tier,
+      shortLabel: shortUnifiedQuality(pref),
+      fullLabel: `全局音质偏好 · ${formatUnifiedQuality(pref)}`,
+      format: '',
+      bitrate: '',
+      size: '',
+      sourceLabel: '全局偏好',
+      modeLabel: localQ === 'original' ? '原盘直出' : 'FFmpeg 转码',
     };
   }
+  const size = track.size ? formatMB(track.size) : '';
   if (track.sourceType === 'lx') {
-    const qLabel = lxQualityLabel(track.lxQuality || toLxQuality(player.quality));
+    const lxQ = String(track.lxQuality || toLxQuality(player.quality) || '').toLowerCase();
+    const tier = ['hires', 'flac24bit', 'master', 'atmos'].includes(lxQ)
+      ? 'hires'
+      : lxQ === 'flac'
+        ? 'lossless'
+        : lxQ === '320k'
+          ? 'high'
+          : 'standard';
+    const format = track.suffix
+      ? String(track.suffix).toUpperCase()
+      : (tier === 'hires' || tier === 'lossless' ? 'FLAC' : 'MP3');
+    const bitrate = track.bitRate
+      ? `${track.bitRate} kbps`
+      : (lxQ === '320k' ? '320 kbps' : lxQ === '128k' ? '128 kbps' : '');
+    const qLabel = lxQualityLabel(lxQ);
+    const shortLabel = tier === 'hires'
+      ? 'Hi-Res'
+      : tier === 'lossless'
+        ? '无损'
+        : lxQ === '320k'
+          ? '320k'
+          : lxQ === '128k'
+            ? '128k'
+            : (qLabel.replace(/^(省流|标准|极高|无损|母带)\s*/, '') || 'LX');
     return {
-      pill: qLabel.replace(/^(省流|标准|极高|无损|母带)\s*/, '') || 'LX',
-      detail: `在线音源 · ${qLabel}`,
-      mode: 'lx',
+      tier,
+      shortLabel,
+      fullLabel: `LX 在线 · ${qLabel}${bitrate ? ` · ${bitrate}` : ''}`,
+      format,
+      bitrate,
+      size,
+      sourceLabel: track.sourceName ? `LX · ${track.sourceName}` : 'LX 在线音源',
+      modeLabel: '在线直连',
     };
   }
-  const suffix = String(track.suffix || 'AUDIO').toUpperCase();
+  const srcSuffix = String(track.suffix || 'AUDIO').toUpperCase();
+  const sourceLabel = track.sourceType === 'webdav' ? 'WebDAV 曲库' : '本地曲库';
+  const bitRateNum = Number(track.bitRate) || 0;
+  const lossless = isLosslessSuffix(track.suffix);
+  const isHiRes = lossless && (bitRateNum >= 1500 || Number(track.sampleRate) > 48000 || Number(track.bitDepth) >= 24);
+
   if (offline.willUseCache(track.id, player.quality)) {
     const cached = offline.getCachedMeta(track.id);
-    const cq = cached?.quality || 'original';
+    const cq = normalizeQualityId(cached?.quality || 'original');
+    if (toLocalStreamQuality(cq) === 'original') {
+      const tier = isHiRes ? 'hires' : lossless ? 'lossless' : bitRateNum >= 256 ? 'high' : 'standard';
+      const bitrate = bitRateNum ? `${bitRateNum} kbps` : '';
+      return {
+        tier,
+        shortLabel: isHiRes ? '离线 Hi-Res' : lossless ? '离线无损' : `离线 ${srcSuffix}`,
+        fullLabel: `离线缓存 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`,
+        format: srcSuffix,
+        bitrate,
+        size,
+        sourceLabel,
+        modeLabel: '离线缓存',
+      };
+    }
+    const outFmt = cq === 'opus-128' ? 'OPUS' : 'MP3';
+    const outBr = cq === 'opus-128' ? '128 kbps' : '320 kbps';
     return {
-      pill: `离线 ${shortUnifiedQuality(cq)}`,
-      detail: `离线缓存 · ${formatUnifiedQuality(cq)}`,
-      mode: 'offline',
+      tier: cq === 'mp3-320' ? 'high' : 'standard',
+      shortLabel: `离线 ${shortUnifiedQuality(cq)}`,
+      fullLabel: `离线缓存 · ${outFmt} ${outBr}`,
+      format: outFmt,
+      bitrate: outBr,
+      size,
+      sourceLabel,
+      modeLabel: '离线缓存',
     };
   }
+
   const localQ = toLocalStreamQuality(player.quality);
   if (localQ !== 'original') {
+    const outFmt = localQ === 'opus-128' ? 'OPUS' : 'MP3';
+    const outBr = localQ === 'opus-128' ? '128 kbps' : localQ === 'mp3-192' ? '192 kbps' : '320 kbps';
     return {
-      pill: shortUnifiedQuality(player.quality),
-      detail: `转码输出 · ${formatUnifiedQuality(player.quality)} (源 ${suffix})`,
-      mode: 'transcode',
+      tier: localQ === 'mp3-320' ? 'high' : 'standard',
+      shortLabel: shortUnifiedQuality(player.quality),
+      fullLabel: `FFmpeg 转码 · ${outFmt} ${outBr}（源 ${srcSuffix}）`,
+      format: `${outFmt} (源 ${srcSuffix})`,
+      bitrate: outBr,
+      size,
+      sourceLabel,
+      modeLabel: 'FFmpeg 转码',
     };
   }
-  const lossless = isLosslessSuffix(track.suffix);
+
+  const tier = isHiRes ? 'hires' : lossless ? 'lossless' : bitRateNum >= 256 ? 'high' : 'standard';
+  const bitrate = bitRateNum ? `${bitRateNum} kbps` : '';
+  const shortLabel = isHiRes
+    ? 'Hi-Res'
+    : lossless
+      ? '无损'
+      : (bitRateNum ? `${srcSuffix} ${bitRateNum}k` : srcSuffix);
+  const fullLabel = isHiRes
+    ? `Hi-Res 原盘直出 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`
+    : lossless
+      ? `无损原盘直出 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`
+      : `原盘直出 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`;
   return {
-    pill: lossless ? '无损' : suffix,
-    detail: lossless
-      ? `无损直出 · ${suffix}`
-      : `原盘直出 · ${suffix}${track.bitRate ? ` · ${track.bitRate} kbps` : ''}`,
-    mode: lossless ? 'lossless' : 'original',
+    tier,
+    shortLabel,
+    fullLabel,
+    format: srcSuffix,
+    bitrate,
+    size,
+    sourceLabel,
+    modeLabel: '原盘直出',
   };
 }
 
+function describeActiveQuality(track) {
+  const q = describeTrackQuality(track);
+  const mode = q.modeLabel === '离线缓存'
+    ? 'offline'
+    : q.modeLabel === '在线直连'
+      ? 'lx'
+      : q.modeLabel === 'FFmpeg 转码'
+        ? 'transcode'
+        : (q.tier === 'hires' || q.tier === 'lossless')
+          ? 'lossless'
+          : 'original';
+  return {
+    pill: q.shortLabel,
+    detail: q.fullLabel,
+    mode,
+    tier: q.tier,
+    spec: q,
+  };
+}
+
+function applyQualityTierClasses(el, tier, isOffline = false) {
+  if (!el) return;
+  el.classList.toggle('is-hires', tier === 'hires');
+  el.classList.toggle('is-lossless', tier === 'lossless');
+  el.classList.toggle('is-high', tier === 'high');
+  el.classList.toggle('is-standard', tier === 'standard');
+  el.classList.toggle('is-offline', Boolean(isOffline));
+}
+
 function syncQualityBadge() {
+  const cur = player.currentTrack();
+  const info = describeActiveQuality(cur);
+  const q = info.spec;
+  const isOfflineMode = info.mode === 'offline';
   if (els.qualityBadgeBtn) {
-    const info = describeActiveQuality(player.currentTrack());
     els.qualityBadgeBtn.textContent = info.pill;
     els.qualityBadgeBtn.title = `${info.detail}（点击调整全局音质偏好）`;
-    els.qualityBadgeBtn.classList.toggle('is-lossless', info.mode === 'lossless');
-    els.qualityBadgeBtn.classList.toggle('is-offline', info.mode === 'offline');
+    els.qualityBadgeBtn.classList.toggle('is-lossless', info.mode === 'lossless' || q.tier === 'hires');
+    els.qualityBadgeBtn.classList.toggle('is-offline', isOfflineMode);
+  }
+  if (els.playerQualityChip) {
+    if (cur) {
+      els.playerQualityChip.textContent = q.shortLabel;
+      els.playerQualityChip.title = `${q.fullLabel}（点击切换音质）`;
+      applyQualityTierClasses(els.playerQualityChip, q.tier, isOfflineMode);
+      els.playerQualityChip.classList.remove('hidden');
+    } else {
+      els.playerQualityChip.classList.add('hidden');
+    }
+  }
+  if (els.stageQualityPill) {
+    if (cur) {
+      const stageParts = [q.shortLabel];
+      if (q.format && !q.shortLabel.toUpperCase().includes(q.format.split(' ')[0])) {
+        stageParts.push(q.format.split(' ')[0]);
+      }
+      if (q.bitrate && !q.shortLabel.includes(q.bitrate.replace(/\s*kbps/i, 'k'))) {
+        stageParts.push(q.bitrate);
+      }
+      els.stageQualityPill.textContent = stageParts.join(' · ');
+      els.stageQualityPill.title = `${q.fullLabel}（点击切换音质偏好）`;
+      applyQualityTierClasses(els.stageQualityPill, q.tier);
+      els.stageQualityPill.classList.remove('hidden');
+    } else {
+      els.stageQualityPill.classList.add('hidden');
+    }
   }
   const lxBtn = $('lxUnifiedQualityBtn');
   if (lxBtn) {
-    lxBtn.textContent = `播放 ${shortUnifiedQuality(player.quality)} · 下载 ${shortUnifiedQuality(player.downloadQuality)} ▾`;
+    const dlQ = state.replaceTarget?.track ? getReplaceQuality() : player.downloadQuality;
+    lxBtn.textContent = `播放 ${shortUnifiedQuality(player.quality)} · 下载 ${shortUnifiedQuality(dlQ)} ▾`;
   }
 }
 
@@ -1459,7 +1684,8 @@ function closeQualityPopover() {
   els.qualityBadgeBtn?.setAttribute('aria-expanded', 'false');
 }
 
-function confirmDownloadDowngradeModal({ title, requestedLabel, actualLabel }) {
+function confirmDownloadDowngradeModal({ title, requestedLabel, actualLabel, actionLabel = '下载' }) {
+  const act = actionLabel || '下载';
   return new Promise((resolve) => {
     let settled = false;
     const finish = (ok) => {
@@ -1473,11 +1699,11 @@ function confirmDownloadDowngradeModal({ title, requestedLabel, actualLabel }) {
     openModal(`
       <div class="downgrade-confirm">
         <h3>未获取到预期高音质</h3>
-        <p class="panel-desc" style="margin:8px 0 12px">「<strong>${escapeHtml(title)}</strong>」当前音源暂无 <strong>${escapeHtml(requestedLabel)}</strong>，最高仅获取到 <strong>${escapeHtml(actualLabel)}</strong>。是否改为下载 <strong>${escapeHtml(actualLabel)}</strong>？</p>
+        <p class="panel-desc" style="margin:8px 0 12px">「<strong>${escapeHtml(title)}</strong>」当前音源暂无 <strong>${escapeHtml(requestedLabel)}</strong>，最高仅获取到 <strong>${escapeHtml(actualLabel)}</strong>。是否改为${escapeHtml(act)} <strong>${escapeHtml(actualLabel)}</strong>？</p>
         <label class="downgrade-remember"><input type="checkbox" id="downgradeRememberChk" /> <span>本次会话不再提示（自动接受降级下载）</span></label>
         <div class="modal-actions" style="margin-top:16px">
           <button type="button" class="btn btn-secondary" id="downgradeCancelBtn">取消</button>
-          <button type="button" class="btn btn-primary" id="downgradeOkBtn">下载 ${escapeHtml(actualLabel)}</button>
+          <button type="button" class="btn btn-primary" id="downgradeOkBtn">${escapeHtml(act)} ${escapeHtml(actualLabel)}</button>
         </div>
       </div>
     `);
@@ -1871,22 +2097,39 @@ function renderNowPlaying() {
         : escapeHtml(cur.album))
     : '';
   const qInfo = describeActiveQuality(cur);
+  const qSpec = qInfo.spec;
   const isCached = offline.isCached(cur.id);
   const dlTitle = cur.sourceType === 'lx'
     ? `下载在线音频（偏好 ${shortUnifiedQuality(player.downloadQuality)}）`
     : '下载原文件';
   const cachedAbout = cur.artistId ? state.nowArtistCache.get(cur.artistId) : null;
-  const techTags = [];
-  if (cur.suffix) techTags.push(String(cur.suffix).toUpperCase());
-  if (cur.bitRate) techTags.push(`${cur.bitRate} kbps`);
-  if (isCached) techTags.push('已离线缓存');
+  const specRows = [
+    qSpec.format ? `<div class="now-audio-spec-item"><span class="now-audio-spec-label">格式</span><strong class="now-audio-spec-val">${escapeHtml(qSpec.format)}</strong></div>` : '',
+    qSpec.bitrate ? `<div class="now-audio-spec-item"><span class="now-audio-spec-label">码率</span><strong class="now-audio-spec-val">${escapeHtml(qSpec.bitrate)}</strong></div>` : '',
+    qSpec.size ? `<div class="now-audio-spec-item"><span class="now-audio-spec-label">体积</span><strong class="now-audio-spec-val">${escapeHtml(qSpec.size)}</strong></div>` : '',
+    `<div class="now-audio-spec-item"><span class="now-audio-spec-label">传输</span><strong class="now-audio-spec-val">${escapeHtml(qSpec.modeLabel)}</strong></div>`,
+    `<div class="now-audio-spec-item"><span class="now-audio-spec-label">来源</span><strong class="now-audio-spec-val">${escapeHtml(qSpec.sourceLabel)}</strong></div>`,
+  ].filter(Boolean).join('');
+  const nowChipClass = [
+    'player-quality-chip',
+    qSpec.tier === 'hires' ? 'is-hires' : qSpec.tier === 'lossless' ? 'is-lossless' : qSpec.tier === 'high' ? 'is-high' : 'is-standard',
+    qInfo.mode === 'offline' ? 'is-offline' : '',
+  ].filter(Boolean).join(' ');
+  const audioSpecsHtml = `
+    <section class="now-audio-specs" aria-label="音频规格">
+      <div class="now-audio-specs-head">
+        <span>音频规格</span>
+        <button class="${nowChipClass}" id="nowQualityBtn" type="button" title="点击调整全局音质偏好">${escapeHtml(qSpec.shortLabel)} ▾</button>
+      </div>
+      <div class="now-audio-specs-grid">${specRows}</div>
+    </section>`;
   const sourceSummaryHtml = `
     <section class="now-about-card" id="nowArtistAbout">
       <div class="now-about-head"><span>曲目信息</span><span class="badge">${escapeHtml(cur.sourceType === 'lx' ? (cur.sourceName || '在线音源') : '本地曲库')}</span></div>
       <div class="now-about-source-card">
         <div class="now-about-source-row"><span>艺人</span><strong>${escapeHtml(cur.artist || '未知艺人')}</strong></div>
         <div class="now-about-source-row"><span>专辑</span><strong>${escapeHtml(cur.album || '未知专辑')}</strong></div>
-        <div class="now-about-source-row"><span>音质</span><strong>${escapeHtml(qInfo.pill)}${cur.suffix ? ` · ${escapeHtml(String(cur.suffix).toUpperCase())}` : ''}</strong></div>
+        <div class="now-about-source-row"><span>音质</span><strong>${escapeHtml(qSpec.fullLabel)}</strong></div>
       </div>
     </section>`;
   const aboutCardHtml = !cur.artistId
@@ -1909,7 +2152,7 @@ function renderNowPlaying() {
         <button class="icon-btn ${isStarred ? 'active' : ''}" id="nowStarBtn" title="${isStarred ? '取消收藏' : '收藏'}">${icon(isStarred ? 'heartFill' : 'heart', 16)}</button>
       </div>
     </div>
-    <button class="now-spec-line now-spec-btn" id="nowQualityBtn" type="button" title="点击调整全局音质偏好">${escapeHtml(qInfo.detail)}${techTags.length ? ` · ${escapeHtml(techTags.join(' · '))}` : ''} ▾</button>
+    ${audioSpecsHtml}
     <div class="now-quick-actions">
       <button class="now-action-pill" id="nowStageBtn" type="button">全屏舞台</button>
       <button class="now-action-pill" id="nowAddPlBtn" type="button">加入歌单</button>
@@ -1977,17 +2220,22 @@ function renderConnectPopover() {
     return;
   }
 
+  const isRemotePlaying = Boolean(state.remoteState?.playing);
+  const activeId = state.remoteState?.activeDeviceId || '';
   els.connectPopoverList.innerHTML = state.connectDevices
-    .map(
-      (dev) => `
-      <button class="connect-dev-btn ${dev.active ? 'active' : ''}" data-pop-transfer="${escapeHtml(dev.deviceId)}" type="button">
+    .map((dev) => {
+      const isActive = activeId ? dev.deviceId === activeId : Boolean(dev.active);
+      const statusText = isActive ? (isRemotePlaying ? '正在播放' : '已暂停') : '待命';
+      const badgeText = isActive ? (isRemotePlaying ? '正在播放' : '已暂停') : '切换';
+      return `
+      <button class="connect-dev-btn ${isActive && isRemotePlaying ? 'active' : ''}" data-pop-transfer="${escapeHtml(dev.deviceId)}" type="button">
         <div style="min-width:0">
           <div class="source-name" style="font-size:13px">${escapeHtml(dev.name)}</div>
-          <div class="source-meta">${dev.deviceId === connect.deviceId ? '当前设备' : escapeHtml(dev.platform || '设备')}${dev.active ? ' · 正在播放' : ''}</div>
+          <div class="source-meta">${dev.deviceId === connect.deviceId ? '当前设备' : escapeHtml(dev.platform || '设备')} · ${statusText}</div>
         </div>
-        <span class="badge ${dev.active ? 'badge-accent' : ''}">${dev.active ? '当前播放' : '切换'}</span>
-      </button>`
-    )
+        <span class="badge ${isActive && isRemotePlaying ? 'badge-accent' : ''}">${badgeText}</span>
+      </button>`;
+    })
     .join('');
 
   els.connectPopoverList.querySelectorAll('[data-pop-transfer]').forEach((btn) => {
@@ -2986,6 +3234,7 @@ function renderStage() {
     updateRangeFill(els.stageSeekBar, ratio);
   }
   syncStageControls();
+  syncQualityBadge();
   syncLyricsControlsUI();
   applyAmbientFromCover(cover);
   renderStageLyrics();
@@ -5216,6 +5465,59 @@ async function renderSearch(q, opts = {}) {
     });
   };
 
+  const replaceTarget = state.replaceTarget?.track || null;
+  const replaceBannerHtml = replaceTarget ? (() => {
+    const metaStr = [
+      replaceTarget.duration ? formatTime(replaceTarget.duration) : '',
+      replaceTarget.suffix ? String(replaceTarget.suffix).toUpperCase() : '',
+      replaceTarget.bitRate ? `${replaceTarget.bitRate}kbps` : '',
+      replaceTarget.size ? formatMB(replaceTarget.size) : '',
+    ].filter(Boolean).join(' · ');
+    const curReplaceQ = getReplaceQuality();
+    const pillsHtml = UNIFIED_QUALITY_OPTIONS.map((opt) => `
+      <button type="button" class="replace-quality-pill ${opt.id === curReplaceQ ? 'active' : ''}" data-replace-quality="${escapeHtml(opt.id)}" aria-pressed="${opt.id === curReplaceQ ? 'true' : 'false'}">${escapeHtml(opt.short)}</button>
+    `).join('');
+    return `
+      <div class="playlist-backfill-bar" id="replaceModeBanner">
+        <div class="playlist-backfill-info">
+          <strong>更换音源模式：</strong>正在替换「${escapeHtml(replaceTarget.title || '')} - ${escapeHtml(replaceTarget.artist || '未知艺人')}」${metaStr ? `（${escapeHtml(metaStr)}）` : ''}。可修改上方搜索词、先点「播放」确认完整版，再点「下载替换」。
+          <div class="replace-quality-row" role="group" aria-label="替换目标音质">
+            <span class="replace-quality-label">替换音质</span>
+            ${pillsHtml}
+          </div>
+        </div>
+        <div class="playlist-backfill-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="exitReplaceModeBtn">退出替换</button>
+        </div>
+      </div>`;
+  })() : '';
+
+  const bindReplaceBanner = (curQuery) => {
+    resultsHost.querySelectorAll('[data-replace-quality]').forEach((pill) => {
+      pill.addEventListener('click', () => {
+        const nextQ = setReplaceQuality(pill.dataset.replaceQuality);
+        resultsHost.querySelectorAll('[data-replace-quality]').forEach((btn) => {
+          const active = btn.dataset.replaceQuality === nextQ;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', String(active));
+        });
+        syncQualityBadge();
+        document.querySelectorAll('#lxResultsSection [data-lx-download]').forEach((dlBtn) => {
+          dlBtn.title = `以 ${formatUnifiedQuality(nextQ)} 下载替换`;
+        });
+      });
+    });
+    $('exitReplaceModeBtn')?.addEventListener('click', () => {
+      const ret = state.replaceTarget;
+      state.replaceTarget = null;
+      if (ret?.returnView && ret.returnView !== 'search') {
+        navigate(ret.returnView, ret.returnParams || {});
+      } else {
+        renderSearch(curQuery, { keepTab: false, preserveScroll: true });
+      }
+    });
+  };
+
   if (isBrowseHome) {
     const genres = data.facets?.genres || [];
     const losslessCount = data.facets?.losslessCount || 0;
@@ -5238,6 +5540,7 @@ async function renderSearch(q, opts = {}) {
       : `<div class="empty-state"><p style="margin:0">输入关键词搜索本地曲库（支持多词跨字段、歌词与在线音源），或先扫描添加音乐。</p></div>`;
 
     resultsHost.innerHTML = `
+      ${replaceBannerHtml}
       ${historyHtml}
       <div class="section-block">
         <h2 class="section-title" style="margin-bottom:12px">快捷精选</h2>
@@ -5251,6 +5554,7 @@ async function renderSearch(q, opts = {}) {
       </div>
       ${browseGridHtml}
     `;
+    bindReplaceBanner('');
     bindHistory();
     $('browseLosslessBtn')?.addEventListener('click', () => {
       state.searchFacet = { genre: '', lossless: true };
@@ -5445,25 +5749,6 @@ async function renderSearch(q, opts = {}) {
 
   const lxMountHtml = query && (tab === 'all' || tab === 'online') ? '<div id="lxSearchMount"></div>' : '';
 
-  const replaceTarget = state.replaceTarget?.track || null;
-  const replaceBannerHtml = replaceTarget ? (() => {
-    const metaStr = [
-      replaceTarget.duration ? formatTime(replaceTarget.duration) : '',
-      replaceTarget.suffix ? String(replaceTarget.suffix).toUpperCase() : '',
-      replaceTarget.bitRate ? `${replaceTarget.bitRate}kbps` : '',
-      replaceTarget.size ? formatMB(replaceTarget.size) : '',
-    ].filter(Boolean).join(' · ');
-    return `
-      <div class="playlist-backfill-bar" id="replaceModeBanner">
-        <div class="playlist-backfill-info">
-          <strong>更换音源模式：</strong>正在替换「${escapeHtml(replaceTarget.title || '')} - ${escapeHtml(replaceTarget.artist || '未知艺人')}」${metaStr ? `（${escapeHtml(metaStr)}）` : ''}。可修改上方搜索词、先点「试听」确认完整版，再点「下载替换」。
-        </div>
-        <div class="playlist-backfill-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="exitReplaceModeBtn">退出替换</button>
-        </div>
-      </div>`;
-  })() : '';
-
   const prevScroll = opts.preserveScroll && els.mainScroll ? els.mainScroll.scrollTop : 0;
   resultsHost.innerHTML = `
     ${replaceBannerHtml}
@@ -5596,15 +5881,7 @@ async function renderSearch(q, opts = {}) {
     });
   });
 
-  $('exitReplaceModeBtn')?.addEventListener('click', () => {
-    const ret = state.replaceTarget;
-    state.replaceTarget = null;
-    if (ret?.returnView && ret.returnView !== 'search') {
-      navigate(ret.returnView, ret.returnParams || {});
-    } else {
-      renderSearch(query, { keepTab: false, preserveScroll: true });
-    }
-  });
+  bindReplaceBanner(query);
   bindAlbumCards(albums);
   bindTrackRows(tracks);
   if (query && (tab === 'all' || tab === 'online')) {
@@ -5623,7 +5900,7 @@ async function renderSearch(q, opts = {}) {
       replaceMode: Boolean(replaceTarget),
       downloadLabel: replaceTarget ? '下载替换' : '下载',
       getPlayQuality: () => player.quality,
-      getDownloadQuality: () => player.downloadQuality,
+      getDownloadQuality: () => (replaceTarget ? getReplaceQuality() : player.downloadQuality),
       confirmDowngrade: confirmDownloadDowngradeModal,
       isStarred: (id, hit) => isTrackStarredByIdOrMeta(id, hit),
       onOpenQuality: () => {
@@ -5691,6 +5968,28 @@ async function renderSearch(q, opts = {}) {
               cover: hit.cover || '',
               saveLyrics: true,
             });
+            if (saved?.track) {
+              let swappedQueue = false;
+              for (let i = 0; i < player.queue.length; i += 1) {
+                if (player.queue[i]?.id === target.id) {
+                  player.queue[i] = { ...player.queue[i], ...saved.track };
+                  swappedQueue = true;
+                }
+              }
+              if (swappedQueue) {
+                renderQueue(player.queue, player.currentIndex);
+                if (state.stageOpen) renderStageQueue();
+              }
+              const curTrack = player.currentTrack();
+              if (curTrack && curTrack.id === target.id) {
+                els.playerTitle.textContent = curTrack.title;
+                renderPlayerSubLinks(curTrack);
+                syncQualityBadge();
+                renderNowPlaying();
+                if (state.stageOpen) renderStage();
+                player.reloadCurrentQuality().catch(() => {});
+              }
+            }
             state.searchCache = null;
             const ret = state.replaceTarget;
             state.replaceTarget = null;
@@ -5723,22 +6022,26 @@ function renderConnectPanel() {
     listEl.innerHTML = `<div class="source-meta">${state.connectOnline ? '仅当前设备在线' : '正在重连设备服务…'}</div>`;
     return;
   }
+  const isRemotePlaying = Boolean(state.remoteState?.playing);
+  const activeId = state.remoteState?.activeDeviceId || '';
   listEl.innerHTML = state.connectDevices
-    .map(
-      (dev) => `
+    .map((dev) => {
+      const isActive = activeId ? dev.deviceId === activeId : Boolean(dev.active);
+      const statusText = isActive ? (isRemotePlaying ? '正在播放' : '已暂停') : '待命';
+      return `
       <div class="source-item">
         <div class="source-main" style="min-width:0">
           <div class="source-name">
             ${escapeHtml(dev.name)}
             <span class="badge ${dev.deviceId === connect.deviceId ? 'badge-accent' : ''}">${dev.deviceId === connect.deviceId ? '本机' : escapeHtml(dev.platform || 'client')}</span>
           </div>
-          <div class="source-meta">${dev.active ? '当前主控播放设备' : '待命设备'}</div>
+          <div class="source-meta">${statusText}</div>
         </div>
         <div class="source-actions">
           <button class="btn btn-secondary btn-sm" data-transfer-id="${escapeHtml(dev.deviceId)}">切换至此设备</button>
         </div>
-      </div>`
-    )
+      </div>`;
+    })
     .join('');
   listEl.querySelectorAll('[data-transfer-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -8051,15 +8354,18 @@ function bindEvents() {
     btn.addEventListener('click', () => openDrawer(btn.dataset.drawer));
   });
 
-  els.qualityBadgeBtn?.addEventListener('click', (e) => {
+  const toggleQualityPopoverFromBtn = (e) => {
     e.stopPropagation();
     closeAllPopovers('quality');
     const willOpen = els.qualityPopover?.classList.contains('hidden');
     els.qualityPopover?.classList.toggle('hidden', !willOpen);
-    els.qualityBadgeBtn.classList.toggle('active', !!willOpen);
-    els.qualityBadgeBtn.setAttribute('aria-expanded', String(Boolean(willOpen)));
+    els.qualityBadgeBtn?.classList.toggle('active', !!willOpen);
+    els.qualityBadgeBtn?.setAttribute('aria-expanded', String(Boolean(willOpen)));
     if (willOpen) renderQualityPopover();
-  });
+  };
+  els.qualityBadgeBtn?.addEventListener('click', toggleQualityPopoverFromBtn);
+  els.playerQualityChip?.addEventListener('click', toggleQualityPopoverFromBtn);
+  els.stageQualityPill?.addEventListener('click', toggleQualityPopoverFromBtn);
   els.connectToggleBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     closeAllPopovers('connect');
@@ -8068,7 +8374,7 @@ function bindEvents() {
     renderConnectPopover();
   });
   document.addEventListener('click', (e) => {
-    if (els.qualityPopover && !els.qualityPopover.classList.contains('hidden') && !e.target.closest('#qualityPopover') && !e.target.closest('#qualityBadgeBtn') && !e.target.closest('#nowQualityBtn')) {
+    if (els.qualityPopover && !els.qualityPopover.classList.contains('hidden') && !e.target.closest('#qualityPopover') && !e.target.closest('#qualityBadgeBtn') && !e.target.closest('#nowQualityBtn') && !e.target.closest('#playerQualityChip') && !e.target.closest('#stageQualityPill')) {
       closeQualityPopover();
     }
     if (els.sleepPopover && !els.sleepPopover.classList.contains('hidden') && !e.target.closest('#sleepPopover') && !e.target.closest('#sleepTimerBtn')) {

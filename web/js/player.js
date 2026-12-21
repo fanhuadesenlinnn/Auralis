@@ -202,6 +202,7 @@ export class Player {
       });
       el.addEventListener('play', () => {
         if (idx !== this.activeDeckIdx) return;
+        this._restoringSession = false;
         el.playbackRate = this.playbackRate;
         this.applyPendingRestoreSeek(el, true);
         this.setMediaPlaybackState('playing');
@@ -747,7 +748,7 @@ export class Player {
     return true;
   }
 
-  playQueue(tracks, startIndex = 0) {
+  playQueue(tracks, startIndex = 0, opts = {}) {
     if (!tracks || !tracks.length) return;
     this._saveQueueSnapshot();
     this.cancelCrossfade();
@@ -755,7 +756,7 @@ export class Player {
     this.queue = [...tracks];
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     this.resetShuffleState();
-    this.loadAndPlay(this.queue[this.currentIndex]);
+    this.loadAndPlay(this.queue[this.currentIndex], false, opts);
     this.cb.onQueueChange?.(this.queue, this.currentIndex);
   }
 
@@ -953,12 +954,13 @@ export class Player {
     this.preloadedTrackId = nextTrack.id;
   }
 
-  async loadAndPlay(track, usePreloadedStandby = false) {
+  async loadAndPlay(track, usePreloadedStandby = false, opts = {}) {
     if (!track) return;
     this.cancelCrossfade();
     this._clearAutoSkipTimer();
     this._restoringSession = false;
-    this._pendingRestorePos = 0;
+    const startPos = Number(opts?.startPositionSec);
+    this._pendingRestorePos = Number.isFinite(startPos) && startPos > 0.5 ? startPos : 0;
     this.ensureAudioGraph(track);
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});

@@ -75,6 +75,9 @@ type Envelope struct {
 	PositionMs     int64           `json:"positionMs,omitempty"`
 	TrackID        string          `json:"trackId,omitempty"`
 	Payload        json.RawMessage `json:"payload,omitempty"`
+	TS             int64           `json:"ts,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	ByDeviceName   string          `json:"byDeviceName,omitempty"`
 }
 
 type clientConn struct {
@@ -390,9 +393,6 @@ func (h *Hub) register(cc *clientConn) {
 		prev.close()
 	}
 	room.clients[cc.id] = cc
-	if room.state.ActiveDeviceID == "" {
-		room.state.ActiveDeviceID = cc.id
-	}
 	h.mu.Unlock()
 	h.broadcastDevices(u)
 }
@@ -401,29 +401,39 @@ func (h *Hub) unregister(cc *clientConn) {
 	cc.close()
 	u := normalizeRoomUser(cc.user)
 	removed := false
+	activeCleared := false
+	var clearedState PlaybackState
 	h.mu.Lock()
 	if room, ok := h.rooms[u]; ok {
 		if cur, exists := room.clients[cc.id]; exists && cur == cc {
 			delete(room.clients, cc.id)
 			removed = true
-		}
-		if room.state.ActiveDeviceID == cc.id {
-			room.state.ActiveDeviceID = ""
-			for id := range room.clients {
-				room.state.ActiveDeviceID = id
-				break
+			if room.state.ActiveDeviceID == cc.id {
+				room.state.ActiveDeviceID = ""
+				room.state.Playing = false
+				room.state.UpdatedAt = time.Now().UnixMilli()
+				clearedState = clonePlaybackState(room.state)
+				activeCleared = true
 			}
 		}
 	}
 	h.mu.Unlock()
 	if removed {
 		h.broadcastDevices(u)
+		if activeCleared {
+			h.broadcastAll(u, Envelope{Type: "state_update", State: &clearedState})
+		}
 	}
 }
 
 func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
 	u := normalizeRoomUser(cc.user)
 	switch env.Type {
+	case "ping":
+		if err := cc.sendJSON(Envelope{Type: "pong", TS: env.TS}); err != nil {
+			h.unregister(cc)
+		}
+
 	case "register":
 		h.mu.Lock()
 		if env.Name != "" {
@@ -442,6 +452,17 @@ func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
 		}
 		h.mu.Lock()
 		room := h.getOrCreateRoomLocked(u)
+		if !env.State.Playing && room.state.ActiveDeviceID != cc.id {
+			h.mu.Unlock()
+			return
+		}
+		prevActive := room.state.ActiveDeviceID
+		var prevClient *clientConn
+		var byName string
+		if env.State.Playing && prevActive != "" && prevActive != cc.id {
+			prevClient = room.clients[prevActive]
+			byName = cc.device.Name
+		}
 		st := clonePlaybackState(*env.State)
 		// Preserve previous queue/currentTrack if the incoming update omitted them for the same track
 		if len(st.Queue) == 0 && len(room.state.Queue) > 0 && st.TrackID != "" && st.TrackID == room.state.TrackID {
@@ -454,17 +475,38 @@ func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
 		st.UpdatedAt = time.Now().UnixMilli()
 		room.state = st
 		cc.device.LastSeen = time.Now()
+		ownerChanged := prevActive != cc.id
 		broadcastState := clonePlaybackState(st)
 		h.mu.Unlock()
+
+		if prevClient != nil {
+			if err := prevClient.sendJSON(Envelope{
+				Type:           "command_pause",
+				TargetDeviceID: prevActive,
+				Reason:         "superseded",
+				ByDeviceName:   byName,
+			}); err != nil {
+				h.unregister(prevClient)
+			}
+		}
 		h.broadcastExcept(u, cc.id, Envelope{Type: "state_update", State: &broadcastState})
+		if ownerChanged {
+			h.broadcastDevices(u)
+		}
 
 	case "transfer_playback":
 		target := env.TargetDeviceID
 		if target == "" {
 			target = cc.id
 		}
+		nowMs := time.Now().UnixMilli()
 		h.mu.Lock()
 		room := h.getOrCreateRoomLocked(u)
+		if _, exists := room.clients[target]; !exists {
+			h.mu.Unlock()
+			return
+		}
+		hasFreshState := env.State != nil && env.State.TrackID != ""
 		if env.State != nil {
 			incoming := clonePlaybackState(*env.State)
 			if incoming.TrackID != "" {
@@ -488,8 +530,20 @@ func (h *Hub) handleEnvelope(cc *clientConn, env Envelope) {
 				room.state.CurrentTrack = incoming.CurrentTrack
 			}
 		}
+		if !hasFreshState && room.state.Playing && room.state.UpdatedAt > 0 {
+			elapsed := nowMs - room.state.UpdatedAt
+			if elapsed > 0 {
+				room.state.PositionMs += elapsed
+				if room.state.Duration > 0 {
+					maxMs := int64(room.state.Duration) * 1000
+					if room.state.PositionMs > maxMs {
+						room.state.PositionMs = maxMs
+					}
+				}
+			}
+		}
 		room.state.ActiveDeviceID = target
-		room.state.UpdatedAt = time.Now().UnixMilli()
+		room.state.UpdatedAt = nowMs
 		st := clonePlaybackState(room.state)
 		h.mu.Unlock()
 		h.broadcastAll(u, Envelope{Type: "transfer_playback", TargetDeviceID: target, State: &st})

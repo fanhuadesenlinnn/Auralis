@@ -236,7 +236,10 @@
         <span class="player-cover-expand" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg></span>
       </div>
       <div class="player-meta">
-        <div id="playerTitle" class="player-title">未在播放</div>
+        <div class="player-title-row" style="display:flex;align-items:center;gap:6px;min-width:0">
+          <div id="playerTitle" class="player-title" style="min-width:0">未在播放</div>
+          <button id="playerQualityChip" class="player-quality-chip hidden" type="button" title="当前曲目音质（点击切换全局音质）"></button>
+        </div>
         <div id="playerArtist" class="player-artist">选择一首歌曲开始聆听</div>
       </div>
       <button id="playerIdleShuffleBtn" class="player-idle-btn" type="button" title="随机播放曲库">随机播放曲库</button>
@@ -358,6 +361,9 @@
           <span id="stageCurrentTime" class="time-label">0:00</span>
           <input id="stageSeekBar" type="range" min="0" max="1000" value="0" class="seek-bar" aria-label="全屏进度" />
           <span id="stageDurationTime" class="time-label">0:00</span>
+        </div>
+        <div class="stage-quality-row" style="display:flex;justify-content:center">
+          <button id="stageQualityPill" class="stage-quality-pill hidden" type="button" title="查看或切换音质偏好" aria-haspopup="dialog"></button>
         </div>
         <div class="stage-controls">
           <button id="stageShuffleBtn" class="ctrl-btn" type="button" title="随机播放 (S)">

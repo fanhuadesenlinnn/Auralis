@@ -5,6 +5,7 @@ import {
   isLxQualityDowngraded,
   LX_QUALITY_ORDER,
   lxQualityLabel,
+  lxQualityRank,
   pickClosestLxQuality,
   shortUnifiedQuality,
   shouldAutoAcceptDowngrade,
@@ -177,6 +178,45 @@ function parseIntervalMs(text) {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
+function highestLxQualityBadge(qualitys) {
+  if (!Array.isArray(qualitys) || !qualitys.length) return null;
+  const list = qualitys
+    .map((q) => (typeof q === 'string' ? q : q?.type || ''))
+    .map((q) => String(q).trim().toLowerCase())
+    .filter(Boolean);
+  if (!list.length) return null;
+  let best = list[0];
+  let bestRank = lxQualityRank(best);
+  for (let i = 1; i < list.length; i++) {
+    const r = lxQualityRank(list[i]);
+    if (r > bestRank) {
+      best = list[i];
+      bestRank = r;
+    }
+  }
+  let label = best.toUpperCase();
+  let tier = 'standard';
+  if (best === 'master' || best === 'atmos' || best === 'hires' || best === 'flac24bit') {
+    label = 'Hi-Res';
+    tier = 'hires';
+  } else if (best === 'flac') {
+    label = 'FLAC';
+    tier = 'lossless';
+  } else if (best === '320k') {
+    label = '320k';
+    tier = 'high';
+  } else if (best === '128k') {
+    label = '128k';
+    tier = 'standard';
+  }
+  return {
+    key: best,
+    label,
+    tier,
+    title: `最高支持 ${lxQualityLabel(best)}（可用：${list.map((q) => lxQualityLabel(q)).join(' / ')}）`,
+  };
+}
+
 export function lxHitToTrack(hit, resolved = {}) {
   const r = resolved || {};
   const q = r.quality || '128k';
@@ -247,11 +287,13 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   const cachedEntry = getCachedLxSearch(cacheKey);
   let res;
   let allRows;
-  let curPage = 1;
+  let pageBySource;
+  let exhaustedBySource;
   if (cachedEntry) {
     res = cachedEntry.res;
     allRows = cachedEntry.allRows;
-    curPage = cachedEntry.curPage || 1;
+    pageBySource = { ...(cachedEntry.pageBySource || { all: cachedEntry.curPage || 1 }) };
+    exhaustedBySource = { ...(cachedEntry.exhaustedBySource || {}) };
   } else {
     try {
       res = await api.lxSearch(q, { limit: 30, page: 1 }, opts.signal);
@@ -263,7 +305,9 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     }
     if (isStale && isStale()) return;
     allRows = res.results || [];
-    setCachedLxSearch(cacheKey, { res, allRows, curPage: 1 });
+    pageBySource = { all: 1 };
+    exhaustedBySource = {};
+    setCachedLxSearch(cacheKey, { res, allRows, pageBySource, exhaustedBySource });
   }
   if (isStale && isStale()) return;
   let activeSource = 'all', activeAlbum = '*';
@@ -298,6 +342,18 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   const batchDownloadBtn = body.querySelector('#lxBatchDownloadBtn');
   const batchClearBtn = body.querySelector('#lxBatchClearBtn');
   const selectedTokens = new Set();
+  let replaceInFlight = false;
+
+  const syncMoreBtn = () => {
+    if (!moreBtn) return;
+    if (exhaustedBySource[activeSource]) {
+      moreBtn.disabled = true;
+      moreBtn.textContent = '没有更多了';
+    } else {
+      moreBtn.disabled = false;
+      moreBtn.textContent = '加载更多';
+    }
+  };
 
   const getVisible = () => allRows.filter((h) => (activeSource === 'all' || h.source === activeSource) && (activeAlbum === '*' || (h.albumName || '未知专辑') === activeAlbum));
   const syncBatchBar = () => {
@@ -310,16 +366,22 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       selectAllCheck.checked = visible.length > 0 && visible.every((h) => selectedTokens.has(h.token));
     }
   };
-  const rowsHtml = (items) => items.map((h) => {
-    const checked = selectedTokens.has(h.token);
-    return `<div class="lx-result-row ${checked ? 'is-selected' : ''}" data-lx-token="${esc(h.token)}">
-      ${opts.onBatchDownload ? `<label class="lx-row-check" title="选择用于批量下载"><input type="checkbox" data-lx-select="${esc(h.token)}" ${checked ? 'checked' : ''} /></label>` : ''}
-      <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : SVG_NOTE}</div>
-      <div class="lx-result-main"><div class="lx-result-name">${esc(h.name)}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
-      <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(h.interval || '—')}</span>
-      <div class="lx-result-actions"><button type="button" class="btn ${opts.replaceMode ? 'btn-secondary' : 'btn-primary'} btn-sm" data-lx-play="${esc(h.token)}">${opts.replaceMode ? '试听' : '播放'}</button><button type="button" class="btn ${opts.replaceMode ? 'btn-primary' : 'btn-secondary'} btn-sm" data-lx-download="${esc(h.token)}">${esc(opts.downloadLabel || '下载')}</button><button type="button" class="btn btn-secondary btn-sm lx-more-btn" data-lx-more="${esc(h.token)}" title="更多操作" aria-label="更多操作">${SVG_MORE}</button></div>
-    </div>`;
-  }).join('');
+  const rowsHtml = (items) => {
+    const dlTargetLabel = shortUnifiedQuality(dlUnifiedQ());
+    const dlTooltip = opts.replaceMode ? `以 ${dlTargetLabel} 下载替换` : `以 ${dlTargetLabel} 下载`;
+    return items.map((h) => {
+      const checked = selectedTokens.has(h.token);
+      const durText = (!h.interval || h.interval === '--/--') ? '—' : h.interval;
+      const qualBadge = highestLxQualityBadge(h.qualitys);
+      return `<div class="lx-result-row ${checked ? 'is-selected' : ''}" data-lx-token="${esc(h.token)}">
+        ${opts.onBatchDownload ? `<label class="lx-row-check" title="选择用于批量下载"><input type="checkbox" data-lx-select="${esc(h.token)}" ${checked ? 'checked' : ''} /></label>` : ''}
+        <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : SVG_NOTE}</div>
+        <div class="lx-result-main"><div class="lx-result-name"><span class="lx-result-title-text">${esc(h.name)}</span>${qualBadge ? `<span class="lx-qual-badge is-${qualBadge.tier}" title="${esc(qualBadge.title)}">${esc(qualBadge.label)}</span>` : ''}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
+        <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(durText)}</span>
+        <div class="lx-result-actions"><button type="button" class="btn ${opts.replaceMode ? 'btn-secondary' : 'btn-primary'} btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn ${opts.replaceMode ? 'btn-primary' : 'btn-secondary'} btn-sm" data-lx-download="${esc(h.token)}" title="${esc(dlTooltip)}"${opts.replaceMode && replaceInFlight ? ' disabled' : ''}>${esc(opts.downloadLabel || '下载')}</button><button type="button" class="btn btn-secondary btn-sm lx-more-btn" data-lx-more="${esc(h.token)}" title="更多操作" aria-label="更多操作">${SVG_MORE}</button></div>
+      </div>`;
+    }).join('');
+  };
 
   selectAllCheck?.addEventListener('change', () => {
     const visible = getVisible();
@@ -374,23 +436,39 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   body.querySelectorAll('[data-lx-source]').forEach((tab) => tab.addEventListener('click', () => {
     activeSource = tab.dataset.lxSource; activeAlbum = '*';
     body.querySelectorAll('[data-lx-source]').forEach((t) => t.classList.toggle('active', t === tab));
+    syncMoreBtn();
     paint();
   }));
   moreBtn.addEventListener('click', async () => {
+    const sourceKey = activeSource;
+    const basePage = pageBySource[sourceKey] ?? (sourceKey === 'all' || counts[sourceKey] ? 1 : 0);
+    const next = basePage + 1;
     moreBtn.disabled = true; moreBtn.textContent = '加载中…';
     try {
-      const next = curPage + 1;
-      const r = await api.lxSearch(q, { limit: 30, page: next, ...(activeSource === 'all' ? {} : { source: activeSource }) }, opts.signal);
+      const r = await api.lxSearch(q, { limit: 30, page: next, ...(sourceKey === 'all' ? {} : { source: sourceKey }) }, opts.signal);
       if (isStale && isStale()) return;
       const got = r.results || [];
-      if (!got.length) { moreBtn.textContent = '没有更多了'; return; }
-      const seen = new Set(allRows.map((h) => h.token)); got.forEach((h) => { if (!seen.has(h.token)) allRows.push(h); });
-      curPage = next;
-      setCachedLxSearch(cacheKey, { res, allRows, curPage });
-      moreBtn.textContent = '加载更多'; moreBtn.disabled = false; paint();
+      if (!got.length) {
+        exhaustedBySource[sourceKey] = true;
+        setCachedLxSearch(cacheKey, { res, allRows, pageBySource, exhaustedBySource });
+        syncMoreBtn();
+        return;
+      }
+      const seen = new Set(allRows.map((h) => h.token));
+      got.forEach((h) => {
+        if (!seen.has(h.token)) {
+          allRows.push(h);
+          counts[h.source] = (counts[h.source] || 0) + 1;
+        }
+      });
+      pageBySource[sourceKey] = next;
+      setCachedLxSearch(cacheKey, { res, allRows, pageBySource, exhaustedBySource });
+      syncMoreBtn();
+      paint();
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      opts.toast?.(`LX 源接口加载更多失败：${err.message}`, 'error'); moreBtn.disabled = false; moreBtn.textContent = '加载更多';
+      opts.toast?.(`LX 源接口加载更多失败：${err.message}`, 'error');
+      syncMoreBtn();
     }
   });
 
@@ -461,29 +539,49 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       const hit = allRows.find((h) => h.token === btn.dataset.lxMore); if (!hit) return;
       openMenuForHit(hit, e);
     }));
+    const setAllDownloadDisabled = (disabled) => {
+      listEl.querySelectorAll('[data-lx-download]').forEach((b) => {
+        b.disabled = disabled;
+      });
+    };
     listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
+      if (opts.replaceMode && replaceInFlight) return;
       const hit = allRows.find((h) => h.token === btn.dataset.lxDownload); if (!hit) return;
       const wantedDlQ = toLxQuality(dlUnifiedQ());
-      const r = await resolveHit(hit, btn, wantedDlQ); if (!r) return;
-      const actualQ = r.quality || wantedDlQ;
-      if (isLxQualityDowngraded(wantedDlQ, actualQ) && !shouldAutoAcceptDowngrade() && opts.confirmDowngrade) {
-        const ok = await opts.confirmDowngrade({
-          title: hit.name || '该歌曲',
-          requestedLabel: lxQualityLabel(wantedDlQ),
-          actualLabel: lxQualityLabel(actualQ),
-        });
-        if (!ok) return;
-      } else if (isLxQualityDowngraded(wantedDlQ, actualQ)) {
-        opts.toast?.(`当前音源无 ${lxQualityLabel(wantedDlQ)}，已自动降级下载 ${lxQualityLabel(actualQ)}`, 'info');
+      if (opts.replaceMode) {
+        replaceInFlight = true;
+        setAllDownloadDisabled(true);
       }
-      if (opts.onDownload) {
-        await opts.onDownload(hit, r, actualQ, btn);
-        return;
+      try {
+        const r = await resolveHit(hit, btn, wantedDlQ); if (!r) return;
+        const actualQ = r.quality || wantedDlQ;
+        if (isLxQualityDowngraded(wantedDlQ, actualQ) && !shouldAutoAcceptDowngrade() && opts.confirmDowngrade) {
+          const ok = await opts.confirmDowngrade({
+            title: hit.name || '该歌曲',
+            requestedLabel: lxQualityLabel(wantedDlQ),
+            actualLabel: lxQualityLabel(actualQ),
+            actionLabel: opts.replaceMode ? '下载替换' : '下载',
+          });
+          if (!ok) return;
+        } else if (isLxQualityDowngraded(wantedDlQ, actualQ)) {
+          opts.toast?.(`当前音源无 ${lxQualityLabel(wantedDlQ)}，已自动降级下载 ${lxQualityLabel(actualQ)}`, 'info');
+        }
+        if (opts.onDownload) {
+          if (opts.replaceMode) setAllDownloadDisabled(true);
+          await opts.onDownload(hit, r, actualQ, btn);
+          return;
+        }
+        const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
+        opts.toast?.(`已开始下载（${lxQualityLabel(actualQ)}）`, 'success');
+      } finally {
+        if (opts.replaceMode) {
+          replaceInFlight = false;
+          setAllDownloadDisabled(false);
+        }
       }
-      const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
-      opts.toast?.(`已开始下载（${lxQualityLabel(actualQ)}）`, 'success');
     }));
   }
+  syncMoreBtn();
   paint();
 
 }

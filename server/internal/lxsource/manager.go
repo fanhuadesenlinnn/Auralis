@@ -71,16 +71,17 @@ type State struct {
 // SearchResult is one normalized LX search hit. Token is opaque and is used
 // for resolving with ResolveToken (it keeps the original musicInfo server-side).
 type SearchResult struct {
-	Token      string `json:"token"`
-	Name       string `json:"name"`
-	Singer     string `json:"singer"`
-	AlbumName  string `json:"albumName"`
-	Interval   string `json:"interval"`
-	Source     string `json:"source"`
-	SourceName string `json:"sourceName"`
-	ScriptID   string `json:"scriptId"`
-	ScriptName string `json:"scriptName"`
-	Cover      string `json:"cover,omitempty"`
+	Token      string   `json:"token"`
+	Name       string   `json:"name"`
+	Singer     string   `json:"singer"`
+	AlbumName  string   `json:"albumName"`
+	Interval   string   `json:"interval"`
+	Source     string   `json:"source"`
+	SourceName string   `json:"sourceName"`
+	ScriptID   string   `json:"scriptId"`
+	ScriptName string   `json:"scriptName"`
+	Cover      string   `json:"cover,omitempty"`
+	Qualitys   []string `json:"qualitys,omitempty"`
 }
 
 type SearchResponse struct {
@@ -666,7 +667,7 @@ func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page
 			m.hits[tok] = cachedHit{Source: sr.Source, MusicInfo: it, Qualitys: q, CreatedAt: now}
 			m.pruneHitsLocked(now)
 			m.mu.Unlock()
-			out.Results = append(out.Results, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: sr.Source, SourceName: builtinSourceName(sr.Source), ScriptID: "", ScriptName: "LX 内置搜索", Cover: cover})
+			out.Results = append(out.Results, SearchResult{Token: tok, Name: name, Singer: singer, AlbumName: album, Interval: interval, Source: sr.Source, SourceName: builtinSourceName(sr.Source), ScriptID: "", ScriptName: "LX 内置搜索", Cover: cover, Qualitys: q})
 		}
 	}
 	if sourceFilter == "all" && len(out.Results) > 1 {

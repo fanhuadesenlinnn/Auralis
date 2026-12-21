@@ -1,6 +1,7 @@
 const MAX_SYNC_QUEUE_IDS = 100;
 const HEARTBEAT_INTERVAL_MS = 25000;
 const HEARTBEAT_STALE_MS = 75000;
+const PROBE_WATCHDOG_MS = 5000;
 const RECONNECT_BASE_MS = 1500;
 const RECONNECT_MAX_MS = 30000;
 
@@ -49,42 +50,62 @@ export class ConnectClient {
     this.deviceName = this.detectDeviceName();
     this.ws = null;
     this.devices = [];
-    this.activeDeviceId = '';
     this.remoteState = null;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
+    this._probeTimer = null;
     this.reconnectAttempts = 0;
     this._lastActivityAt = 0;
     this.closed = false;
 
     this._onOnline = () => {
-      if (!this.closed && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
-        this.reconnectAttempts = 0;
-        this.connect();
-      }
+      this._probeOrReconnect();
     };
     this._onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (!this.closed && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
-        this.reconnectAttempts = 0;
-        this.connect();
+      this._probeOrReconnect();
+    };
+    this._onUnload = () => {
+      if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+        try { this.ws.close(1000, 'unload'); } catch {}
       }
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this._onOnline);
+      window.addEventListener('pagehide', this._onUnload);
+      window.addEventListener('beforeunload', this._onUnload);
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this._onVisibilityChange);
     }
   }
 
+  get activeDeviceId() {
+    return this.remoteState?.activeDeviceId || '';
+  }
+
   getOrCreateDeviceId() {
-    let id = localStorage.getItem('openmusic_device_id');
-    if (!id) {
-      id = 'web-' + Math.random().toString(36).slice(2, 10);
-      localStorage.setItem('openmusic_device_id', id);
+    let base = '';
+    try {
+      base = localStorage.getItem('openmusic_device_id') || '';
+      if (!base) {
+        base = 'web-' + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem('openmusic_device_id', base);
+      }
+    } catch {
+      base = 'web-' + Math.random().toString(36).slice(2, 10);
     }
-    return id;
+    let tabId = '';
+    try {
+      tabId = sessionStorage.getItem('openmusic_tab_id') || '';
+      if (!tabId) {
+        tabId = Math.random().toString(36).slice(2, 6);
+        sessionStorage.setItem('openmusic_tab_id', tabId);
+      }
+    } catch {
+      tabId = Math.random().toString(36).slice(2, 6);
+    }
+    return `${base}-${tabId}`;
   }
 
   detectDeviceName() {
@@ -118,6 +139,36 @@ export class ConnectClient {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this._clearProbeWatchdog();
+  }
+
+  _clearProbeWatchdog() {
+    if (this._probeTimer) {
+      clearTimeout(this._probeTimer);
+      this._probeTimer = null;
+    }
+  }
+
+  _probeOrReconnect() {
+    if (this.closed) return;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.reconnectAttempts = 0;
+      this.connect();
+      return;
+    }
+    if (this.ws.readyState !== WebSocket.OPEN) return;
+    const ws = this.ws;
+    const sentAt = Date.now();
+    this._clearProbeWatchdog();
+    this.send({ type: 'ping', ts: sentAt });
+    this._probeTimer = setTimeout(() => {
+      this._probeTimer = null;
+      if (this.closed || this.ws !== ws) return;
+      if (this._lastActivityAt < sentAt) {
+        this.reconnectAttempts = 0;
+        try { ws.close(); } catch {}
+      }
+    }, PROBE_WATCHDOG_MS);
   }
 
   _scheduleReconnect() {
@@ -163,6 +214,7 @@ export class ConnectClient {
     ws.addEventListener('message', (ev) => {
       if (this.ws !== ws) return;
       this._lastActivityAt = Date.now();
+      this._clearProbeWatchdog();
       try {
         const msg = JSON.parse(ev.data);
         this.handleMessage(msg);
@@ -189,18 +241,16 @@ export class ConnectClient {
     if (!msg || typeof msg !== 'object') return;
     if (msg.devices) {
       this.devices = msg.devices;
-      const active = msg.devices.find((d) => d.active);
-      if (active) this.activeDeviceId = active.deviceId;
       this.cb.onDevicesChange?.(this.devices, this.deviceId);
     }
     switch (msg.type) {
       case 'pong':
         this._lastActivityAt = Date.now();
+        this._clearProbeWatchdog();
         break;
       case 'snapshot':
       case 'state_update':
         if (msg.state) {
-          this.activeDeviceId = msg.state.activeDeviceId || this.activeDeviceId;
           this.remoteState = msg.state;
           this.cb.onRemoteState?.(msg.state, {
             type: msg.type,
@@ -210,13 +260,24 @@ export class ConnectClient {
         break;
       case 'transfer_playback':
         if (msg.targetDeviceId) {
-          this.activeDeviceId = msg.targetDeviceId;
-          if (msg.state) this.remoteState = msg.state;
+          if (msg.state) {
+            this.remoteState = msg.state.activeDeviceId
+              ? msg.state
+              : { ...msg.state, activeDeviceId: msg.targetDeviceId };
+          } else {
+            this.remoteState = { ...(this.remoteState || {}), activeDeviceId: msg.targetDeviceId };
+          }
           this.cb.onTransfer?.(msg.targetDeviceId, msg.state);
         }
         break;
-      case 'command_play':
       case 'command_pause':
+        this.cb.onCommand?.({
+          ...msg,
+          reason: msg.reason || '',
+          byDeviceName: msg.byDeviceName || '',
+        });
+        break;
+      case 'command_play':
       case 'command_seek':
       case 'command_next':
       case 'command_prev':
@@ -278,10 +339,11 @@ export class ConnectClient {
     this.reconnectTimer = null;
     this._stopHeartbeat();
     this.devices = [];
-    this.activeDeviceId = '';
     this.remoteState = null;
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this._onOnline);
+      window.removeEventListener('pagehide', this._onUnload);
+      window.removeEventListener('beforeunload', this._onUnload);
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this._onVisibilityChange);

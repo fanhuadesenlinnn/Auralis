@@ -188,6 +188,13 @@ func TestHubRegisterStateAndCommands(t *testing.T) {
 	if env.Type != "state_update" || env.State == nil || env.State.TrackID != "tr-1" || env.State.ActiveDeviceID != "dev-a" {
 		t.Errorf("state broadcast = %+v", env)
 	}
+	// Ownership changed from "" to dev-a, so devices_update is broadcast to all.
+	if env := readEnvelope(t, peerA); env.Type != "devices_update" {
+		t.Errorf("peerA devices_update after play = %+v", env)
+	}
+	if env := readEnvelope(t, peerB); env.Type != "devices_update" {
+		t.Errorf("peerB devices_update after play = %+v", env)
+	}
 
 	// transfer_playback targets another device.
 	h.handleEnvelope(a, Envelope{Type: "transfer_playback", TargetDeviceID: "dev-b"})
@@ -211,10 +218,15 @@ func TestHubRegisterStateAndCommands(t *testing.T) {
 		t.Errorf("peerA seek = %+v", env)
 	}
 
-	// Unregister removes device and re-elects active device.
+	// Unregister removes active device, clears ActiveDeviceID & Playing=false, and does NOT re-elect idle device.
 	h.unregister(b)
-	_ = readEnvelope(t, peerA) // devices_update
-	if devs := h.ListDevices(); len(devs) != 1 || devs[0].DeviceID != "dev-a" {
+	if env := readEnvelope(t, peerA); env.Type != "devices_update" {
+		t.Errorf("peerA devices_update after unregister = %+v", env)
+	}
+	if env := readEnvelope(t, peerA); env.Type != "state_update" || env.State == nil || env.State.ActiveDeviceID != "" || env.State.Playing {
+		t.Errorf("peerA state_update after active unregister = %+v", env)
+	}
+	if devs := h.ListDevices(); len(devs) != 1 || devs[0].DeviceID != "dev-a" || devs[0].Active {
 		t.Errorf("devices after unregister = %+v", devs)
 	}
 	h.unregister(a)
@@ -308,6 +320,9 @@ func TestHubUserPartitioningAndQueueSnapshot(t *testing.T) {
 	if env.Type != "state_update" || env.State == nil || len(env.State.Queue) != 3 || string(env.State.CurrentTrack) != string(snap) {
 		t.Fatalf("alice2 did not receive full queue/snapshot: %+v", env)
 	}
+	// Ownership changed from "" to dev-a1 -> devices_update broadcast.
+	_ = readEnvelope(t, peerAlice1) // devices_update
+	_ = readEnvelope(t, peerAlice2) // devices_update
 
 	// Transfer playback to alice2: queue + currentTrack must survive transfer
 	h.handleEnvelope(alice1, Envelope{Type: "transfer_playback", TargetDeviceID: "dev-a2"})
@@ -326,7 +341,7 @@ func TestHubUserPartitioningAndQueueSnapshot(t *testing.T) {
 	_ = peerAlice2.Close()
 	h.handleEnvelope(alice1, Envelope{
 		Type:  "state_update",
-		State: &PlaybackState{TrackID: "lx-1", Playing: false},
+		State: &PlaybackState{TrackID: "lx-1", Playing: true},
 	})
 	if devs := h.ListDevicesForUser("alice"); len(devs) != 1 || devs[0].DeviceID != "dev-a1" {
 		t.Fatalf("ghost device not auto-unregistered: %+v", devs)
