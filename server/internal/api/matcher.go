@@ -341,15 +341,13 @@ func scoreLXCandidateV2(cand lxsource.SearchResult, wantTitle, wantArtist, wantA
 		aSim := artistListSimV2(wantArtistClean, cand.Singer)
 		if aSim < 0.45 {
 			// Cross-language dynamic anchor check:
-			// e.g. want="山丘 - Jonathan Lee" (405s), cand="山丘 - 李宗盛" (405s).
+			// Require BOTH strong album match AND close duration (<= 5s when both known)
+			// so amateur covers with coincidental duration can never hijack artist_aliases.
 			if allowCrossLangAnchor && isMostlyLatin(wantArtistClean) && hasCJKChars(cand.Singer) && coreSim >= 0.92 {
-				durExact := wantDuration > 0 && cd > 0 && math.Abs(float64(cd-wantDuration)) <= 4
+				durClose := wantDuration == 0 || cd == 0 || math.Abs(float64(cd-wantDuration)) <= 5
 				albumStrong := albumSim >= 0.65
-				if (durExact && albumStrong) || (durExact && wantDuration >= 90 && !cpt.WantLive) || (albumStrong && (wantDuration == 0 || cd == 0 || math.Abs(float64(cd-wantDuration)) <= 10)) {
-					score = coreSim*0.72 + 0.14 + durBonus + albumBonus
-					if durExact && albumStrong {
-						score += 0.06
-					}
+				if albumStrong && durClose && !cpt.WantLive {
+					score = coreSim*0.72 + 0.14 + durBonus + albumBonus + 0.06
 					learnedArtist = strings.TrimSpace(cand.Singer)
 				} else {
 					return 0, ""

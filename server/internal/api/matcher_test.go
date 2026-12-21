@@ -65,6 +65,18 @@ func TestScoreLXCandidateV2CrossLangAnchorAndDirtyTags(t *testing.T) {
 		t.Fatalf("expected cross-lang anchor pass with learned='李宗盛', got score=%v learned=%q", sc, learned)
 	}
 
+	// Cross-language anchor must NOT pass when duration is exact but album does NOT match
+	// (prevents amateur cover singers like 吴紫涵 from hijacking Jay Chou).
+	coverCand := lxsource.SearchResult{
+		Name:      "晴天",
+		Singer:    "吴紫涵",
+		AlbumName: "翻唱合集",
+		Interval:  "04:29", // exact 269s
+	}
+	if scCover, learnedCover := scoreLXCandidateV2(coverCand, "晴天", "Jay Chou", "叶惠美", 269, true); scCover > 0 || learnedCover != "" {
+		t.Fatalf("expected cover singer with mismatched album to be rejected, got score=%v learned=%q", scCover, learnedCover)
+	}
+
 	// Cross-language anchor must NOT pass when duration is way off and album doesn't match
 	badCand := lxsource.SearchResult{
 		Name:      "山丘",
