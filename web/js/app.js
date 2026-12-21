@@ -196,7 +196,7 @@ const state = {
   nowArtistSeq: 0,
   isSeeking: false,
   homeHeroIdx: 0,
-  settingsTab: 'all',
+  settingsTab: null,
   tracksCache: [],
   tracksTotal: 0,
   queueHistoryOpen: false,
@@ -305,6 +305,7 @@ const els = {
   sidebarPlaylists: $('sidebarPlaylists'),
   globalSearch: $('globalSearch'),
   mobileSearchInput: $('mobileSearchInput'),
+  sidebarImportPlBtn: $('sidebarImportPlBtn'),
   newPlaylistBtn: $('newPlaylistBtn'),
   accentLabel: $('accentLabel'),
   themeLabel: $('themeLabel'),
@@ -2667,7 +2668,7 @@ function renderQueue(queue, currentIndex) {
         <label>歌单名称</label>
         <input id="queuePlName" placeholder="例如：今日待播精选" value="待播精选 ${new Date().toLocaleDateString('zh-CN')}" />
       </div>
-      <div style="display:flex;gap:10px;justify-content:flex-end">
+      <div class="modal-actions" style="flex-wrap:wrap">
         <button class="btn btn-secondary" id="cancelQueuePlBtn" type="button">取消</button>
         <button class="btn btn-primary" id="confirmQueuePlBtn" type="button">保存歌单</button>
       </div>
@@ -3204,7 +3205,7 @@ function openEditPlaylistModal(playlist) {
       <label>简介（可选）</label>
       <input id="editPlDesc" value="${escapeHtml(playlist.description || '')}" placeholder="写一句关于这张歌单的描述…" />
     </div>
-    <div style="display:flex;gap:10px;justify-content:flex-end">
+    <div class="modal-actions" style="flex-wrap:wrap">
       <button class="btn btn-secondary" id="cancelEditPlBtn" type="button">取消</button>
       <button class="btn btn-primary" id="confirmEditPlBtn" type="button">保存修改</button>
     </div>
@@ -3540,7 +3541,7 @@ async function navigate(view, params = {}, opts = {}) {
     tracksScrollObserver.disconnect();
     tracksScrollObserver = null;
   }
-  document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view]').forEach((btn) => {
+  document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view], .nav-label-btn[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === view);
   });
   renderSidebarPlaylistsDOM();
@@ -3672,7 +3673,7 @@ async function renderOfflineLibrary(opts = {}) {
       <div class="offline-hero-meta">
         <h2>离线曲库</h2>
         <p>本机已缓存 ${tracks.length} 首歌曲（${formatMB(usedBytes)} / ${offline.getQuotaMB()} MB，${cachePct}%），断网或无法连接服务端时可直接播放音频与离线歌词。</p>
-        <div class="quota-meter-wrap" style="max-width:360px;margin:4px 0 0" aria-label="离线缓存占用">
+        <div class="quota-meter-wrap" style="max-width:min(360px, 100%);margin:4px 0 0" aria-label="离线缓存占用">
           <div class="quota-meter-bar ${cacheMeterClass}" style="width:${cachePct}%"></div>
         </div>
       </div>
@@ -5650,7 +5651,7 @@ function renderConnectPanel() {
     .map(
       (dev) => `
       <div class="source-item">
-        <div>
+        <div class="source-main" style="min-width:0">
           <div class="source-name">
             ${escapeHtml(dev.name)}
             <span class="badge ${dev.deviceId === connect.deviceId ? 'badge-accent' : ''}">${dev.deviceId === connect.deviceId ? '本机' : escapeHtml(dev.platform || 'client')}</span>
@@ -5710,7 +5711,9 @@ async function renderSettings(opts = {}) {
     { id: 'storage', label: '下载与缓存' },
     { id: 'account', label: '账户与连接' },
   ];
-  const curTab = settingsTabs.some((t) => t.id === state.settingsTab) ? state.settingsTab : 'all';
+  const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 720;
+  const defaultTab = isMobileViewport ? (isAdmin ? 'sources' : 'playback') : 'all';
+  const curTab = settingsTabs.some((t) => t.id === state.settingsTab) ? state.settingsTab : defaultTab;
 
   setViewHtml(`
     <div class="settings-tabs" id="settingsTabs" role="tablist" aria-label="设置分类">
@@ -5720,7 +5723,7 @@ async function renderSettings(opts = {}) {
       ${isAdmin ? `
       <div class="panel-card settings-stats-card" data-settings-cat="sources">
         <div class="media-dir-head">
-          <div>
+          <div style="min-width:0">
             <h3 style="margin:0 0 4px">媒体库概览与维护</h3>
             <p class="panel-desc" style="margin:0">收藏、歌单与播放历史已与目录解耦，增删或更换媒体目录均不会丢失个人资料。</p>
           </div>
@@ -5740,7 +5743,7 @@ async function renderSettings(opts = {}) {
       </div>
       <div class="panel-card" data-settings-cat="sources">
         <div class="media-dir-head">
-          <div>
+          <div style="min-width:0">
             <h3 style="margin:0 0 4px">媒体目录</h3>
             <p class="panel-desc" style="margin:0">统一管理本地文件夹与 WebDAV 远程目录；可写本地目录与 WebDAV 均支持作为下载保存目标。</p>
           </div>
@@ -5789,7 +5792,7 @@ async function renderSettings(opts = {}) {
           }).join('') : '<div class="empty-state" style="padding:24px 12px"><p style="margin:0">尚未添加任何媒体目录，点击右上角「+ 本地文件夹」或「+ WebDAV」开始。</p></div>'}
         </div>
       </div>
-      <div data-settings-cat="sources">${buildLxSettingsHtml(lxStatus)}</div>
+      <div class="settings-cat-wrap" data-settings-cat="sources" style="min-width:0;max-width:100%">${buildLxSettingsHtml(lxStatus)}</div>
       ` : ''}
       <div class="panel-card" data-settings-cat="playback">
         <h3>外观与歌词展示</h3>
@@ -5982,7 +5985,7 @@ async function renderSettings(opts = {}) {
                 同时保存同名 .lrc 歌词到歌曲同目录
               </label>
             </div>
-            <div class="dl-dest-preview" id="dlDestPreview">保存路径预览：<code>${escapeHtml(`${previewTargetPath}${previewSub}${previewOrg}/${selectedTarget?.filenamePattern === 'artist-title' ? '艺人 - 歌曲名' : '歌曲名 - 艺人'}.flac`)}</code>${dlDest.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : ''}</div>
+            <div class="dl-dest-preview" id="dlDestPreview">保存路径预览：<code style="overflow-wrap:anywhere;word-break:break-word">${escapeHtml(`${previewTargetPath}${previewSub}${previewOrg}/${selectedTarget?.filenamePattern === 'artist-title' ? '艺人 - 歌曲名' : '歌曲名 - 艺人'}.flac`)}</code>${dlDest.saveLyrics !== false ? '<span>（同步生成同名 <code>.lrc</code>）</span>' : ''}</div>
           ` : `
             <div class="dl-dest-preview">当前未检测到可写的本地文件夹或已启用的 WebDAV 目录。可在「媒体目录」新增可写本地目录或 WebDAV；当前下载将自动回退为浏览器下载。</div>
           `}
@@ -5992,7 +5995,7 @@ async function renderSettings(opts = {}) {
       ${isAdmin ? `
       <div class="panel-card" data-settings-cat="account">
         <div class="media-dir-head">
-          <div>
+          <div style="min-width:0">
             <h3>多用户与权限管理 (RBAC)</h3>
             <p class="panel-desc">支持管理员与听众角色隔离，听众不可修改媒体目录或用户配置。</p>
           </div>
@@ -6005,7 +6008,7 @@ async function renderSettings(opts = {}) {
             .map(
               (u) => `
             <div class="source-item">
-              <div>
+              <div class="source-main" style="min-width:0">
                 <div class="source-name">
                   ${escapeHtml(u.username)}
                   <span class="badge ${u.role === 'admin' ? 'badge-accent' : ''}">${u.role === 'admin' ? '管理员' : '听众'}</span>
@@ -6024,10 +6027,10 @@ async function renderSettings(opts = {}) {
         <h3>OpenSubsonic 连接信息</h3>
         <p class="panel-desc">可直接接入 Auralis 跨平台客户端，或 Feishin、Symfonium、Substreamer、Amperfy。</p>
         <div class="code-kv">
-          <span>Server URL</span><code>${escapeHtml(subInfo.serverUrl)}</code>
-          <span>Username</span><code>${escapeHtml(state.auth?.user?.username || subInfo.username)}</code>
-          ${isAdmin ? `<span>Password</span><code>${escapeHtml(subInfo.password)}（见 .env ADMIN_PASSWORD）</code>` : `<span>Password</span><code>使用当前账号密码登录</code>`}
-          <span>API Version</span><code>${escapeHtml(subInfo.apiVersion)}</code>
+          <span>Server URL</span><code style="overflow-wrap:anywhere;word-break:break-word">${escapeHtml(subInfo.serverUrl)}</code>
+          <span>Username</span><code style="overflow-wrap:anywhere;word-break:break-word">${escapeHtml(state.auth?.user?.username || subInfo.username)}</code>
+          ${isAdmin ? `<span>Password</span><code style="overflow-wrap:anywhere;word-break:break-word">${escapeHtml(subInfo.password)}（见 .env ADMIN_PASSWORD）</code>` : `<span>Password</span><code style="overflow-wrap:anywhere;word-break:break-word">使用当前账号密码登录</code>`}
+          <span>API Version</span><code style="overflow-wrap:anywhere;word-break:break-word">${escapeHtml(subInfo.apiVersion)}</code>
         </div>
         <div style="margin-top:14px">
           <button class="btn btn-secondary btn-sm" id="copySubsonicUrlBtn">复制 Server URL</button>
@@ -6304,7 +6307,7 @@ async function renderSettings(opts = {}) {
             </select>
           </div>
         </div>
-        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
+        <div class="modal-actions" style="margin-top:18px;flex-wrap:wrap">
           <button class="btn btn-ghost" type="button" id="cancelSourceModalBtn">取消</button>
           <button class="btn btn-primary" type="submit">${isEdit ? '保存更改' : '确认添加'}</button>
         </div>
@@ -6512,10 +6515,10 @@ function buildTrackTableHTML(tracks, opts = {}) {
   return `<table class="track-table">
     <thead>
       <tr>
-        <th style="width:42px;text-align:center">#</th>
+        <th class="track-idx-cell">#</th>
         <th>歌曲</th>
         <th>专辑</th>
-        <th style="width:156px;text-align:right">时长</th>
+        <th class="track-end-cell">时长</th>
       </tr>
     </thead>
     <tbody>
@@ -6702,7 +6705,7 @@ function openEditTrackModal(track) {
         <label>替换封面图片（可选，JPEG / PNG / WebP，最大 8MB）</label>
         <input type="file" id="editTrackCoverFile" accept="image/jpeg,image/png,image/webp" />
       </div>
-      <div class="modal-actions">
+      <div class="modal-actions" style="flex-wrap:wrap">
         <button type="button" class="btn btn-secondary" id="editTrackEnrichBtn" style="margin-right:auto">在线匹配元数据</button>
         <button type="button" class="btn btn-secondary" id="modalCancelBtn">取消</button>
         <button type="submit" class="btn btn-primary" id="editTrackSaveBtn">保存修改</button>
@@ -7440,7 +7443,7 @@ function openWelcomeGuide(step = 0) {
 }
 
 function bindEvents() {
-  document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view]').forEach((btn) => {
+  document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view], .nav-label-btn[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => navigate(btn.dataset.view));
   });
 
@@ -7739,6 +7742,7 @@ function bindEvents() {
   bindSearchInput(els.globalSearch);
   bindSearchInput(els.mobileSearchInput);
 
+  els.sidebarImportPlBtn?.addEventListener('click', openImportPlaylistModal);
   els.newPlaylistBtn?.addEventListener('click', openNewPlaylistModal);
 
   // Global capturing image error fallback for all cover/avatar thumbnails
