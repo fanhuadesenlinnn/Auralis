@@ -248,10 +248,19 @@ CREATE TABLE IF NOT EXISTS download_jobs (
 	error TEXT NOT NULL DEFAULT '',
 	replace_track_id TEXT NOT NULL DEFAULT '',
 	replace_playlist_id TEXT NOT NULL DEFAULT '',
+	lossless_only INTEGER NOT NULL DEFAULT 0,
+	keep_cover INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_download_jobs_created ON download_jobs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS artist_aliases (
+	alias_key TEXT PRIMARY KEY,
+	canonical_artist TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -288,6 +297,8 @@ CREATE INDEX IF NOT EXISTS idx_download_jobs_created ON download_jobs(created_at
 		`ALTER TABLE play_history ADD COLUMN cover_url TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE download_jobs ADD COLUMN replace_track_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE download_jobs ADD COLUMN replace_playlist_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE download_jobs ADD COLUMN lossless_only INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE download_jobs ADD COLUMN keep_cover INTEGER NOT NULL DEFAULT 0`,
 	}
 	for _, stmt := range migrations {
 		_, _ = s.db.Exec(stmt)
@@ -377,7 +388,7 @@ func (s *SQLiteStore) backfillCanonicalKeys() {
 // so existing tracks and playlist snapshots recompute canonical_key and auto-rebind
 // any Traditional/Simplified matches.
 func (s *SQLiteStore) refreshCanonicalKeysT2S() {
-	const flagKey = "canonical_key_t2s_v1"
+	const flagKey = "canonical_key_t2s_v2"
 	var flagVal string
 	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, flagKey).Scan(&flagVal); err == nil && flagVal == "1" {
 		return
@@ -2536,8 +2547,9 @@ func (s *SQLiteStore) SaveDownloadJob(job model.DownloadJob) (model.DownloadJob,
 INSERT INTO download_jobs (
 	id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
 	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
-	relative_path, error, replace_track_id, replace_playlist_id, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	relative_path, error, replace_track_id, replace_playlist_id, lossless_only, keep_cover,
+	created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	token=excluded.token, stream_token=excluded.stream_token, title=excluded.title,
 	artist=excluded.artist, album=excluded.album, quality=excluded.quality,
@@ -2546,11 +2558,14 @@ ON CONFLICT(id) DO UPDATE SET
 	status=excluded.status, progress=excluded.progress, bytes_done=excluded.bytes_done,
 	bytes_total=excluded.bytes_total, relative_path=excluded.relative_path,
 	error=excluded.error, replace_track_id=excluded.replace_track_id,
-	replace_playlist_id=excluded.replace_playlist_id, updated_at=excluded.updated_at`,
+	replace_playlist_id=excluded.replace_playlist_id,
+	lossless_only=excluded.lossless_only, keep_cover=excluded.keep_cover,
+	updated_at=excluded.updated_at`,
 		job.ID, job.Token, job.StreamToken, job.Title, job.Artist, job.Album, job.Quality,
 		job.SourceID, job.SubDir, boolToInt(job.Organize), boolToInt(job.SaveLyrics),
 		job.Cover, job.Duration, job.Status, job.Progress, job.BytesDone, job.BytesTotal,
 		job.RelativePath, job.Error, job.ReplaceTrackID, job.ReplacePlaylistID,
+		boolToInt(job.LosslessOnly), boolToInt(job.KeepCover),
 		formatTime(job.CreatedAt), formatTime(job.UpdatedAt),
 	)
 	if err != nil {
@@ -2568,7 +2583,8 @@ func (s *SQLiteStore) ListDownloadJobs(limit int) []model.DownloadJob {
 	rows, err := s.reader().Query(`
 SELECT id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
 	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
-	relative_path, error, replace_track_id, replace_playlist_id, created_at, updated_at
+	relative_path, error, replace_track_id, replace_playlist_id, lossless_only, keep_cover,
+	created_at, updated_at
 FROM download_jobs ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return []model.DownloadJob{}
@@ -2589,7 +2605,8 @@ func (s *SQLiteStore) ListPendingDownloadJobs() []model.DownloadJob {
 	rows, err := s.reader().Query(`
 SELECT id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
 	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
-	relative_path, error, replace_track_id, replace_playlist_id, created_at, updated_at
+	relative_path, error, replace_track_id, replace_playlist_id, lossless_only, keep_cover,
+	created_at, updated_at
 FROM download_jobs
 WHERE status IN ('queued', 'searching', 'downloading', 'uploading')
 ORDER BY created_at ASC`)
@@ -2627,6 +2644,8 @@ func (s *SQLiteStore) CountDownloadJobsByStatus() model.DownloadJobSummary {
 				sum.Active += cnt
 			case "done":
 				sum.Done += cnt
+			case "skipped":
+				sum.Skipped += cnt
 			case "failed":
 				sum.Failed += cnt
 			case "canceled":
@@ -2643,7 +2662,8 @@ func (s *SQLiteStore) GetDownloadJob(id string) (model.DownloadJob, error) {
 	row := s.reader().QueryRow(`
 SELECT id, token, stream_token, title, artist, album, quality, source_id, sub_dir,
 	organize, save_lyrics, cover, duration, status, progress, bytes_done, bytes_total,
-	relative_path, error, replace_track_id, replace_playlist_id, created_at, updated_at
+	relative_path, error, replace_track_id, replace_playlist_id, lossless_only, keep_cover,
+	created_at, updated_at
 FROM download_jobs WHERE id = ?`, id)
 	job, err := scanDownloadJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2668,23 +2688,59 @@ func (s *SQLiteStore) DeleteDownloadJob(id string) error {
 
 func scanDownloadJob(r rowScanner) (model.DownloadJob, error) {
 	var job model.DownloadJob
-	var organize, saveLyrics int
+	var organize, saveLyrics, losslessOnly, keepCover int
 	var createdAt, updatedAt string
 	err := r.Scan(
 		&job.ID, &job.Token, &job.StreamToken, &job.Title, &job.Artist, &job.Album,
 		&job.Quality, &job.SourceID, &job.SubDir, &organize, &saveLyrics, &job.Cover,
 		&job.Duration, &job.Status, &job.Progress, &job.BytesDone, &job.BytesTotal,
 		&job.RelativePath, &job.Error, &job.ReplaceTrackID, &job.ReplacePlaylistID,
-		&createdAt, &updatedAt,
+		&losslessOnly, &keepCover, &createdAt, &updatedAt,
 	)
 	if err != nil {
 		return model.DownloadJob{}, err
 	}
 	job.Organize = organize != 0
 	job.SaveLyrics = saveLyrics != 0
+	job.LosslessOnly = losslessOnly != 0
+	job.KeepCover = keepCover != 0
 	job.CreatedAt = parseTime(createdAt)
 	job.UpdatedAt = parseTime(updatedAt)
 	return job, nil
+}
+
+func (s *SQLiteStore) SaveArtistAlias(alias, canonical, source string) error {
+	aKey := NormalizeSearchText(alias)
+	canon := strings.TrimSpace(canonical)
+	if aKey == "" || canon == "" || NormalizeSearchText(canon) == aKey {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+INSERT INTO artist_aliases (alias_key, canonical_artist, source, created_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(alias_key) DO UPDATE SET
+	canonical_artist = excluded.canonical_artist,
+	source = excluded.source`,
+		aKey, canon, strings.TrimSpace(source), formatTime(time.Now()),
+	)
+	return err
+}
+
+func (s *SQLiteStore) LookupArtistAlias(alias string) (string, bool) {
+	aKey := NormalizeSearchText(alias)
+	if aKey == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var canon string
+	err := s.reader().QueryRow(`SELECT canonical_artist FROM artist_aliases WHERE alias_key = ?`, aKey).Scan(&canon)
+	if err != nil || strings.TrimSpace(canon) == "" {
+		return "", false
+	}
+	return canon, true
 }
 
 // --- Users ---

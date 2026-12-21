@@ -82,12 +82,13 @@ func (s *Server) handlePlaylistBackfill(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var body struct {
-		SourceID   string   `json:"sourceId"`
-		SubDir     string   `json:"subDir"`
-		Quality    string   `json:"quality"`
-		Organize   bool     `json:"organize"`
-		SaveLyrics *bool    `json:"saveLyrics"`
-		TrackIDs   []string `json:"trackIds"`
+		SourceID               string   `json:"sourceId"`
+		SubDir                 string   `json:"subDir"`
+		Quality                string   `json:"quality"`
+		Organize               bool     `json:"organize"`
+		SaveLyrics             *bool    `json:"saveLyrics"`
+		TrackIDs               []string `json:"trackIds"`
+		IncludeLosslessUpgrade *bool    `json:"includeLosslessUpgrade"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -105,7 +106,20 @@ func (s *Server) handlePlaylistBackfill(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	queued, skipped, totalMissing, jobs, err := s.enqueuePlaylistBackfill(
+	includeUpgrade := len(filter) == 0
+	if body.IncludeLosslessUpgrade != nil {
+		includeUpgrade = *body.IncludeLosslessUpgrade
+	}
+
+	// First perform instant local rebind so any already-present tracks are linked before queueing.
+	rebound := 0
+	if len(filter) == 0 {
+		if n, rErr := s.Store.RebindMissingPlaylistTracks(playlistID); rErr == nil {
+			rebound = n
+		}
+	}
+
+	res, err := s.enqueuePlaylistBackfillEx(
 		playlistID,
 		strings.TrimSpace(body.SourceID),
 		strings.TrimSpace(body.SubDir),
@@ -113,6 +127,7 @@ func (s *Server) handlePlaylistBackfill(w http.ResponseWriter, r *http.Request, 
 		body.Organize,
 		saveLyrics,
 		filter,
+		includeUpgrade,
 	)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -123,11 +138,25 @@ func (s *Server) handlePlaylistBackfill(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"queued":       queued,
-		"skipped":      skipped,
-		"totalMissing": totalMissing,
-		"jobs":         jobs,
+		"rebound":          rebound,
+		"queued":           res.Queued,
+		"queuedMissing":    res.QueuedMissing,
+		"queuedUpgrade":    res.QueuedUpgrade,
+		"skipped":          res.Skipped,
+		"totalMissing":     res.TotalMissing,
+		"totalUpgradeable": res.TotalUpgradeable,
+		"jobs":             res.Jobs,
 	})
+}
+
+type playlistBackfillEnqueueResult struct {
+	Queued           int
+	QueuedMissing    int
+	QueuedUpgrade    int
+	Skipped          int
+	TotalMissing     int
+	TotalUpgradeable int
+	Jobs             []model.DownloadJob
 }
 
 func (s *Server) enqueuePlaylistBackfill(
@@ -135,12 +164,26 @@ func (s *Server) enqueuePlaylistBackfill(
 	organize, saveLyrics bool,
 	trackIDFilter map[string]bool,
 ) (queued int, skipped int, totalMissing int, jobs []model.DownloadJob, err error) {
-	_, tracks, err := s.Store.GetPlaylist(playlistID)
+	res, err := s.enqueuePlaylistBackfillEx(playlistID, targetSourceID, subDir, quality, organize, saveLyrics, trackIDFilter, false)
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
+	return res.Queued, res.Skipped, res.TotalMissing, res.Jobs, nil
+}
+
+func (s *Server) enqueuePlaylistBackfillEx(
+	playlistID, targetSourceID, subDir, quality string,
+	organize, saveLyrics bool,
+	trackIDFilter map[string]bool,
+	includeLosslessUpgrade bool,
+) (playlistBackfillEnqueueResult, error) {
+	var out playlistBackfillEnqueueResult
+	_, tracks, err := s.Store.GetPlaylist(playlistID)
+	if err != nil {
+		return out, err
+	}
 	if s.LX == nil || !s.LX.Snapshot().Enabled {
-		return 0, 0, 0, nil, errors.New("未启用可用的 LX 音源，请先在设置中导入并启用 LX 音源脚本")
+		return out, errors.New("未启用可用的 LX 音源，请先在设置中导入并启用 LX 音源脚本")
 	}
 	if quality == "" {
 		quality = "flac"
@@ -156,6 +199,59 @@ func (s *Server) enqueuePlaylistBackfill(
 	}
 
 	now := time.Now()
+	enqueueOne := func(tr model.Track, losslessOnly, keepCover bool) {
+		ck := tr.CanonicalKey
+		if ck == "" {
+			ck = store.CanonicalTrackKey(tr.Artist, tr.Title)
+		}
+		if ck != "" && activeKeys[ck] {
+			out.Skipped++
+			return
+		}
+		srcID := targetSourceID
+		if srcID == "" && !tr.Unavailable && tr.SourceID != "" {
+			srcID = tr.SourceID
+		}
+		job := model.DownloadJob{
+			ID:                newDownloadJobID(),
+			Title:             strings.TrimSpace(tr.Title),
+			Artist:            strings.TrimSpace(tr.Artist),
+			Album:             strings.TrimSpace(tr.Album),
+			Quality:           quality,
+			SourceID:          srcID,
+			SubDir:            subDir,
+			Organize:          organize,
+			SaveLyrics:        saveLyrics,
+			Duration:          tr.Duration,
+			Status:            "queued",
+			Progress:          0,
+			ReplaceTrackID:    tr.ID,
+			ReplacePlaylistID: playlistID,
+			LosslessOnly:      losslessOnly,
+			KeepCover:         keepCover,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+		saved, saveErr := s.Store.SaveDownloadJob(job)
+		if saveErr != nil {
+			return
+		}
+		if s.dlMgr != nil {
+			s.dlMgr.Enqueue(saved.ID)
+		}
+		if ck != "" {
+			activeKeys[ck] = true
+		}
+		out.Queued++
+		if losslessOnly {
+			out.QueuedUpgrade++
+		} else {
+			out.QueuedMissing++
+		}
+		out.Jobs = append(out.Jobs, saved)
+	}
+
+	// Pass 1: queue missing tracks first (highest priority)
 	for _, tr := range tracks {
 		if !tr.Unavailable {
 			continue
@@ -163,7 +259,67 @@ func (s *Server) enqueuePlaylistBackfill(
 		if len(trackIDFilter) > 0 && !trackIDFilter[tr.ID] {
 			continue
 		}
-		totalMissing++
+		out.TotalMissing++
+		enqueueOne(tr, false, false)
+	}
+
+	// Pass 2: optionally queue non-lossless existing tracks for lossless-only upgrade
+	if includeLosslessUpgrade {
+		for _, tr := range tracks {
+			if tr.Unavailable || store.IsLosslessTrack(tr) {
+				continue
+			}
+			if len(trackIDFilter) > 0 && !trackIDFilter[tr.ID] {
+				continue
+			}
+			out.TotalUpgradeable++
+			enqueueOne(tr, true, tr.HasCover)
+		}
+	}
+
+	if out.Jobs == nil {
+		out.Jobs = []model.DownloadJob{}
+	}
+	return out, nil
+}
+
+func (s *Server) handleLibraryUpgradeLossless(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+	if s.LX == nil || !s.LX.Snapshot().Enabled {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未启用可用的 LX 音源，请先在设置中导入并启用 LX 音源脚本"})
+		return
+	}
+	var body struct {
+		MaxBitRate int `json:"maxBitRate"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+
+	activeKeys := make(map[string]bool)
+	for _, j := range s.Store.ListPendingDownloadJobs() {
+		if ck := store.CanonicalTrackKey(j.Artist, j.Title); ck != "" {
+			activeKeys[ck] = true
+		}
+	}
+
+	allTracks := s.Store.ListTracks(model.TrackQuery{})
+	queued, skipped, totalUpgradeable := 0, 0, 0
+	now := time.Now()
+	for _, tr := range allTracks {
+		if tr.Unavailable || store.IsLosslessTrack(tr) {
+			continue
+		}
+		if body.MaxBitRate > 0 && tr.BitRate > body.MaxBitRate {
+			continue
+		}
+		totalUpgradeable++
 		ck := tr.CanonicalKey
 		if ck == "" {
 			ck = store.CanonicalTrackKey(tr.Artist, tr.Title)
@@ -173,25 +329,24 @@ func (s *Server) enqueuePlaylistBackfill(
 			continue
 		}
 		job := model.DownloadJob{
-			ID:                newDownloadJobID(),
-			Title:             strings.TrimSpace(tr.Title),
-			Artist:            strings.TrimSpace(tr.Artist),
-			Album:             strings.TrimSpace(tr.Album),
-			Quality:           quality,
-			SourceID:          targetSourceID,
-			SubDir:            subDir,
-			Organize:          organize,
-			SaveLyrics:        saveLyrics,
-			Duration:          tr.Duration,
-			Status:            "queued",
-			Progress:          0,
-			ReplaceTrackID:    tr.ID,
-			ReplacePlaylistID: playlistID,
-			CreatedAt:         now,
-			UpdatedAt:         now,
+			ID:             newDownloadJobID(),
+			Title:          strings.TrimSpace(tr.Title),
+			Artist:         strings.TrimSpace(tr.Artist),
+			Album:          strings.TrimSpace(tr.Album),
+			Quality:        "flac",
+			SourceID:       tr.SourceID,
+			SaveLyrics:     true,
+			Duration:       tr.Duration,
+			Status:         "queued",
+			Progress:       0,
+			ReplaceTrackID: tr.ID,
+			LosslessOnly:   true,
+			KeepCover:      tr.HasCover,
+			CreatedAt:      now,
+			UpdatedAt:      now,
 		}
-		saved, saveErr := s.Store.SaveDownloadJob(job)
-		if saveErr != nil {
+		saved, err := s.Store.SaveDownloadJob(job)
+		if err != nil {
 			continue
 		}
 		if s.dlMgr != nil {
@@ -201,12 +356,12 @@ func (s *Server) enqueuePlaylistBackfill(
 			activeKeys[ck] = true
 		}
 		queued++
-		jobs = append(jobs, saved)
 	}
-	if jobs == nil {
-		jobs = []model.DownloadJob{}
-	}
-	return queued, skipped, totalMissing, jobs, nil
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"queued":           queued,
+		"skipped":          skipped,
+		"totalUpgradeable": totalUpgradeable,
+	})
 }
 
 func (m *downloadManager) runAutoResolveDownload(
@@ -223,36 +378,79 @@ func (m *downloadManager) runAutoResolveDownload(
 	job.UpdatedAt = time.Now()
 	m.saveIfAlive(*job)
 
-	query := strings.TrimSpace(job.Title)
-	if strings.TrimSpace(job.Artist) != "" && !strings.EqualFold(strings.TrimSpace(job.Artist), "unknown artist") {
-		query = strings.TrimSpace(job.Title) + " " + strings.TrimSpace(job.Artist)
+	wpt := splitTitleAndIntent(job.Title)
+	coreTitle := strings.TrimSpace(wpt.CoreTitle)
+	if coreTitle == "" {
+		coreTitle = strings.TrimSpace(job.Title)
 	}
-	if query == "" {
+	if coreTitle == "" {
 		return saveToLibraryResult{}, errors.New("曲目名称为空，无法寻源")
 	}
 
-	sr := m.srv.LX.Search(ctx, query, "all", 1, 15)
-	if len(sr.Results) == 0 && strings.TrimSpace(job.Artist) != "" {
-		sr = m.srv.LX.Search(ctx, strings.TrimSpace(job.Title), "all", 1, 15)
-	}
-	if len(sr.Results) == 0 {
-		return saveToLibraryResult{}, errors.New("未在已启用的 LX 源中搜到该歌曲")
+	rawArtist := strings.TrimSpace(job.Artist)
+	effectiveArtist := rawArtist
+	if rawArtist != "" && !strings.EqualFold(rawArtist, "unknown artist") && m.srv.Store != nil {
+		if aliased, ok := m.srv.Store.LookupArtistAlias(rawArtist); ok && aliased != "" {
+			effectiveArtist = aliased
+		}
 	}
 
 	type scored struct {
-		res   lxsource.SearchResult
-		score float64
+		res           lxsource.SearchResult
+		score         float64
+		learnedArtist string
 	}
-	var ranked []scored
-	for _, r := range sr.Results {
-		sc := scoreLXCandidate(r, job.Title, job.Artist, job.Duration)
-		if sc >= 0.74 {
-			ranked = append(ranked, scored{res: r, score: sc})
+	rankResults := func(results []lxsource.SearchResult, artistHint string, allowCrossLang bool) []scored {
+		var out []scored
+		for _, r := range results {
+			sc, learned := scoreLXCandidateV2(r, job.Title, artistHint, job.Album, job.Duration, allowCrossLang)
+			if sc >= 0.74 {
+				out = append(out, scored{res: r, score: sc, learnedArtist: learned})
+			}
 		}
+		return out
 	}
+
+	// Round 1: search CoreTitle + effectiveArtist
+	query := coreTitle
+	if effectiveArtist != "" && !strings.EqualFold(effectiveArtist, "unknown artist") {
+		query = coreTitle + " " + effectiveArtist
+	}
+	sr := m.srv.LX.Search(ctx, query, "all", 1, 15)
+	ranked := rankResults(sr.Results, effectiveArtist, false)
+
+	// Round 2: if Round 1 found no high-confidence match, search CoreTitle alone
+	// and allow cross-language Album+Duration anchor matching for Latin artist + CJK title.
+	if len(ranked) == 0 && effectiveArtist != "" {
+		sr2 := m.srv.LX.Search(ctx, coreTitle, "all", 1, 20)
+		allowCrossLang := isMostlyLatin(rawArtist) && hasCJKChars(coreTitle)
+		ranked = rankResults(sr2.Results, effectiveArtist, allowCrossLang)
+		if len(sr.Results) == 0 && len(sr2.Results) == 0 {
+			return saveToLibraryResult{}, errors.New("未在已启用的 LX 源中搜到该歌曲")
+		}
+	} else if len(sr.Results) == 0 {
+		return saveToLibraryResult{}, errors.New("未在已启用的 LX 源中搜到该歌曲")
+	}
+
 	if len(ranked) == 0 {
 		return saveToLibraryResult{}, errors.New("未找到高匹配度的 LX 音源结果")
 	}
+
+	// In LosslessOnly mode, prioritize candidates that declare lossless quality;
+	// if none declare lossless, return ErrNoLosslessSource immediately without downloading.
+	if job.LosslessOnly {
+		var losslessCands []scored
+		for _, c := range ranked {
+			if lxMaxQualityRank(c.res.Qualitys) >= 3 {
+				losslessCands = append(losslessCands, c)
+			}
+		}
+		if len(losslessCands) == 0 {
+			return saveToLibraryResult{}, lxsource.ErrNoLosslessSource
+		}
+		ranked = losslessCands
+	}
+
 	sort.Slice(ranked, func(i, j int) bool {
 		if math.Abs(ranked[i].score-ranked[j].score) <= 0.04 {
 			qi := lxMaxQualityRank(ranked[i].res.Qualitys)
@@ -267,7 +465,19 @@ func (m *downloadManager) runAutoResolveDownload(
 		ranked = ranked[:6]
 	}
 
+	// Acquire bounded download semaphore so heavy file writes don't saturate disk/WebDAV
+	// while other workers continue lightweight search & lossless probing concurrently.
+	if m.dlSem != nil {
+		select {
+		case m.dlSem <- struct{}{}:
+			defer func() { <-m.dlSem }()
+		case <-ctx.Done():
+			return saveToLibraryResult{}, ctx.Err()
+		}
+	}
+
 	var lastErr error
+	allNoLossless := job.LosslessOnly
 	for _, cand := range ranked {
 		if ctx.Err() != nil {
 			return saveToLibraryResult{}, ctx.Err()
@@ -275,7 +485,7 @@ func (m *downloadManager) runAutoResolveDownload(
 		p := baseParams
 		p.Token = cand.res.Token
 		p.StrictMatchTitle = job.Title
-		p.StrictMatchArtist = job.Artist
+		p.StrictMatchArtist = effectiveArtist
 		p.StrictMatchDuration = job.Duration
 		if p.Cover == "" {
 			p.Cover = cand.res.Cover
@@ -288,14 +498,24 @@ func (m *downloadManager) runAutoResolveDownload(
 		}
 		res, _, err := m.srv.executeSaveToLibrary(ctx, p, onProgress)
 		if err == nil {
+			// Learn cross-language artist alias so remaining tracks by the same artist hit Round 1 in 0ms.
+			if cand.learnedArtist != "" && rawArtist != "" && m.srv.Store != nil {
+				_ = m.srv.Store.SaveArtistAlias(rawArtist, cand.learnedArtist, "auto_anchor")
+			}
 			// Gentle pacing so bulk playlist backfill doesn't hammer LX endpoints.
 			select {
 			case <-ctx.Done():
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(150 * time.Millisecond):
 			}
 			return res, nil
 		}
+		if !errors.Is(err, lxsource.ErrNoLosslessSource) {
+			allNoLossless = false
+		}
 		lastErr = err
+	}
+	if allNoLossless {
+		return saveToLibraryResult{}, lxsource.ErrNoLosslessSource
 	}
 	if lastErr != nil {
 		return saveToLibraryResult{}, fmt.Errorf("尝试 %d 个 LX 候选均失败：%v", len(ranked), lastErr)

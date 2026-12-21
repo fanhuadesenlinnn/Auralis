@@ -1,0 +1,100 @@
+package api
+
+import (
+	"testing"
+
+	"openmusic/server/internal/lxsource"
+	"openmusic/server/internal/scanner"
+	"openmusic/server/internal/store"
+)
+
+func TestSplitTitleAndIntent(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantCore string
+		wantLive bool
+	}{
+		{"破繭（《鬥羅大陸》動畫2020年新主題曲）", "破繭", false},
+		{"愛的輪迴 (《台北女子圖鑑》戲劇插曲)", "愛的輪迴", false},
+		{"紫 - 电影《悟空传》插曲", "紫", false},
+		{"Zoo - From \"Zootopia 2\"", "Zoo", false},
+		{"凡人歌 - Live", "凡人歌", true},
+		{"赤裸裸（搖滾版）", "赤裸裸", false},
+	}
+	for _, tc := range cases {
+		pt := splitTitleAndIntent(tc.raw)
+		if pt.CoreTitle != tc.wantCore || pt.WantLive != tc.wantLive {
+			t.Errorf("splitTitleAndIntent(%q) = {CoreTitle:%q, WantLive:%v}, want {%q, %v}", tc.raw, pt.CoreTitle, pt.WantLive, tc.wantCore, tc.wantLive)
+		}
+	}
+}
+
+func TestPinyinAndFullT2SMatching(t *testing.T) {
+	// Full ICU T->S table covers 於->于
+	if got := store.NormalizeSearchText("我終於失去了你"); got != "我终于失去了你" {
+		t.Fatalf("expected full T->S folding for 於->于, got %q", got)
+	}
+	// Generic Pinyin artist matching without hardcoded names
+	if sim := pinyinArtistSim("Zhao Lei", "赵雷"); sim < 0.90 {
+		t.Fatalf("expected Zhao Lei <-> 赵雷 >= 0.90, got %v", sim)
+	}
+	if sim := pinyinArtistSim("Yitai Wang", "王以太"); sim < 0.90 {
+		t.Fatalf("expected Yitai Wang <-> 王以太 >= 0.90, got %v", sim)
+	}
+	// Soft band suffix match without mutating original artist name
+	if sim := artistPairSim("唐朝", "唐朝乐队"); sim < 0.85 {
+		t.Fatalf("expected soft band match 唐朝 <-> 唐朝乐队 >= 0.85, got %v", sim)
+	}
+	// Parenthetical dual-name extraction
+	if sim := artistListSimV2("简约情人（Simple Lover)", "简约情人"); sim < 0.95 {
+		t.Fatalf("expected dual-name match >= 0.95, got %v", sim)
+	}
+}
+
+func TestScoreLXCandidateV2CrossLangAnchorAndDirtyTags(t *testing.T) {
+	// Cross-language anchor: "山丘 - Jonathan Lee" (405s) -> "山丘 - 李宗盛" (405s)
+	cand := lxsource.SearchResult{
+		Name:      "山丘",
+		Singer:    "李宗盛",
+		AlbumName: "山丘",
+		Interval:  "06:45", // 405s
+		Qualitys:  []string{"flac", "320k"},
+	}
+	sc, learned := scoreLXCandidateV2(cand, "山丘", "Jonathan Lee", "山丘", 405, true)
+	if sc < 0.74 || learned != "李宗盛" {
+		t.Fatalf("expected cross-lang anchor pass with learned='李宗盛', got score=%v learned=%q", sc, learned)
+	}
+
+	// Cross-language anchor must NOT pass when duration is way off and album doesn't match
+	badCand := lxsource.SearchResult{
+		Name:      "山丘",
+		Singer:    "陌生翻唱",
+		AlbumName: "翻唱合集",
+		Interval:  "05:10", // 310s vs 405s
+	}
+	if sc2, _ := scoreLXCandidateV2(badCand, "山丘", "Jonathan Lee", "山丘", 405, true); sc2 > 0 {
+		t.Fatalf("expected wrong-duration cross-lang candidate to be rejected, got %v", sc2)
+	}
+
+	// OST-decorated title verified against clean embedded tag title
+	if err := verifyDownloadedAudioForAutoBackfill(scanner.AudioMeta{Title: "破茧", Duration: 211}, "破茧", "破繭（《鬥羅大陸》動畫2020年新主題曲）", "張韶涵", 211); err != nil {
+		t.Fatalf("expected OST core title verification to pass, got: %v", err)
+	}
+	// Platform placeholder tag "kuwo" should be treated as dirty and not cause false rejection
+	if !isDirtyAudioTag("kuwo", "山坡羊") {
+		t.Fatalf("expected 'kuwo' to be flagged as dirty audio tag")
+	}
+	if err := verifyDownloadedAudioForAutoBackfill(scanner.AudioMeta{Title: "kuwo", Duration: 182}, "山坡羊", "《牡丹亭.驚夢》山坡羊", "吳金黛", 182); err != nil {
+		t.Fatalf("expected platform placeholder 'kuwo' not to reject valid audio, got: %v", err)
+	}
+	// Fake lossless check
+	if err := verifyGenuineLosslessAudio(".mp3", scanner.AudioMeta{BitRate: 320, Duration: 200}, true, 8*1024*1024); err == nil {
+		t.Fatalf("expected .mp3 to fail verifyGenuineLosslessAudio")
+	}
+	if err := verifyGenuineLosslessAudio(".flac", scanner.AudioMeta{BitRate: 128, Duration: 200}, true, 3*1024*1024); err == nil {
+		t.Fatalf("expected 128kbps fake .flac to fail verifyGenuineLosslessAudio")
+	}
+	if err := verifyGenuineLosslessAudio(".flac", scanner.AudioMeta{BitRate: 920, Duration: 200}, true, 23*1024*1024); err != nil {
+		t.Fatalf("expected genuine .flac to pass verifyGenuineLosslessAudio, got: %v", err)
+	}
+}

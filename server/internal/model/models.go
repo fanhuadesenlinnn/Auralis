@@ -280,6 +280,8 @@ type DownloadJob struct {
 	Error             string    `json:"error,omitempty"`
 	ReplaceTrackID    string    `json:"replaceTrackId,omitempty"`
 	ReplacePlaylistID string    `json:"replacePlaylistId,omitempty"`
+	LosslessOnly      bool      `json:"losslessOnly,omitempty"`
+	KeepCover         bool      `json:"keepCover,omitempty"`
 	CreatedAt         time.Time `json:"createdAt"`
 	UpdatedAt         time.Time `json:"updatedAt"`
 }
@@ -290,6 +292,7 @@ type DownloadJobSummary struct {
 	Queued   int `json:"queued"`
 	Active   int `json:"active"`
 	Done     int `json:"done"`
+	Skipped  int `json:"skipped"`
 	Failed   int `json:"failed"`
 	Canceled int `json:"canceled"`
 }

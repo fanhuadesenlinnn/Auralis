@@ -94,6 +94,8 @@ type Store interface {
 	// Metadata flags & Backup
 	GetMeta(key string) (string, bool)
 	SetMeta(key, value string) error
+	SaveArtistAlias(alias, canonical, source string) error
+	LookupArtistAlias(alias string) (string, bool)
 	BackupToFile(dstPath string) error
 }
 
@@ -1824,6 +1826,8 @@ func (s *JSONStore) CountDownloadJobsByStatus() model.DownloadJobSummary {
 			sum.Active++
 		case "done":
 			sum.Done++
+		case "skipped":
+			sum.Skipped++
 		case "failed":
 			sum.Failed++
 		case "canceled":
@@ -1831,6 +1835,23 @@ func (s *JSONStore) CountDownloadJobsByStatus() model.DownloadJobSummary {
 		}
 	}
 	return sum
+}
+
+func (s *JSONStore) SaveArtistAlias(alias, canonical, source string) error {
+	aKey := NormalizeSearchText(alias)
+	canon := strings.TrimSpace(canonical)
+	if aKey == "" || canon == "" || NormalizeSearchText(canon) == aKey {
+		return nil
+	}
+	return s.SetMeta("artist_alias:"+aKey, canon)
+}
+
+func (s *JSONStore) LookupArtistAlias(alias string) (string, bool) {
+	aKey := NormalizeSearchText(alias)
+	if aKey == "" {
+		return "", false
+	}
+	return s.GetMeta("artist_alias:" + aKey)
 }
 
 func (s *JSONStore) RebindMissingPlaylistTracks(playlistID string) (int, error) {

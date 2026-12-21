@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -329,13 +330,14 @@ type saveToLibraryParams struct {
 	ReplacePlaylistID     string `json:"replacePlaylistId,omitempty"`
 	AllowShortClip        bool   `json:"allowShortClip,omitempty"`
 	KeepCover             bool   `json:"keepCover,omitempty"`
+	LosslessOnly          bool   `json:"losslessOnly,omitempty"`
 	StrictMatchTitle      string `json:"-"`
 	StrictMatchArtist     string `json:"-"`
 	StrictMatchDuration   int    `json:"-"`
 }
 
 // isDirtyAudioTag reports whether an embedded audio tag value is empty,
-// merely echoes the filename, or contains URL/promotional spam.
+// merely echoes the filename, is a known platform placeholder, or contains URL/promotional spam.
 func isDirtyAudioTag(tag, baseName string) bool {
 	trimmed := strings.TrimSpace(tag)
 	if trimmed == "" {
@@ -350,12 +352,38 @@ func isDirtyAudioTag(tag, baseName string) bool {
 		}
 	}
 	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "kuwo", "kugou", "qqmusic", "qq音乐", "netease", "网易云音乐", "migu", "咪咕音乐", "unknown", "unknown title", "unknown artist", "track", "audio", "music":
+		return true
+	}
 	for _, spam := range []string{"www.", ".com", ".net", ".org", ".cn", "http", "下载", "试听", "微信", "qq群", "公众号"} {
 		if strings.Contains(lower, spam) {
 			return true
 		}
 	}
 	return false
+}
+
+// verifyGenuineLosslessAudio rejects lossy or fake-extension audio files when LosslessOnly is enabled.
+func verifyGenuineLosslessAudio(ext string, meta scanner.AudioMeta, hasMeta bool, written int64) error {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "flac", "wav", "alac", "ape", "aiff", "dsf", "dff":
+	default:
+		return fmt.Errorf("升级无损模式仅接受无损格式，实际返回 %s，已拦截", ext)
+	}
+	if hasMeta {
+		if meta.BitRate > 0 && meta.BitRate < 350 {
+			return fmt.Errorf("音频码率仅 %d kbps，疑似非真无损，已拦截", meta.BitRate)
+		}
+		if meta.Duration >= 30 && written > 0 {
+			bytesPerSec := written / int64(meta.Duration)
+			// True lossless FLAC is typically > 65 KB/s; allow >= 42 KB/s for quiet acoustic tracks.
+			if bytesPerSec < 42*1024 {
+				return fmt.Errorf("音频体积偏小（%d KB/s），疑似低码率封装，已拦截", bytesPerSec/1024)
+			}
+		}
+	}
+	return nil
 }
 
 // verifyDownloadedAudioForAutoBackfill checks downloaded audio metadata against
@@ -373,7 +401,13 @@ func verifyDownloadedAudioForAutoBackfill(meta scanner.AudioMeta, baseName, want
 	}
 	tagTitle := strings.TrimSpace(meta.Title)
 	if tagTitle != "" && !isDirtyAudioTag(tagTitle, baseName) && strings.TrimSpace(wantTitle) != "" {
-		if lxTextSim(wantTitle, tagTitle) < 0.45 {
+		wantCore := splitTitleAndIntent(wantTitle).CoreTitle
+		tagCore := splitTitleAndIntent(tagTitle).CoreTitle
+		sim := lxTextSim(wantCore, tagCore)
+		if rawSim := lxTextSim(wantTitle, tagTitle); rawSim > sim {
+			sim = rawSim
+		}
+		if sim < 0.45 {
 			return fmt.Errorf("下载音频内嵌标题「%s」与目标「%s」不符，已拦截", tagTitle, strings.TrimSpace(wantTitle))
 		}
 	}
@@ -638,8 +672,11 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 			suggestedName = name
 			resolvedQuality = body.Quality
 		} else {
-			res, err := s.LX.ResolveToken(ctx, strings.TrimSpace(body.Token), strings.TrimSpace(body.Quality))
+			res, err := s.LX.ResolveTokenWithOptions(ctx, strings.TrimSpace(body.Token), strings.TrimSpace(body.Quality), lxsource.ResolveOptions{LosslessOnly: body.LosslessOnly})
 			if err != nil {
+				if errors.Is(err, lxsource.ErrNoLosslessSource) {
+					return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
+				}
 				msg := err.Error()
 				if !strings.Contains(msg, "LX 源") {
 					msg = "LX 源接口解析失败：" + msg
@@ -770,6 +807,11 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		}
 		if hasParsedMeta && strings.TrimSpace(body.StrictMatchTitle) != "" {
 			if err := verifyDownloadedAudioForAutoBackfill(parsedMeta, baseName, body.StrictMatchTitle, body.StrictMatchArtist, body.StrictMatchDuration); err != nil {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
+			}
+		}
+		if body.LosslessOnly {
+			if err := verifyGenuineLosslessAudio(ext, parsedMeta, hasParsedMeta, written); err != nil {
 				return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
 			}
 		}
@@ -1010,6 +1052,11 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	}
 	if hasPreMeta && strings.TrimSpace(body.StrictMatchTitle) != "" {
 		if err := verifyDownloadedAudioForAutoBackfill(preMeta, baseName, body.StrictMatchTitle, body.StrictMatchArtist, body.StrictMatchDuration); err != nil {
+			return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
+		}
+	}
+	if body.LosslessOnly {
+		if err := verifyGenuineLosslessAudio(ext, preMeta, hasPreMeta, written); err != nil {
 			return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
 		}
 	}

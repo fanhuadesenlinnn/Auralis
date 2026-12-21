@@ -1979,15 +1979,17 @@ function renderDownloadQueuePopover() {
   const visibleJobs = jobs.slice(0, 20);
   const statusLabel = (s) => ({
     queued: '排队中',
+    searching: '寻源中',
     downloading: '下载中',
     uploading: '写入中',
     done: '已完成',
+    skipped: '已跳过',
     failed: '失败',
     canceled: '已取消',
   }[s] || s);
   const summaryBarHtml = summary && Number(summary.total) > 0
     ? `<div class="dl-pop-summary" style="padding:6px 12px;font-size:12px;color:var(--text-muted, #9aa0a6);border-bottom:1px solid var(--border-subtle, rgba(255,255,255,0.08));line-height:1.45;">
-        总计 ${Number(summary.total) || 0} · 进行中 ${Number(summary.active) || 0} · 排队 ${Number(summary.queued) || 0} · 完成 ${Number(summary.done) || 0}${Number(summary.failed) ? ` · 失败 ${Number(summary.failed)}` : ''}${Number(summary.total) > visibleJobs.length ? ` <span style="opacity:0.8">（仅展示最新 ${visibleJobs.length} 条）</span>` : ''}
+        总计 ${Number(summary.total) || 0} · 进行中 ${Number(summary.active) || 0} · 排队 ${Number(summary.queued) || 0} · 完成 ${Number(summary.done) || 0}${Number(summary.skipped) ? ` · 跳过 ${Number(summary.skipped)}` : ''}${Number(summary.failed) ? ` · 失败 ${Number(summary.failed)}` : ''}${Number(summary.total) > visibleJobs.length ? ` <span style="opacity:0.8">（仅展示最新 ${visibleJobs.length} 条）</span>` : ''}
       </div>`
     : '';
 
@@ -5357,6 +5359,7 @@ async function renderPlaylistDetail(id, opts = {}) {
   const tracks = res.tracks || [];
   const backfillStatus = res.backfillStatus || {};
   const missingTracks = tracks.filter((t) => t.unavailable);
+  const upgradeableTracks = tracks.filter((t) => !t.unavailable && !isLosslessSuffix(t.suffix));
   const readyCount = tracks.length - missingTracks.length;
   const activeBackfillCount = missingTracks.filter((t) => {
     const st = backfillStatus[t.id]?.status;
@@ -5365,6 +5368,8 @@ async function renderPlaylistDetail(id, opts = {}) {
   const onlyMissing = Boolean(opts.onlyMissing) && missingTracks.length > 0;
   const visibleTracks = onlyMissing ? missingTracks : tracks;
   const isAdmin = isAdminUser();
+  const showBackfillBar = missingTracks.length > 0 || (isAdmin && upgradeableTracks.length > 0);
+  const primaryActionLabel = missingTracks.length > 0 ? '一键补齐' : '升级无损';
 
   const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg';
   applyAmbientFromCover(cover);
@@ -5389,14 +5394,16 @@ async function renderPlaylistDetail(id, opts = {}) {
         <div id="playlistBulkCacheHost" class="hidden"></div>
       </div>
     </div>
-    ${missingTracks.length > 0 ? `
+    ${showBackfillBar ? `
     <div class="playlist-backfill-bar">
       <div class="playlist-backfill-info">
-        <strong>曲目补齐状态：</strong>已就绪 ${readyCount} / ${tracks.length}，缺少文件 ${missingTracks.length} 首${activeBackfillCount > 0 ? `（后台补齐中 ${activeBackfillCount} 首…）` : ''}
+        ${missingTracks.length > 0
+          ? `<strong>曲库补齐：</strong>已就绪 ${readyCount} / ${tracks.length} · 缺文件 ${missingTracks.length} 首${upgradeableTracks.length > 0 ? ` · ${upgradeableTracks.length} 首可升无损` : ''}${activeBackfillCount > 0 ? `（后台处理中 ${activeBackfillCount} 首…）` : ''}`
+          : `<strong>无损音质：</strong>当前歌单有 ${upgradeableTracks.length} 首非无损曲目，可跨源尝试升级为 FLAC（只升不降）`}
       </div>
       <div class="playlist-backfill-actions">
-        <button class="btn btn-secondary btn-sm ${onlyMissing ? 'active' : ''}" id="toggleMissingFilterBtn" type="button">${onlyMissing ? '显示全部曲目' : `仅看缺曲 (${missingTracks.length})`}</button>
-        ${isAdmin ? `<button class="btn btn-secondary btn-sm" id="rebindPlaylistBtn" type="button">重新匹配曲库</button><button class="btn btn-primary btn-sm" id="backfillPlaylistBtn" type="button">${activeBackfillCount > 0 ? '继续补齐剩余缺曲' : '一键 LX 补齐缺曲'}</button>` : ''}
+        ${missingTracks.length > 0 ? `<button class="btn btn-secondary btn-sm ${onlyMissing ? 'active' : ''}" id="toggleMissingFilterBtn" type="button">${onlyMissing ? '显示全部曲目' : `仅看缺曲 (${missingTracks.length})`}</button>` : ''}
+        ${isAdmin ? `<button class="btn btn-primary btn-sm" id="backfillPlaylistBtn" type="button">${primaryActionLabel}</button>` : ''}
       </div>
     </div>` : ''}
     <div id="playlistTrackHost"></div>
@@ -5411,41 +5418,30 @@ async function renderPlaylistDetail(id, opts = {}) {
   $('toggleMissingFilterBtn')?.addEventListener('click', () => {
     renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing: !onlyMissing });
   });
-  $('rebindPlaylistBtn')?.addEventListener('click', async () => {
-    const btn = $('rebindPlaylistBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '匹配中…'; }
-    try {
-      const rb = await api.rebindPlaylist(playlist.id);
-      if (rb?.rebound > 0) {
-        showToast(`已自动关联 ${rb.rebound} 首本地曲目`, 'success');
-        renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing });
-      } else {
-        showToast('暂无新增可匹配的本地曲目', 'info');
-        if (btn) { btn.disabled = false; btn.textContent = '重新匹配曲库'; }
-      }
-    } catch (err) {
-      showToast(`重新匹配失败: ${err.message}`, 'error');
-      if (btn) { btn.disabled = false; btn.textContent = '重新匹配曲库'; }
-    }
-  });
   $('backfillPlaylistBtn')?.addEventListener('click', async () => {
     const btn = $('backfillPlaylistBtn');
     if (btn) { btn.disabled = true; btn.textContent = '正在加入队列…'; }
     try {
       const bf = await api.backfillPlaylist(playlist.id, {
-        quality: player.downloadQuality || 'flac',
+        quality: 'flac',
+        includeLosslessUpgrade: true,
       });
-      if (bf.queued > 0) {
-        showToast(`已将 ${bf.queued} 首缺曲加入后台 LX 自动下载队列`, 'success');
+      const parts = [];
+      if (bf.rebound > 0) parts.push(`已本地关联 ${bf.rebound} 首`);
+      if (bf.queuedMissing > 0) parts.push(`补齐缺曲 ${bf.queuedMissing} 首`);
+      if (bf.queuedUpgrade > 0) parts.push(`无损升级 ${bf.queuedUpgrade} 首`);
+      if (parts.length > 0) {
+        showToast(`${parts.join(' · ')}，后台队列已启动`, 'success');
+        refreshDownloadJobs().catch(() => {});
       } else if (bf.skipped > 0) {
-        showToast(`这 ${bf.skipped} 首缺曲已在后台队列中，请稍候`, 'info');
+        showToast(`相关 ${bf.skipped} 首曲目已在后台队列中，请稍候`, 'info');
       } else {
-        showToast('当前歌单没有需要补齐的曲目', 'info');
+        showToast('当前歌单曲目均已完整且为无损音质', 'info');
       }
       renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing });
     } catch (err) {
-      showToast(`启动自动补齐失败: ${err.message}`, 'error');
-      if (btn) { btn.disabled = false; btn.textContent = '一键 LX 补齐缺曲'; }
+      showToast(`启动失败: ${err.message}`, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = primaryActionLabel; }
     }
   });
   if (activeBackfillCount > 0) {
@@ -5465,6 +5461,7 @@ async function renderPlaylistDetail(id, opts = {}) {
     if (!menu) return;
     menu.innerHTML = `
       <button class="context-menu-item" id="ctxEditPlaylistBtn" type="button">${icon('edit', 14)} 编辑名称与简介</button>
+      ${isAdmin ? `<button class="context-menu-item" id="ctxRebindPlaylistBtn" type="button">${icon('music', 14)} 重新匹配本地曲库</button>` : ''}
       <button class="context-menu-item" id="ctxExportM3u8Btn" type="button">${icon('download', 14)} 导出 M3U8 歌单</button>
       <button class="context-menu-item" id="ctxExportJsonBtn" type="button">${icon('download', 14)} 导出 JSON 歌单</button>
       <div class="context-menu-sep"></div>
@@ -5477,6 +5474,20 @@ async function renderPlaylistDetail(id, opts = {}) {
     $('ctxEditPlaylistBtn')?.addEventListener('click', () => {
       closeContextMenu();
       openEditPlaylistModal(playlist);
+    });
+    $('ctxRebindPlaylistBtn')?.addEventListener('click', async () => {
+      closeContextMenu();
+      try {
+        const rb = await api.rebindPlaylist(playlist.id);
+        if (rb?.rebound > 0) {
+          showToast(`已自动关联 ${rb.rebound} 首本地曲目`, 'success');
+          renderPlaylistDetail(playlist.id, { preserveScroll: true, onlyMissing });
+        } else {
+          showToast('暂无新增可匹配的本地曲目', 'info');
+        }
+      } catch (err) {
+        showToast(`重新匹配失败: ${err.message}`, 'error');
+      }
     });
     $('ctxExportM3u8Btn')?.addEventListener('click', () => {
       closeContextMenu();
@@ -6341,6 +6352,7 @@ async function renderSettings(opts = {}) {
           <div class="media-dir-head-actions">
             <button class="btn btn-secondary btn-sm" id="forceFullScanBtn" type="button" title="忽略增量缓存，重新解析全部音频标签">全量重扫</button>
             <button class="btn btn-secondary btn-sm" id="enrichMissingBtn" type="button" title="联网查询 iTunes 补全缺失专辑的曲目">补全缺失专辑</button>
+            <button class="btn btn-secondary btn-sm" id="upgradeLibraryLosslessBtn" type="button" title="跨所有已启用的 LX 音源，将非无损曲目尝试升级为真无损（只升不降）">全库升级无损</button>
             <button class="btn btn-secondary btn-sm" id="openDuplicatesBtn" type="button">重复曲目检测</button>
             <a class="btn btn-secondary btn-sm" id="downloadBackupBtn" href="${api.backupUrl()}" download>${icon('backup', 14)} 下载曲库备份</a>
           </div>
@@ -6848,6 +6860,25 @@ async function renderSettings(opts = {}) {
       if (btn) { btn.disabled = false; btn.textContent = '补全缺失专辑'; }
     }
   });
+  $('upgradeLibraryLosslessBtn')?.addEventListener('click', async () => {
+    const btn = $('upgradeLibraryLosslessBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '正在加入队列…'; }
+    try {
+      const res = await api.upgradeLibraryLossless({});
+      if (res.queued > 0) {
+        showToast(`已将 ${res.queued} 首非无损曲目加入后台无损升级队列（只升不降）`, 'success');
+        refreshDownloadJobs().catch(() => {});
+      } else if (res.skipped > 0) {
+        showToast(`这 ${res.skipped} 首曲目已在后台队列中`, 'info');
+      } else {
+        showToast('当前曲库所有曲目均已是无损音质', 'success');
+      }
+    } catch (err) {
+      showToast(`启动无损升级失败: ${err.message}`, 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '全库升级无损'; }
+    }
+  });
   $('openDuplicatesBtn')?.addEventListener('click', openDuplicatesModal);
   els.viewContainer.querySelectorAll('[data-scan-src-id]').forEach((btn) => {
     btn.addEventListener('click', () => triggerScan(btn.dataset.scanSrcId));
@@ -7269,8 +7300,6 @@ function buildTrackTableHTML(tracks, opts = {}) {
           <td style="color:var(--text-secondary)">${albumHtml}</td>
           <td class="track-end-cell">
             <div class="track-end-wrap">
-              ${canOneClickBackfill ? `<button class="btn btn-secondary btn-sm" data-backfill-idx="${idx}" title="后台使用 LX 源自动下载此曲" type="button">自动下载</button>` : ''}
-              ${unavailable ? `<button class="btn btn-ghost btn-sm" data-refind-idx="${idx}" title="手动去搜索页挑选音源" type="button">重寻</button>` : ''}
               <button class="icon-btn track-row-action ${isStarred ? 'active' : ''}" data-star-id="${escapeHtml(tr.id)}" title="${isStarred ? '取消收藏' : '收藏歌曲'}" type="button">${icon(isStarred ? 'heartFill' : 'heart', 15)}</button>
               <span class="track-duration-cell">${tr.duration ? formatTime(tr.duration) : '—'}</span>
               <button class="icon-btn track-row-action" data-more-idx="${idx}" title="更多操作" type="button">${icon('more', 16)}</button>
@@ -7707,7 +7736,8 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
   const canManageTrack = isAdminUser() && !unavailable && track.sourceType !== 'lx';
   const canManageMissing = unavailable && Boolean(opts.playlistId) && isAdminUser();
   els.contextMenu.innerHTML = `
-    ${unavailable ? `<button class="context-menu-item" data-cm="refind" type="button">${icon('search', 14)} 在线重寻匹配</button>
+    ${unavailable ? `${canManageMissing ? `<button class="context-menu-item" data-cm="auto-backfill" type="button">${icon('download', 14)} 自动下载此曲</button>` : ''}
+    <button class="context-menu-item" data-cm="refind" type="button">${icon('search', 14)} 在线重寻匹配</button>
     ${canManageMissing ? `<button class="context-menu-item" data-cm="edit-missing" type="button">${icon('edit', 14)} 编辑缺曲信息…</button>
     <button class="context-menu-item" data-cm="link-local" type="button">${icon('music', 14)} 关联曲库已有歌曲…</button>` : ''}` : `
     <button class="context-menu-item" data-cm="play" type="button">${icon('play', 14)} 立即播放</button>
@@ -7742,7 +7772,22 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
       const action = btn.dataset.cm;
       closeContextMenu();
       try {
-        if (action === 'refind') {
+        if (action === 'auto-backfill' && opts.playlistId) {
+          const bf = await api.backfillPlaylist(opts.playlistId, {
+            quality: 'flac',
+            trackIds: [track.id],
+            includeLosslessUpgrade: false,
+          });
+          if (bf.queued > 0) {
+            showToast(`已将「${track.title}」加入后台自动下载队列`, 'success');
+            refreshDownloadJobs().catch(() => {});
+          } else {
+            showToast(`「${track.title}」已在后台队列中`, 'info');
+          }
+          if (state.view === 'playlist' && state.params?.id === opts.playlistId) {
+            renderPlaylistDetail(opts.playlistId, { preserveScroll: true });
+          }
+        } else if (action === 'refind') {
           if (opts.playlistId && isAdminUser()) {
             enterReplaceTrackSourceMode(track, { playlistId: opts.playlistId });
           } else {

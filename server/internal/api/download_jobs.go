@@ -13,11 +13,15 @@ import (
 	"sync"
 	"time"
 
+	"openmusic/server/internal/lxsource"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/store"
 )
 
-const downloadWorkerCount = 2
+const (
+	downloadWorkerCount      = 6
+	concurrentDownloadWrites = 3
+)
 
 type downloadProgressFunc func(status string, bytesDone, bytesTotal int64, progress int)
 
@@ -56,6 +60,7 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 type downloadManager struct {
 	srv           *Server
 	queue         chan string
+	dlSem         chan struct{}
 	mu            sync.Mutex
 	activeCancels map[string]context.CancelFunc
 	deleted       map[string]bool
@@ -70,6 +75,7 @@ func newDownloadManager(srv *Server) *downloadManager {
 	m := &downloadManager{
 		srv:           srv,
 		queue:         make(chan string, 2048),
+		dlSem:         make(chan struct{}, concurrentDownloadWrites),
 		activeCancels: make(map[string]context.CancelFunc),
 		deleted:       make(map[string]bool),
 		baseCtx:       ctx,
@@ -229,6 +235,8 @@ func (m *downloadManager) runJob(jobID string) {
 		Cover:                 job.Cover,
 		ReplaceTrackID:        job.ReplaceTrackID,
 		ReplacePlaylistID:     job.ReplacePlaylistID,
+		LosslessOnly:          job.LosslessOnly,
+		KeepCover:             job.KeepCover,
 	}
 
 	var progMu sync.Mutex
@@ -270,8 +278,13 @@ func (m *downloadManager) runJob(jobID string) {
 		return
 	}
 	if runErr != nil {
-		job.Status = "failed"
-		job.Error = runErr.Error()
+		if job.LosslessOnly && errors.Is(runErr, lxsource.ErrNoLosslessSource) {
+			job.Status = "skipped"
+			job.Error = "当前所有 LX 源暂无无损音质，已保留原文件"
+		} else {
+			job.Status = "failed"
+			job.Error = runErr.Error()
+		}
 		m.saveIfAlive(job)
 		return
 	}

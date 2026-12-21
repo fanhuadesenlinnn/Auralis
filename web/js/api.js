@@ -65,6 +65,8 @@ export const api = {
     request(`/api/tracks/${encodeURIComponent(id)}/enrich`, { method: 'POST', body: JSON.stringify(payload) }),
   enrichMissing: (payload = {}) =>
     request('/api/library/enrich-missing', { method: 'POST', body: JSON.stringify(payload) }),
+  upgradeLibraryLossless: (payload = {}) =>
+    request('/api/library/upgrade-lossless', { method: 'POST', body: JSON.stringify(payload) }),
   networkSettings: () => request('/api/settings/network'),
   saveNetworkSettings: (payload = {}) =>
     request('/api/settings/network', { method: 'PUT', body: JSON.stringify(payload) }),

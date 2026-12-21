@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -112,6 +111,24 @@ type streamTicket struct {
 	Create time.Time
 }
 
+// ErrNoLosslessSource is returned when LosslessOnly resolution finds no
+// lossless (FLAC/Hi-Res) stream across any enabled LX source script.
+var ErrNoLosslessSource = errors.New("当前所有启用的 LX 音源均未提供无损音质")
+
+// ResolveOptions controls how ResolveTokenWithOptions selects qualities.
+type ResolveOptions struct {
+	LosslessOnly bool
+}
+
+func IsLosslessQuality(q string) bool {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "flac", "flac24bit", "hires", "ape", "wav":
+		return true
+	default:
+		return false
+	}
+}
+
 type ResolveResult struct {
 	URL       string `json:"url"`
 	StreamURL string `json:"streamUrl"`
@@ -129,6 +146,7 @@ type Manager struct {
 	hits      map[string]cachedHit
 	tickets   map[string]streamTicket
 	searchSeq int
+	health    *healthTracker
 }
 
 func (m *Manager) pruneHitsLocked(now time.Time) {
@@ -186,6 +204,7 @@ func NewManager(dataDir string) *Manager {
 	return &Manager{
 		root: root, statePath: filepath.Join(root, "sources.json"), scriptDir: filepath.Join(root, "scripts"),
 		hostPath: filepath.Join(root, "host.mjs"), hits: map[string]cachedHit{}, tickets: map[string]streamTicket{},
+		health: newHealthTracker(),
 	}
 }
 
@@ -721,42 +740,7 @@ type hostResult struct {
 }
 
 func runHost(ctx context.Context, payload map[string]any) (*hostResult, error) {
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	c2, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	// host + builtin search scripts are written to a temp dir from embedded assets
-	dir, err := os.MkdirTemp("", "auralis-lx-host-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, "host.mjs"), hostScript, 0o644); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "builtin_search.mjs"), builtinSearchScript, 0o644); err != nil {
-		return nil, err
-	}
-	cmd := exec.CommandContext(c2, "node", filepath.Join(dir, "host.mjs"))
-	cmd.Stdin = bytes.NewReader(b)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("node LX host: %v (%s)", err, shortErr(strings.TrimSpace(stderr.String())))
-	}
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		if strings.HasPrefix(line, "__LX_RESULT__") {
-			var hr hostResult
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "__LX_RESULT__")), &hr); err != nil {
-				return nil, fmt.Errorf("bad LX host result: %w", err)
-			}
-			return &hr, nil
-		}
-	}
-	return nil, fmt.Errorf("LX host produced no result: %s", shortErr(strings.TrimSpace(stderr.String())))
+	return globalNodePool.run(ctx, payload)
 }
 
 // ResolveToken resolves a search hit token by calling the script's musicUrl.
@@ -940,6 +924,10 @@ func friendlyResolveErrorWithScript(sourceName, scriptName, lastErr string) stri
 }
 
 func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*ResolveResult, error) {
+	return m.ResolveTokenWithOptions(ctx, token, quality, ResolveOptions{})
+}
+
+func (m *Manager) ResolveTokenWithOptions(ctx context.Context, token, quality string, opts ResolveOptions) (*ResolveResult, error) {
 	m.mu.Lock()
 	hit, ok := m.hits[token]
 	if ok && !hit.CreatedAt.IsZero() && time.Since(hit.CreatedAt) > hitTTL {
@@ -999,50 +987,87 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 		}
 		qMap := make(map[string]bool, len(qualities))
 		for _, q := range qualities {
+			if opts.LosslessOnly && !IsLosslessQuality(q) {
+				continue
+			}
 			qMap[q] = true
 			if !ladderSet[q] {
 				ladderSet[q] = true
 				ladder = append(ladder, q)
 			}
 		}
+		if len(qMap) == 0 {
+			continue
+		}
 		prepared = append(prepared, preparedScript{sc: sc, code: code, qualities: qualities, hasQual: qMap})
 	}
 	ladder = orderedQualities(ladder, quality)
+	if opts.LosslessOnly && len(ladder) == 0 {
+		return nil, ErrNoLosslessSource
+	}
 
 	for _, q := range ladder {
+		// Partition scripts supporting quality q into healthy vs cooling-down,
+		// then sort healthy scripts by adaptive health score (success rate + speed).
+		var healthy, cooling []preparedScript
 		for _, ps := range prepared {
 			if !ps.hasQual[q] {
 				continue
 			}
+			if m.health != nil && m.health.isCoolingDown(ps.sc.ID, hit.Source, q) {
+				cooling = append(cooling, ps)
+			} else {
+				healthy = append(healthy, ps)
+			}
+		}
+		sort.SliceStable(healthy, func(i, j int) bool {
+			return m.health.score(healthy[i].sc.ID, hit.Source, q) > m.health.score(healthy[j].sc.ID, hit.Source, q)
+		})
+		ordered := healthy
+		if len(ordered) == 0 {
+			ordered = cooling
+		}
+		for _, ps := range ordered {
 			lastScriptName = ps.sc.Name
 			if rctx.Err() != nil {
 				return nil, errors.New(friendlyResolveErrorWithScript(srcName, ps.sc.Name, "timeout"))
 			}
+			start := time.Now()
 			h, herr := runHost(rctx, map[string]any{"mode": "request", "code": ps.code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 10000})
+			elapsed := time.Since(start)
 			if herr != nil {
+				m.health.record(ps.sc.ID, hit.Source, q, false, elapsed)
 				lastErr = herr.Error()
 				continue
 			}
 			if !h.OK {
+				m.health.record(ps.sc.ID, hit.Source, q, false, elapsed)
 				lastErr = h.Error
 				continue
 			}
 			u := extractURL(h.Result)
 			if u == "" {
+				m.health.record(ps.sc.ID, hit.Source, q, false, elapsed)
 				lastErr = "empty URL"
 				continue
 			}
 			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				m.health.record(ps.sc.ID, hit.Source, q, false, elapsed)
 				lastErr = "返回了无效的音频链接协议"
 				continue
 			}
 			if err := probeAudioURL(rctx, u); err != nil {
+				m.health.record(ps.sc.ID, hit.Source, q, false, elapsed)
 				lastErr = err.Error()
 				continue
 			}
+			m.health.record(ps.sc.ID, hit.Source, q, true, elapsed)
 			tok := m.newTicket(u, sanitizeFilename(fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))+lxQualityExt(q))
 			return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: ps.sc.ID, Source: hit.Source}, nil
 		}
+	}
+	if opts.LosslessOnly {
+		return nil, ErrNoLosslessSource
 	}
 	return nil, errors.New(friendlyResolveErrorWithScript(srcName, lastScriptName, lastErr))
 }
