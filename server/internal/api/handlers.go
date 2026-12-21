@@ -123,6 +123,7 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		coverNeg:       make(map[string]time.Time),
 	}
 	s.dlMgr = newDownloadManager(s)
+	s.applyOutboundProxyToClients()
 	return s
 }
 
@@ -421,6 +422,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/scan/status", s.protect(s.handleScanStatus))
 	mux.HandleFunc("/api/library/duplicates", s.protect(s.handleDuplicates))
 	mux.HandleFunc("/api/library/enrich-missing", s.requireAdmin(s.handleEnrichMissing))
+	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
+	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
 	mux.HandleFunc("/api/backup/export", s.requireAdmin(s.handleBackupExport))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
@@ -2722,7 +2725,7 @@ func (s *Server) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 
 	entries := body.Tracks
 	if len(entries) == 0 && strings.TrimSpace(body.URL) != "" {
-		fetched, fetchErr := fetchExternalPlaylist(r.Context(), body.URL)
+		fetched, fetchErr := fetchExternalPlaylist(r.Context(), body.URL, s.overseasHTTPClient(15*time.Second))
 		if fetchErr != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": fetchErr.Error()})
 			return

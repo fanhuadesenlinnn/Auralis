@@ -5677,13 +5677,14 @@ async function renderSettings(opts = {}) {
   const isAdmin = isAdminUser();
   setViewTitle(isAdmin ? '媒体库与设置' : '偏好设置');
   applyAmbientColor(defaultAccentRGB());
-  const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes] = await Promise.all([
+  const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes, netSettings] = await Promise.all([
     isAdmin ? api.sources().catch(() => ({ sources: [] })) : Promise.resolve({ sources: [] }),
     api.subsonicInfo(),
     isAdmin ? api.users().catch(() => ({ users: [] })) : Promise.resolve({ users: [] }),
     isAdmin ? api.lxStatus().catch(() => ({ enabled: false, scripts: [] })) : Promise.resolve({ enabled: false, scripts: [] }),
     api.health().catch(() => null),
     api.downloadTargets().catch(() => ({ targets: [] })),
+    isAdmin ? api.networkSettings().catch(() => ({ proxyUrl: '', configured: false })) : Promise.resolve({ proxyUrl: '', configured: false }),
   ]);
   const lxStatus = lxRes || { enabled: false, scripts: [] };
   if (state.navSeq !== seq) return;
@@ -6023,6 +6024,29 @@ async function renderSettings(opts = {}) {
         </div>
       </div>` : ''}
 
+      ${isAdmin ? `
+      <div class="panel-card" data-settings-cat="account">
+        <div class="media-dir-head">
+          <div style="min-width:0">
+            <h3>境外接口代理</h3>
+            <p class="panel-desc">仅对 Spotify / Apple Music 歌单导入、iTunes 专辑补全与 LrcLib 歌词生效，不影响局域网 WebDAV、网易云/QQ 歌单与 LX 音源。</p>
+          </div>
+          <div class="media-dir-head-actions">
+            <span class="badge ${netSettings?.configured ? 'badge-ok' : 'badge-muted'}" id="proxyStatusBadge">${netSettings?.configured ? '已启用代理' : '直连模式'}</span>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:10px">
+          <label>代理地址（支持 http://、https://、socks5://、socks5h://，留空即直连）</label>
+          <input id="outboundProxyInput" value="${escapeHtml(netSettings?.proxyUrl || '')}" placeholder="例如：http://192.168.123.1:7890 或 socks5://192.168.123.1:7891" autocomplete="off" />
+        </div>
+        <div class="modal-actions" style="justify-content:flex-start;margin-top:0">
+          <button class="btn btn-primary btn-sm" id="saveOutboundProxyBtn" type="button">保存代理</button>
+          <button class="btn btn-secondary btn-sm" id="testOutboundProxyBtn" type="button">测试 Spotify 连通性</button>
+          ${netSettings?.configured ? `<button class="btn btn-ghost btn-sm" id="clearOutboundProxyBtn" type="button">清空（恢复直连）</button>` : ''}
+        </div>
+        <div id="outboundProxyTestResult" class="source-meta" style="margin-top:8px"></div>
+      </div>` : ''}
+
       <div class="panel-card" data-settings-cat="account">
         <h3>OpenSubsonic 连接信息</h3>
         <p class="panel-desc">可直接接入 Auralis 跨平台客户端，或 Feishin、Symfonium、Substreamer、Amperfy。</p>
@@ -6059,6 +6083,51 @@ async function renderSettings(opts = {}) {
   renderConnectPanel();
   if (isAdmin) {
     bindLxSettingsEvents(els.viewContainer, { rerender: () => renderSettings({ preserveScroll: true }), toast: showToast, confirm: openConfirmModal, scripts: lxStatus.scripts || [] });
+    $('saveOutboundProxyBtn')?.addEventListener('click', async () => {
+      const input = $('outboundProxyInput');
+      const btn = $('saveOutboundProxyBtn');
+      const proxyUrl = String(input?.value || '').trim();
+      if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+      try {
+        const saved = await api.saveNetworkSettings({ proxyUrl });
+        showToast(saved.configured ? '已保存境外接口代理' : '已切换为直连模式', 'success');
+        renderSettings({ preserveScroll: true });
+      } catch (err) {
+        showToast(`保存失败: ${err.message}`, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = '保存代理'; }
+      }
+    });
+    $('clearOutboundProxyBtn')?.addEventListener('click', async () => {
+      try {
+        await api.saveNetworkSettings({ proxyUrl: '' });
+        showToast('已清空代理，恢复直连模式', 'success');
+        renderSettings({ preserveScroll: true });
+      } catch (err) {
+        showToast(`操作失败: ${err.message}`, 'error');
+      }
+    });
+    $('testOutboundProxyBtn')?.addEventListener('click', async () => {
+      const btn = $('testOutboundProxyBtn');
+      const resEl = $('outboundProxyTestResult');
+      const proxyUrl = String($('outboundProxyInput')?.value || '').trim();
+      if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+      if (resEl) resEl.textContent = '正在测试连接 open.spotify.com…';
+      try {
+        const res = await api.testNetworkProxy({ proxyUrl });
+        if (res.ok) {
+          if (resEl) resEl.textContent = `连接成功：open.spotify.com（HTTP ${res.statusCode}，延迟 ${res.latencyMs} ms）`;
+          showToast(`Spotify 连通性测试成功（${res.latencyMs} ms）`, 'success');
+        } else {
+          if (resEl) resEl.textContent = `连接失败（${res.latencyMs} ms）：${res.error || `HTTP ${res.statusCode}`}`;
+          showToast('连接 Spotify 失败，请检查代理地址与端口', 'error');
+        }
+      } catch (err) {
+        if (resEl) resEl.textContent = `测试失败：${err.message}`;
+        showToast(`测试失败: ${err.message}`, 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '测试 Spotify 连通性'; }
+      }
+    });
   }
 
   els.viewContainer.querySelectorAll('[data-theme-mode]').forEach((btn) => {

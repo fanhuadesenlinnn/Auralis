@@ -41,10 +41,14 @@ func externalHTTPClient() *http.Client {
 
 // fetchExternalPlaylist fetches track entries from a public playlist URL or platform ID
 // for NetEase Cloud Music, QQ Music, Spotify, or Apple Music.
-func fetchExternalPlaylist(ctx context.Context, rawURL string) (parsedPlaylist, error) {
+// overseasClient (if non-nil) is used only for Spotify and Apple Music requests.
+func fetchExternalPlaylist(ctx context.Context, rawURL string, overseasClient *http.Client) (parsedPlaylist, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return parsedPlaylist{}, errors.New("playlist URL is empty")
+	}
+	if overseasClient == nil {
+		overseasClient = externalHTTPClient()
 	}
 
 	// Follow short-link redirects (163cn.tv, c6.y.qq.com, etc.) first.
@@ -52,8 +56,12 @@ func fetchExternalPlaylist(ctx context.Context, rawURL string) (parsedPlaylist, 
 	if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
 		if u, err := url.Parse(rawURL); err == nil {
 			host := strings.ToLower(u.Hostname())
-			if strings.Contains(host, "163cn.tv") || strings.Contains(host, "c6.y.qq.com") || strings.Contains(host, "t.cn") || strings.Contains(host, "spotify.link") {
-				if finalURL, err := resolveRedirectURL(ctx, rawURL); err == nil && finalURL != "" {
+			if strings.Contains(host, "163cn.tv") || strings.Contains(host, "c6.y.qq.com") || strings.Contains(host, "t.cn") {
+				if finalURL, err := resolveRedirectURL(ctx, rawURL, externalHTTPClient()); err == nil && finalURL != "" {
+					resolvedURL = finalURL
+				}
+			} else if strings.Contains(host, "spotify.link") {
+				if finalURL, err := resolveRedirectURL(ctx, rawURL, overseasClient); err == nil && finalURL != "" {
 					resolvedURL = finalURL
 				}
 			}
@@ -67,17 +75,22 @@ func fetchExternalPlaylist(ctx context.Context, rawURL string) (parsedPlaylist, 
 		return fetchQQPlaylist(ctx, m[1])
 	}
 	if m := reSpotifyID.FindStringSubmatch(resolvedURL); len(m) == 2 {
-		return fetchSpotifyPlaylist(ctx, m[1])
+		return fetchSpotifyPlaylist(ctx, m[1], overseasClient)
 	}
 	if reAppleURL.MatchString(resolvedURL) {
-		return fetchAppleMusicPlaylist(ctx, resolvedURL)
+		return fetchAppleMusicPlaylist(ctx, resolvedURL, overseasClient)
 	}
 	return parsedPlaylist{}, errors.New("暂不支持该链接，请提供网易云音乐、QQ音乐、Spotify 或 Apple Music 公开歌单链接，或直接粘贴文本/上传 CSV")
 }
 
-func resolveRedirectURL(ctx context.Context, target string) (string, error) {
+func resolveRedirectURL(ctx context.Context, target string, baseClient *http.Client) (string, error) {
+	var tr http.RoundTripper
+	if baseClient != nil {
+		tr = baseClient.Transport
+	}
 	client := &http.Client{
-		Timeout: 8 * time.Second,
+		Timeout:   8 * time.Second,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 6 {
 				return http.ErrUseLastResponse
@@ -326,8 +339,10 @@ func fetchQQPlaylist(ctx context.Context, disstid string) (parsedPlaylist, error
 	}, nil
 }
 
-func fetchSpotifyPlaylist(ctx context.Context, playlistID string) (parsedPlaylist, error) {
-	client := externalHTTPClient()
+func fetchSpotifyPlaylist(ctx context.Context, playlistID string, client *http.Client) (parsedPlaylist, error) {
+	if client == nil {
+		client = externalHTTPClient()
+	}
 	embedURL := fmt.Sprintf("https://open.spotify.com/embed/playlist/%s", url.PathEscape(playlistID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, embedURL, nil)
 	if err != nil {
@@ -406,8 +421,10 @@ func parseSpotifyEmbedHTML(page string) (parsedPlaylist, error) {
 	}, nil
 }
 
-func fetchAppleMusicPlaylist(ctx context.Context, pageURL string) (parsedPlaylist, error) {
-	client := externalHTTPClient()
+func fetchAppleMusicPlaylist(ctx context.Context, pageURL string, client *http.Client) (parsedPlaylist, error) {
+	if client == nil {
+		client = externalHTTPClient()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 	if err != nil {
 		return parsedPlaylist{}, err

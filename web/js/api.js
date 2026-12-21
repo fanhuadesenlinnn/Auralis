@@ -65,6 +65,11 @@ export const api = {
     request(`/api/tracks/${encodeURIComponent(id)}/enrich`, { method: 'POST', body: JSON.stringify(payload) }),
   enrichMissing: (payload = {}) =>
     request('/api/library/enrich-missing', { method: 'POST', body: JSON.stringify(payload) }),
+  networkSettings: () => request('/api/settings/network'),
+  saveNetworkSettings: (payload = {}) =>
+    request('/api/settings/network', { method: 'PUT', body: JSON.stringify(payload) }),
+  testNetworkProxy: (payload = {}) =>
+    request('/api/settings/network/test', { method: 'POST', body: JSON.stringify(payload) }),
   uploadTrackCover: async (id, file) => {
     const fd = new FormData();
     fd.append('file', file);
