@@ -325,6 +325,43 @@ type saveToLibraryParams struct {
 	Album                 string `json:"album"`
 	Duration              int    `json:"duration"`
 	Cover                 string `json:"cover"`
+	ReplaceTrackID        string `json:"replaceTrackId,omitempty"`
+	AllowShortClip        bool   `json:"allowShortClip,omitempty"`
+}
+
+// detectTrialClip checks whether a downloaded audio file is likely a VIP 30s-60s
+// trial/preview snippet rather than the full song.
+func detectTrialClip(actualDur, expectedDur int, bytesWritten int64) (bool, string) {
+	if actualDur <= 0 {
+		return false, ""
+	}
+	if expectedDur >= 90 && actualDur <= 65 && float64(actualDur) < float64(expectedDur)*0.55 {
+		return true, fmt.Sprintf("该音源仅返回 %d 秒试听片段（完整版约 %d 秒），已自动拦截", actualDur, expectedDur)
+	}
+	if expectedDur == 0 && actualDur <= 35 && bytesWritten > 0 && bytesWritten < 750*1024 {
+		return true, fmt.Sprintf("该音源仅返回 %d 秒试听片段（%.0f KB），已自动拦截", actualDur, float64(bytesWritten)/1024)
+	}
+	return false, ""
+}
+
+func (s *Server) cleanupReplacedTrack(ctx context.Context, oldTrack, newTrack model.Track) {
+	if oldTrack.ID == "" {
+		return
+	}
+	if oldTrack.Location != "" && oldTrack.Location != newTrack.Location {
+		if oldTrack.SourceType == model.SourceWebDAV {
+			if oldSrc, err := s.Store.GetSource(oldTrack.SourceID); err == nil && s.WebDAV != nil {
+				_ = s.WebDAV.DeleteFile(ctx, oldTrack.Location, oldSrc)
+			}
+		} else if oldTrack.SourceType == model.SourceLocal {
+			_ = os.Remove(oldTrack.Location)
+		}
+	}
+	if oldTrack.ID != newTrack.ID {
+		_ = s.Store.DeleteTrack(oldTrack.ID)
+	}
+	s.invalidateCoverCache(oldTrack.ID)
+	s.invalidateCoverCache(newTrack.ID)
 }
 
 type saveToLibraryResult struct {
@@ -377,6 +414,29 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 
 	// 1. Resolve target local or WebDAV source
 	var targetSrc model.Source
+	var oldTrack model.Track
+	hasReplace := false
+	if rid := strings.TrimSpace(body.ReplaceTrackID); rid != "" {
+		tr, err := s.Store.GetTrack(rid)
+		if err != nil {
+			return saveToLibraryResult{}, http.StatusNotFound, fmt.Errorf("未找到待替换的原曲目")
+		}
+		oldTrack = tr
+		hasReplace = true
+		if strings.TrimSpace(body.SourceID) == "" && tr.SourceID != "" {
+			body.SourceID = tr.SourceID
+		}
+		if strings.TrimSpace(body.Title) == "" {
+			body.Title = tr.Title
+		}
+		if strings.TrimSpace(body.Artist) == "" {
+			body.Artist = tr.Artist
+		}
+		if strings.TrimSpace(body.Album) == "" {
+			body.Album = tr.Album
+		}
+	}
+
 	var found bool
 	if strings.TrimSpace(body.SourceID) != "" {
 		src, err := s.Store.GetSource(strings.TrimSpace(body.SourceID))
@@ -542,6 +602,13 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		if copyErr != nil || closeErr != nil || written == 0 {
 			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("下载上游音频失败或文件为空")
 		}
+		// Inspect audio metadata BEFORE uploading so VIP 30s-60s trial clips are rejected early.
+		parsedMeta, hasParsedMeta := scanner.ReadAudioMetadata(tmpPath)
+		if !body.AllowShortClip && hasParsedMeta {
+			if isTrial, reason := detectTrialClip(parsedMeta.Duration, body.Duration, written); isTrial {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
+			}
+		}
 		if onProgress != nil {
 			onProgress("uploading", 0, written, 70)
 		}
@@ -593,7 +660,8 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		year, trackNum, discNum, duration, bitRate := 0, 0, 0, body.Duration, 0
 		genre := ""
 		embeddedCover := false
-		if meta, ok := scanner.ReadAudioMetadata(tmpPath); ok {
+		if hasParsedMeta {
+			meta := parsedMeta
 			if meta.Title != "" {
 				title = meta.Title
 			}
@@ -705,6 +773,9 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		if err := s.Store.UpsertTrack(tr); err != nil {
 			return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("写入曲库索引失败: %w", err)
 		}
+		if hasReplace {
+			s.cleanupReplacedTrack(ctx, oldTrack, tr)
+		}
 		return saveToLibraryResult{
 			Track:              tr,
 			SavedPath:          targetURL,
@@ -755,6 +826,13 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 	closeErr := tmpFile.Close()
 	if copyErr != nil || closeErr != nil || written == 0 {
 		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("写入音频文件失败或文件为空")
+	}
+	if !body.AllowShortClip {
+		if preMeta, ok := scanner.ReadAudioMetadata(tmpPath); ok {
+			if isTrial, reason := detectTrialClip(preMeta.Duration, body.Duration, written); isTrial {
+				return saveToLibraryResult{}, http.StatusUnprocessableEntity, fmt.Errorf("%s", reason)
+			}
+		}
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		// Non-fatal on some filesystems
@@ -846,6 +924,9 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 
 	if err := s.Store.UpsertTrack(tr); err != nil {
 		return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("写入曲库索引失败: %w", err)
+	}
+	if hasReplace {
+		s.cleanupReplacedTrack(ctx, oldTrack, tr)
 	}
 	relPath, _ := filepath.Rel(absRoot, absFinal)
 	return saveToLibraryResult{

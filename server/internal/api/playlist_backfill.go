@@ -253,8 +253,8 @@ func (m *downloadManager) runAutoResolveDownload(
 	sort.Slice(ranked, func(i, j int) bool {
 		return ranked[i].score > ranked[j].score
 	})
-	if len(ranked) > 4 {
-		ranked = ranked[:4]
+	if len(ranked) > 6 {
+		ranked = ranked[:6]
 	}
 
 	var lastErr error
@@ -269,6 +269,9 @@ func (m *downloadManager) runAutoResolveDownload(
 		}
 		if p.Album == "" {
 			p.Album = cand.res.AlbumName
+		}
+		if p.Duration == 0 {
+			p.Duration = parseLXIntervalSec(cand.res.Interval)
 		}
 		res, _, err := m.srv.executeSaveToLibrary(ctx, p, onProgress)
 		if err == nil {
