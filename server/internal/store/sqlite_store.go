@@ -379,7 +379,7 @@ func (s *SQLiteStore) backfillCanonicalKeys() {
 func (s *SQLiteStore) refreshCanonicalKeysT2S() {
 	const flagKey = "canonical_key_t2s_v1"
 	var flagVal string
-	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = ?`, flagKey).Scan(&flagVal); err == nil && flagVal == "1" {
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, flagKey).Scan(&flagVal); err == nil && flagVal == "1" {
 		return
 	}
 	// 1. Recompute tracks.canonical_key
@@ -452,7 +452,7 @@ func (s *SQLiteStore) refreshCanonicalKeysT2S() {
 		}
 	}
 	_, _ = s.rebindMissingPlaylistTracksLocked("")
-	_, _ = s.db.Exec(`INSERT INTO app_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'`, flagKey)
+	_, _ = s.db.Exec(`INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'`, flagKey)
 }
 
 // autoMigrateFromJSON imports legacy JSONStore data once if SQLite has 0 sources and 0 tracks

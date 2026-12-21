@@ -254,6 +254,13 @@ func (m *downloadManager) runAutoResolveDownload(
 		return saveToLibraryResult{}, errors.New("未找到高匹配度的 LX 音源结果")
 	}
 	sort.Slice(ranked, func(i, j int) bool {
+		if math.Abs(ranked[i].score-ranked[j].score) <= 0.04 {
+			qi := lxMaxQualityRank(ranked[i].res.Qualitys)
+			qj := lxMaxQualityRank(ranked[j].res.Qualitys)
+			if qi != qj {
+				return qi > qj
+			}
+		}
 		return ranked[i].score > ranked[j].score
 	})
 	if len(ranked) > 6 {
@@ -495,6 +502,31 @@ func scoreLXCandidate(cand lxsource.SearchResult, wantTitle, wantArtist string, 
 		}
 	}
 	return math.Max(0, math.Min(1, score))
+}
+
+func lxMaxQualityRank(quals []string) int {
+	best := 0
+	for _, q := range quals {
+		switch strings.ToLower(strings.TrimSpace(q)) {
+		case "flac24bit", "hires":
+			if 4 > best {
+				best = 4
+			}
+		case "flac":
+			if 3 > best {
+				best = 3
+			}
+		case "320k":
+			if 2 > best {
+				best = 2
+			}
+		case "128k":
+			if 1 > best {
+				best = 1
+			}
+		}
+	}
+	return best
 }
 
 func parseLXIntervalSec(s string) int {

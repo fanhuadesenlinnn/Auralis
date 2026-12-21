@@ -163,3 +163,71 @@ func TestValidateExternalAudioURL(t *testing.T) {
 		t.Fatalf("expected public HTTPS URL to pass, got: %v", err)
 	}
 }
+
+func TestResolveTokenPrefersHigherQualityAcrossScripts(t *testing.T) {
+	prev := allowLoopbackAudioURL
+	allowLoopbackAudioURL = true
+	t.Cleanup(func() { allowLoopbackAudioURL = prev })
+
+	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/flac")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fLaCmockaudio"))
+	}))
+	defer audioSrv.Close()
+
+	// Script A: declares flac + 128k, but fails on flac and only succeeds on 128k.
+	scriptA := `
+/**
+ * @name Script Low Only
+ * @version 1.0.0
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async ({ info }) => {
+  if (info.type === 'flac') throw new Error('flac unavailable on A');
+  return '` + audioSrv.URL + `/low.mp3';
+});
+send(EVENT_NAMES.inited, {
+  sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k', 'flac'] } }
+});
+`
+	// Script B: succeeds on flac.
+	scriptB := `
+/**
+ * @name Script Lossless
+ * @version 1.0.0
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async ({ info }) => {
+  if (info.type === 'flac') return '` + audioSrv.URL + `/lossless.flac';
+  throw new Error('only flac');
+});
+send(EVENT_NAMES.inited, {
+  sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['flac'] } }
+});
+`
+	m := NewManager(t.TempDir())
+	if _, err := m.ImportCode(context.Background(), scriptA, ""); err != nil {
+		t.Fatalf("import scriptA: %v", err)
+	}
+	scB, err := m.ImportCode(context.Background(), scriptB, "")
+	if err != nil {
+		t.Fatalf("import scriptB: %v", err)
+	}
+	m.mu.Lock()
+	m.hits["tok-q"] = cachedHit{
+		Source:    "kw",
+		MusicInfo: map[string]any{"name": "TestSong", "singer": "TestArtist"},
+		Qualitys:  []string{"128k", "flac"},
+		CreatedAt: time.Now(),
+	}
+	m.mu.Unlock()
+
+	res, err := m.ResolveToken(context.Background(), "tok-q", "flac")
+	if err != nil {
+		t.Fatalf("ResolveToken: %v", err)
+	}
+	if res.Quality != "flac" || res.ScriptID != scB.ID {
+		t.Fatalf("expected flac from Script B (%s), got quality=%q script=%q url=%q", scB.ID, res.Quality, res.ScriptID, res.URL)
+	}
+}

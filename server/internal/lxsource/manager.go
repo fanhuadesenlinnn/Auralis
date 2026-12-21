@@ -965,12 +965,25 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 	}
 	rctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
+
+	// Prepare candidate scripts and build a unified quality ladder (highest -> lowest)
+	// so we try every enabled script at the desired higher quality before falling back
+	// to a lower quality on an earlier script.
+	type preparedScript struct {
+		sc        Script
+		code      string
+		qualities []string
+		hasQual   map[string]bool
+	}
+	prepared := make([]preparedScript, 0, len(candidates))
+	ladderSet := make(map[string]bool)
+	var ladder []string
 	var lastErr, lastScriptName string
 	for _, sc := range candidates {
-		lastScriptName = sc.Name
 		code, err := m.readCode(sc.ID)
 		if err != nil {
 			lastErr = err.Error()
+			lastScriptName = sc.Name
 			continue
 		}
 		var supported []string
@@ -984,11 +997,28 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 		if len(qualities) == 0 {
 			qualities = []string{"128k"}
 		}
+		qMap := make(map[string]bool, len(qualities))
 		for _, q := range qualities {
-			if rctx.Err() != nil {
-				return nil, errors.New(friendlyResolveErrorWithScript(srcName, sc.Name, "timeout"))
+			qMap[q] = true
+			if !ladderSet[q] {
+				ladderSet[q] = true
+				ladder = append(ladder, q)
 			}
-			h, herr := runHost(rctx, map[string]any{"mode": "request", "code": code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 10000})
+		}
+		prepared = append(prepared, preparedScript{sc: sc, code: code, qualities: qualities, hasQual: qMap})
+	}
+	ladder = orderedQualities(ladder, quality)
+
+	for _, q := range ladder {
+		for _, ps := range prepared {
+			if !ps.hasQual[q] {
+				continue
+			}
+			lastScriptName = ps.sc.Name
+			if rctx.Err() != nil {
+				return nil, errors.New(friendlyResolveErrorWithScript(srcName, ps.sc.Name, "timeout"))
+			}
+			h, herr := runHost(rctx, map[string]any{"mode": "request", "code": ps.code, "source": hit.Source, "action": "musicUrl", "info": map[string]any{"type": q, "musicInfo": hit.MusicInfo}, "timeoutMs": 10000})
 			if herr != nil {
 				lastErr = herr.Error()
 				continue
@@ -1011,7 +1041,7 @@ func (m *Manager) ResolveToken(ctx context.Context, token, quality string) (*Res
 				continue
 			}
 			tok := m.newTicket(u, sanitizeFilename(fmt.Sprintf("%s - %s [%s]", str(hit.MusicInfo["singer"]), str(hit.MusicInfo["name"]), q))+lxQualityExt(q))
-			return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: sc.ID, Source: hit.Source}, nil
+			return &ResolveResult{URL: u, StreamURL: "/api/lx/stream?token=" + tok, Quality: q, ScriptID: ps.sc.ID, Source: hit.Source}, nil
 		}
 	}
 	return nil, errors.New(friendlyResolveErrorWithScript(srcName, lastScriptName, lastErr))
