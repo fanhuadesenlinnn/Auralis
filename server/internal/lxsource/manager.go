@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,17 +71,18 @@ type State struct {
 // SearchResult is one normalized LX search hit. Token is opaque and is used
 // for resolving with ResolveToken (it keeps the original musicInfo server-side).
 type SearchResult struct {
-	Token      string   `json:"token"`
-	Name       string   `json:"name"`
-	Singer     string   `json:"singer"`
-	AlbumName  string   `json:"albumName"`
-	Interval   string   `json:"interval"`
-	Source     string   `json:"source"`
-	SourceName string   `json:"sourceName"`
-	ScriptID   string   `json:"scriptId"`
-	ScriptName string   `json:"scriptName"`
-	Cover      string   `json:"cover,omitempty"`
-	Qualitys   []string `json:"qualitys,omitempty"`
+	Token        string         `json:"token"`
+	Name         string         `json:"name"`
+	Singer       string         `json:"singer"`
+	AlbumName    string         `json:"albumName"`
+	Interval     string         `json:"interval"`
+	Source       string         `json:"source"`
+	SourceName   string         `json:"sourceName"`
+	ScriptID     string         `json:"scriptId"`
+	ScriptName   string         `json:"scriptName"`
+	Cover        string         `json:"cover,omitempty"`
+	Qualitys     []string       `json:"qualitys,omitempty"`
+	Alternatives []SearchResult `json:"alternatives,omitempty"`
 }
 
 type SearchResponse struct {
@@ -690,20 +692,7 @@ func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page
 		}
 	}
 	if sourceFilter == "all" && len(out.Results) > 1 {
-		type scoredRes struct {
-			res   SearchResult
-			score float64
-		}
-		scored := make([]scoredRes, len(out.Results))
-		for i, r := range out.Results {
-			scored[i] = scoredRes{res: r, score: lxSimilar(keyword, r.Name+" "+r.Singer)}
-		}
-		sort.SliceStable(scored, func(i, j int) bool {
-			return scored[i].score > scored[j].score
-		})
-		for i, s := range scored {
-			out.Results[i] = s.res
-		}
+		out.Results = m.rankAndGroupSearchResults(st, keyword, out.Results)
 	}
 	sumTotal := 0
 	for _, sr := range srcs {
@@ -714,6 +703,177 @@ func (m *Manager) Search(ctx context.Context, keyword, sourceFilter string, page
 	}
 	out.Total = sumTotal
 	return out
+}
+
+func lxSearchQualityBonus(quals []string) float64 {
+	best := 0.0
+	for _, q := range quals {
+		switch strings.ToLower(strings.TrimSpace(q)) {
+		case "flac24bit", "hires":
+			if 0.14 > best {
+				best = 0.14
+			}
+		case "flac":
+			if 0.10 > best {
+				best = 0.10
+			}
+		case "320k":
+			if 0.04 > best {
+				best = 0.04
+			}
+		}
+	}
+	return best
+}
+
+func lxSearchIntervalSec(s string) int {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) == 2 {
+		m, err1 := strconv.Atoi(parts[0])
+		sec, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil {
+			return m*60 + sec
+		}
+	}
+	return 0
+}
+
+func lxSearchVersionBucket(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "伴奏") || strings.Contains(lower, "instrumental") || strings.Contains(lower, "karaoke"):
+		return "inst"
+	case strings.Contains(lower, "dj版") || strings.Contains(lower, "dj ") || strings.Contains(lower, "remix"):
+		return "dj"
+	case strings.Contains(lower, "live") || strings.Contains(lower, "现场") || strings.Contains(lower, "現場"):
+		return "live"
+	case strings.Contains(lower, "翻唱") || strings.Contains(lower, "cover"):
+		return "cover"
+	default:
+		return "std"
+	}
+}
+
+// rankAndGroupSearchResults scores multi-platform hits by keyword relevance,
+// enabled-script availability, declared audio quality, and variant cleanliness,
+// then folds duplicate songs across platforms into a single primary hit with
+// alternative platform sources attached.
+func (m *Manager) rankAndGroupSearchResults(st State, keyword string, results []SearchResult) []SearchResult {
+	supportedPlatform := make(map[string]bool)
+	for _, src := range []string{"kw", "kg", "tx", "wy", "mg"} {
+		if len(m.candidateScripts(st, src)) > 0 {
+			supportedPlatform[src] = true
+		}
+	}
+	lowerKw := strings.ToLower(strings.TrimSpace(keyword))
+
+	type scoredHit struct {
+		res    SearchResult
+		score  float64
+		durSec int
+		ver    string
+		gKey   string
+	}
+	scored := make([]scoredHit, len(results))
+	for i, r := range results {
+		sc := lxSimilar(keyword, r.Name+" "+r.Singer)
+		if nameSim := lxSimilar(keyword, r.Name); nameSim > sc {
+			sc = sc*0.4 + nameSim*0.6
+		}
+		if supportedPlatform[r.Source] {
+			sc += 0.22
+		}
+		sc += lxSearchQualityBonus(r.Qualitys)
+		if strings.TrimSpace(r.Cover) != "" {
+			sc += 0.02
+		}
+		if strings.TrimSpace(r.AlbumName) != "" {
+			sc += 0.01
+		}
+		ver := lxSearchVersionBucket(r.Name)
+		if ver != "std" {
+			wantThis := (ver == "live" && (strings.Contains(lowerKw, "live") || strings.Contains(lowerKw, "现场"))) ||
+				(ver == "dj" && (strings.Contains(lowerKw, "dj") || strings.Contains(lowerKw, "remix"))) ||
+				(ver == "inst" && (strings.Contains(lowerKw, "伴奏") || strings.Contains(lowerKw, "纯音乐"))) ||
+				(ver == "cover" && (strings.Contains(lowerKw, "翻唱") || strings.Contains(lowerKw, "cover")))
+			if !wantThis {
+				if ver == "live" {
+					sc -= 0.08
+				} else {
+					sc -= 0.30
+				}
+			}
+		}
+		normTitle := strings.ToLower(strings.TrimSpace(r.Name))
+		normSinger := strings.ToLower(strings.TrimSpace(r.Singer))
+		scored[i] = scoredHit{
+			res:    r,
+			score:  sc,
+			durSec: lxSearchIntervalSec(r.Interval),
+			ver:    ver,
+			gKey:   normTitle + "|" + normSinger + "|" + ver,
+		}
+	}
+
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+
+	type group struct {
+		primary scoredHit
+		alts    []SearchResult
+	}
+	var groups []group
+	byKey := make(map[string][]int)
+
+	for _, item := range scored {
+		matchedIdx := -1
+		if candIdxs, ok := byKey[item.gKey]; ok {
+			for _, gi := range candIdxs {
+				pDur := groups[gi].primary.durSec
+				if pDur == 0 || item.durSec == 0 || absInt(pDur-item.durSec) <= 6 {
+					matchedIdx = gi
+					break
+				}
+			}
+		}
+		if matchedIdx < 0 {
+			gi := len(groups)
+			groups = append(groups, group{primary: item})
+			byKey[item.gKey] = append(byKey[item.gKey], gi)
+		} else {
+			// Avoid duplicating the exact same platform twice inside alternatives
+			dupSrc := groups[matchedIdx].primary.res.Source == item.res.Source
+			if !dupSrc {
+				for _, a := range groups[matchedIdx].alts {
+					if a.Source == item.res.Source {
+						dupSrc = true
+						break
+					}
+				}
+			}
+			if !dupSrc && len(groups[matchedIdx].alts) < 4 {
+				groups[matchedIdx].alts = append(groups[matchedIdx].alts, item.res)
+			}
+		}
+	}
+
+	out := make([]SearchResult, 0, len(groups))
+	for _, g := range groups {
+		p := g.primary.res
+		if len(g.alts) > 0 {
+			p.Alternatives = g.alts
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func str(v any) string {

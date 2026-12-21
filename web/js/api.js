@@ -1,4 +1,23 @@
-async function request(path, options = {}) {
+const swrCache = new Map();
+const SWR_FRESH_MS = 25000;
+const SWR_STALE_MS = 180000;
+
+function isCacheableGet(path, options) {
+  const method = String(options?.method || 'GET').toUpperCase();
+  if (method !== 'GET') return false;
+  if (options?.signal || options?.noCache) return false;
+  return (
+    path === '/api/playlists' ||
+    path.startsWith('/api/playlists/') ||
+    path.startsWith('/api/albums') ||
+    path.startsWith('/api/artists') ||
+    path.startsWith('/api/tracks?') ||
+    path.startsWith('/api/stats') ||
+    path === '/api/podcasts'
+  );
+}
+
+async function fetchJSON(path, options = {}) {
   const res = await fetch(path, {
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
@@ -21,6 +40,42 @@ async function request(path, options = {}) {
     throw err;
   }
   return data;
+}
+
+async function request(path, options = {}) {
+  const method = String(options?.method || 'GET').toUpperCase();
+  if (method !== 'GET') {
+    swrCache.clear();
+    return fetchJSON(path, options);
+  }
+  if (!isCacheableGet(path, options)) {
+    return fetchJSON(path, options);
+  }
+  const now = Date.now();
+  const hit = swrCache.get(path);
+  if (hit && now - hit.ts < SWR_FRESH_MS) {
+    return hit.data;
+  }
+  if (hit && now - hit.ts < SWR_STALE_MS) {
+    if (!hit.revalidating) {
+      hit.revalidating = true;
+      fetchJSON(path, options)
+        .then((fresh) => {
+          swrCache.set(path, { data: fresh, ts: Date.now(), revalidating: false });
+        })
+        .catch(() => {
+          hit.revalidating = false;
+        });
+    }
+    return hit.data;
+  }
+  const fresh = await fetchJSON(path, options);
+  if (swrCache.size > 80) {
+    const oldest = swrCache.keys().next().value;
+    swrCache.delete(oldest);
+  }
+  swrCache.set(path, { data: fresh, ts: Date.now(), revalidating: false });
+  return fresh;
 }
 
 export const api = {
@@ -67,13 +122,23 @@ export const api = {
     request('/api/library/enrich-missing', { method: 'POST', body: JSON.stringify(payload) }),
   enrichMissingCovers: (payload = {}) =>
     request('/api/library/enrich-covers', { method: 'POST', body: JSON.stringify(payload) }),
+  enrichMissingLyrics: () =>
+    request('/api/library/enrich-lyrics', { method: 'POST', body: '{}' }),
   upgradeLibraryLossless: (payload = {}) =>
     request('/api/library/upgrade-lossless', { method: 'POST', body: JSON.stringify(payload) }),
   libraryAudit: () => request('/api/library/audit'),
   repairLibraryAudit: (payload = {}) =>
     request('/api/library/audit/repair', { method: 'POST', body: JSON.stringify(payload) }),
+  autoCleanDuplicates: (payload = {}) =>
+    request('/api/library/duplicates/auto-clean', { method: 'POST', body: JSON.stringify(payload) }),
+  maintenanceSummary: () => request('/api/library/maintenance/summary'),
+  maintenanceStatus: () => request('/api/library/maintenance/status'),
+  cleanupOrphans: () => request('/api/library/cleanup-orphans', { method: 'POST', body: '{}' }),
   clearDownloads: (scope = 'finished') =>
     request(`/api/downloads?scope=${encodeURIComponent(scope)}`, { method: 'DELETE' }),
+  retryFailedDownloads: () =>
+    request('/api/downloads/retry-failed', { method: 'POST', body: '{}' }),
+  invalidateCache: () => { swrCache.clear(); },
   networkSettings: () => request('/api/settings/network'),
   saveNetworkSettings: (payload = {}) =>
     request('/api/settings/network', { method: 'PUT', body: JSON.stringify(payload) }),

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -131,16 +132,10 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Limit  int  `json:"limit"`
 		DryRun bool `json:"dryRun"`
+		Async  bool `json:"async"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
-	}
-	limit := body.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 100 {
-		limit = 100
 	}
 
 	all := s.Store.ListTracks(model.TrackQuery{})
@@ -151,6 +146,57 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	totalMissing := len(missing)
+
+	if body.Async && !body.DryRun {
+		if totalMissing == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"started": false, "totalMissing": 0})
+			return
+		}
+		runner := s.getMaintRunner()
+		if !runner.tryStart("albums", totalMissing, "正在后台补全全部缺失专辑…") {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "已有后台曲库整理任务正在运行", "task": runner.snapshot()})
+			return
+		}
+		go func(targets []model.Track) {
+			enricher := s.getEnricher()
+			for i, tr := range targets {
+				if i > 0 {
+					time.Sleep(150 * time.Millisecond)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				matches, err := enricher.Lookup(ctx, tr.Title, tr.Artist)
+				cancel()
+				if err == nil && len(matches) > 0 && matches[0].Confidence >= 0.72 && strings.TrimSpace(matches[0].Album) != "" {
+					alb := strings.TrimSpace(matches[0].Album)
+					ov := model.TrackOverride{TrackID: tr.ID, Album: &alb}
+					if matches[0].Year > 0 && tr.Year == 0 {
+						yr := matches[0].Year
+						ov.Year = &yr
+					}
+					if _, err := s.Store.SaveTrackOverride(ov); err == nil {
+						runner.advance(1)
+						continue
+					}
+				}
+				runner.advance(0)
+			}
+			runner.finish("专辑补全完成")
+		}(missing)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"started":      true,
+			"totalMissing": totalMissing,
+			"task":         runner.snapshot(),
+		})
+		return
+	}
+
+	limit := body.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
 	if len(missing) > limit {
 		missing = missing[:limit]
 	}

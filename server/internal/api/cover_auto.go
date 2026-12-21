@@ -254,17 +254,11 @@ func (s *Server) handleEnrichMissingCovers(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body struct {
-		Limit int `json:"limit"`
+		Limit int  `json:"limit"`
+		Async bool `json:"async"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
-	}
-	limit := body.Limit
-	if limit <= 0 {
-		limit = 60
-	}
-	if limit > 200 {
-		limit = 200
 	}
 
 	all := s.Store.ListTracks(model.TrackQuery{})
@@ -276,13 +270,65 @@ func (s *Server) handleEnrichMissingCovers(w http.ResponseWriter, r *http.Reques
 	}
 	totalMissing := len(missing)
 	if totalMissing == 0 {
+		removed := s.cleanOrphanCovers()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"checked":      0,
-			"updated":      0,
-			"remaining":    0,
-			"totalMissing": 0,
+			"started":       false,
+			"checked":       0,
+			"updated":       0,
+			"remaining":     0,
+			"totalMissing":  0,
+			"orphansCleaned": removed,
 		})
 		return
+	}
+
+	// Default to full background async mode when async=true or limit is omitted.
+	if body.Async || body.Limit == 0 {
+		runner := s.getMaintRunner()
+		if !runner.tryStart("covers", totalMissing, "正在后台补全全部缺失封面…") {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "已有后台曲库整理任务正在运行", "task": runner.snapshot()})
+			return
+		}
+		go func(targets []model.Track) {
+			const workers = 4
+			sem := make(chan struct{}, workers)
+			var wg sync.WaitGroup
+			for _, tr := range targets {
+				wg.Add(1)
+				go func(target model.Track) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if s.tryAutoFetchBestCover(ctx, target) {
+						runner.advance(1)
+					} else {
+						runner.advance(0)
+					}
+				}(tr)
+			}
+			wg.Wait()
+			removed := s.cleanOrphanCovers()
+			snap := runner.snapshot()
+			msg := "封面补全完成"
+			if removed > 0 {
+				msg = "封面补全完成（已同时清理孤立封面缓存）"
+			}
+			_ = snap
+			runner.finish(msg)
+		}(missing)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"started":      true,
+			"totalMissing": totalMissing,
+			"task":         runner.snapshot(),
+		})
+		return
+	}
+
+	limit := body.Limit
+	if limit > 200 {
+		limit = 200
 	}
 	batch := missing
 	if len(batch) > limit {

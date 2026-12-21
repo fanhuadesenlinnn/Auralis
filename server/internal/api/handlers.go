@@ -430,11 +430,16 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
 	mux.HandleFunc("/api/library/scan/status", s.protect(s.handleScanStatus))
 	mux.HandleFunc("/api/library/duplicates", s.protect(s.handleDuplicates))
+	mux.HandleFunc("/api/library/duplicates/auto-clean", s.requireAdmin(s.handleAutoCleanDuplicates))
 	mux.HandleFunc("/api/library/enrich-missing", s.requireAdmin(s.handleEnrichMissing))
 	mux.HandleFunc("/api/library/enrich-covers", s.requireAdmin(s.handleEnrichMissingCovers))
+	mux.HandleFunc("/api/library/enrich-lyrics", s.requireAdmin(s.handleEnrichMissingLyrics))
 	mux.HandleFunc("/api/library/upgrade-lossless", s.requireAdmin(s.handleLibraryUpgradeLossless))
 	mux.HandleFunc("/api/library/audit", s.requireAdmin(s.handleLibraryAudit))
 	mux.HandleFunc("/api/library/audit/repair", s.requireAdmin(s.handleLibraryAuditRepair))
+	mux.HandleFunc("/api/library/maintenance/summary", s.requireAdmin(s.handleMaintenanceSummary))
+	mux.HandleFunc("/api/library/maintenance/status", s.protect(s.handleMaintenanceStatus))
+	mux.HandleFunc("/api/library/cleanup-orphans", s.requireAdmin(s.handleCleanupOrphans))
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
@@ -456,6 +461,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/sources/", s.protect(s.handleSourceByID))
 	mux.HandleFunc("/api/download-targets", s.protect(s.handleDownloadTargets))
 	mux.HandleFunc("/api/downloads", s.protect(s.handleDownloads))
+	mux.HandleFunc("/api/downloads/retry-failed", s.requireAdmin(s.handleDownloadsRetryFailed))
 	mux.HandleFunc("/api/downloads/", s.protect(s.handleDownloadByID))
 	mux.HandleFunc("/api/users", s.requireAdmin(s.handleUsers))
 	mux.HandleFunc("/api/users/", s.requireAdmin(s.handleUserByName))
@@ -1233,7 +1239,7 @@ func serveCoverFileWithETag(w http.ResponseWriter, r *http.Request, filePath str
 	}
 	etag := fmt.Sprintf(`"%s-%d-%d"`, filepath.Base(filePath), info.Size(), info.ModTime().Unix())
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("Cache-Control", "private, max-age=604800, stale-while-revalidate=2592000")
 	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return true
@@ -1272,7 +1278,7 @@ func (s *Server) serveCoverPathOrBytes(w http.ResponseWriter, r *http.Request, t
 					}
 				}
 				w.Header().Set("Content-Type", "image/jpeg")
-				w.Header().Set("Cache-Control", "private, max-age=86400")
+				w.Header().Set("Cache-Control", "private, max-age=604800, stale-while-revalidate=2592000")
 				w.WriteHeader(http.StatusOK)
 				if r.Method != http.MethodHead {
 					_, _ = w.Write(resized)
@@ -1286,7 +1292,7 @@ func (s *Server) serveCoverPathOrBytes(w http.ResponseWriter, r *http.Request, t
 			}
 			if resized, ok := resizeCoverJPEG(srcBytes, reqSize); ok {
 				w.Header().Set("Content-Type", "image/jpeg")
-				w.Header().Set("Cache-Control", "private, max-age=86400")
+				w.Header().Set("Cache-Control", "private, max-age=604800, stale-while-revalidate=2592000")
 				w.WriteHeader(http.StatusOK)
 				if r.Method != http.MethodHead {
 					_, _ = w.Write(resized)
@@ -1307,7 +1313,7 @@ func (s *Server) serveCoverPathOrBytes(w http.ResponseWriter, r *http.Request, t
 		etag := fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:8]))
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Content-Type", mimeType)
-		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.Header().Set("Cache-Control", "private, max-age=604800, stale-while-revalidate=2592000")
 		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
 			w.WriteHeader(http.StatusNotModified)
 			return true

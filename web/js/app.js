@@ -1996,12 +1996,17 @@ function renderDownloadQueuePopover() {
   const finishedCount = summary
     ? (Number(summary.done) || 0) + (Number(summary.skipped) || 0) + (Number(summary.canceled) || 0)
     : jobs.filter((j) => j.status === 'done' || j.status === 'skipped' || j.status === 'canceled').length;
+  const failedCount = summary
+    ? (Number(summary.failed) || 0)
+    : jobs.filter((j) => j.status === 'failed').length;
   const canClearFinished = isAdminUser() && finishedCount > 0;
+  const canManageFailed = isAdminUser() && failedCount > 0;
 
   pop.innerHTML = `
     <div class="dl-pop-head">
       <span>后台下载队列${activeCount ? ` (${activeCount} 进行中)` : ''}</span>
-      <div style="display:flex;align-items:center;gap:10px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        ${canManageFailed ? `<button type="button" class="link-btn" id="dlRetryFailedBtn" style="font-size:12px" title="重新尝试全部失败任务">重试失败</button><button type="button" class="link-btn" id="dlClearFailedBtn" style="font-size:12px" title="清理全部失败记录">清理失败</button>` : ''}
         ${canClearFinished ? `<button type="button" class="link-btn" id="dlClearFinishedBtn" style="font-size:12px" title="清理已完成、已跳过和已取消的历史记录（不影响排队或下载中的任务）">清理已完成</button>` : ''}
         <button type="button" class="link-btn" id="dlRefreshJobsBtn" style="font-size:12px">刷新</button>
       </div>
@@ -2041,6 +2046,30 @@ function renderDownloadQueuePopover() {
     } catch (err) {
       showToast(`清理失败: ${err.message}`, 'error');
       if (btn) { btn.disabled = false; btn.textContent = '清理已完成'; }
+    }
+  });
+  $('dlClearFailedBtn')?.addEventListener('click', async () => {
+    const btn = $('dlClearFailedBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
+    try {
+      const res = await api.clearDownloads('failed');
+      showToast(res?.deleted > 0 ? `已清理 ${res.deleted} 条失败记录` : '没有可清理的失败记录', 'success');
+      await refreshDownloadJobs();
+    } catch (err) {
+      showToast(`清理失败: ${err.message}`, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '清理失败'; }
+    }
+  });
+  $('dlRetryFailedBtn')?.addEventListener('click', async () => {
+    const btn = $('dlRetryFailedBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '重排中…'; }
+    try {
+      const res = await api.retryFailedDownloads();
+      showToast(res?.retried > 0 ? `已重新排队 ${res.retried} 条失败任务` : '没有可重试的失败任务', 'success');
+      await refreshDownloadJobs();
+    } catch (err) {
+      showToast(`重试失败: ${err.message}`, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '重试失败'; }
     }
   });
   pop.querySelectorAll('[data-dl-retry]').forEach((btn) => {
@@ -4032,6 +4061,7 @@ async function navigate(view, params = {}, opts = {}) {
 
   try {
     if (view === 'home') await renderHome();
+    else if (view === 'library') await renderLibraryHub();
     else if (view === 'albums') await renderAlbums();
     else if (view === 'album') await renderAlbumDetail(params.id);
     else if (view === 'artists') await renderArtists();
@@ -4663,6 +4693,54 @@ async function renderSmartPlaylistDetail(id) {
   mountFilterableTrackList('smartTrackHost', tracks, { emptyText: '暂无符合条件的曲目，多听几首歌后会自动生成。' });
 }
 
+async function renderLibraryHub() {
+  const seq = state.navSeq;
+  setViewTitle('资料库');
+  applyAmbientColor(defaultAccentRGB());
+  const plRes = await api.playlists().catch(() => ({ playlists: [] }));
+  if (state.navSeq !== seq) return;
+  const playlists = plRes.playlists || [];
+  setViewHtml(`
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:20px">
+      <button type="button" class="panel-card" data-lib-go="playlists" style="text-align:left;cursor:pointer;padding:14px 16px;margin:0">
+        <div style="font-weight:700;font-size:15px">播放列表</div>
+        <div class="source-meta" style="margin-top:4px">${playlists.length} 个歌单</div>
+      </button>
+      <button type="button" class="panel-card" data-lib-go="tracks" style="text-align:left;cursor:pointer;padding:14px 16px;margin:0">
+        <div style="font-weight:700;font-size:15px">全部歌曲</div>
+        <div class="source-meta" style="margin-top:4px">浏览曲库歌曲</div>
+      </button>
+      <button type="button" class="panel-card" data-lib-go="artists" style="text-align:left;cursor:pointer;padding:14px 16px;margin:0">
+        <div style="font-weight:700;font-size:15px">艺人</div>
+        <div class="source-meta" style="margin-top:4px">按歌手听歌</div>
+      </button>
+      <button type="button" class="panel-card" data-lib-go="albums" style="text-align:left;cursor:pointer;padding:14px 16px;margin:0">
+        <div style="font-weight:700;font-size:15px">专辑</div>
+        <div class="source-meta" style="margin-top:4px">按专辑浏览</div>
+      </button>
+    </div>
+    <div class="section-block">
+      <div class="section-head" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+        <h2 class="section-title" style="margin:0">你的播放列表</h2>
+        <button type="button" class="link-btn" id="libHubImportPlBtn">导入外部歌单</button>
+      </div>
+      ${playlists.length ? `<div class="album-grid">${playlists.map((pl) => `
+        <div class="album-card" data-lib-pl="${escapeHtml(pl.id)}">
+          <div class="album-cover-wrap"><img src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" /></div>
+          <div class="album-title">${escapeHtml(pl.name)}</div>
+          <div class="album-sub">${pl.trackCount || 0} 首曲目</div>
+        </div>`).join('')}</div>` : '<div class="empty-state"><p style="margin:0">还没有播放列表</p></div>'}
+    </div>
+  `);
+  els.viewContainer.querySelectorAll('[data-lib-go]').forEach((btn) => {
+    btn.addEventListener('click', () => navigate(btn.dataset.libGo));
+  });
+  els.viewContainer.querySelectorAll('[data-lib-pl]').forEach((card) => {
+    card.addEventListener('click', () => navigate('playlist', { id: card.dataset.libPl }));
+  });
+  $('libHubImportPlBtn')?.addEventListener('click', openImportPlaylistModal);
+}
+
 async function renderAlbums() {
   const seq = state.navSeq;
   setViewTitle('专辑');
@@ -4682,10 +4760,10 @@ async function renderAlbums() {
       </div>
       <div class="list-toolbar-right">
         <select class="list-sort-select" id="albumsSortSelect" aria-label="专辑排序">
-          <option value="name">按名称 A-Z</option>
-          <option value="year-desc">按发行年份降序</option>
-          <option value="tracks-desc">按曲目数降序</option>
-          <option value="artist">按艺人 A-Z</option>
+          <option value="tracks-desc">曲目最多</option>
+          <option value="year-desc">发行年份</option>
+          <option value="name">名称 A-Z</option>
+          <option value="artist">艺人 A-Z</option>
         </select>
         <span class="list-summary-pill" id="albumsCountPill">${albums.length} 张专辑</span>
       </div>
@@ -4938,13 +5016,13 @@ async function renderArtistDetail(id) {
       </div>
     </div>
     <div class="section-block">
-      <h2 class="section-title" style="margin-bottom:14px">专辑 (${albums.length})</h2>
-      ${buildAlbumGridHTML(albums)}
-    </div>
-    <div class="section-block">
       <h2 class="section-title" style="margin-bottom:14px">全部歌曲 (${tracks.length})</h2>
       <div id="artistTrackHost"></div>
     </div>
+    ${albums.length ? `<div class="section-block">
+      <h2 class="section-title" style="margin-bottom:14px">专辑 (${albums.length})</h2>
+      ${buildAlbumGridHTML(albums)}
+    </div>` : ''}
   `;
   $('playArtistBtn')?.addEventListener('click', () => playPlayableTracks(tracks));
   $('shuffleArtistBtn')?.addEventListener('click', () => playPlayableTracks(tracks, { shuffle: true }));
@@ -5406,9 +5484,7 @@ async function renderPlaylistDetail(id, opts = {}) {
         <div class="detail-actions">
           <button class="btn btn-primary" id="playPlaylistBtn" type="button">播放</button>
           <button class="btn btn-secondary" id="shufflePlaylistBtn" type="button">随机播放</button>
-          <button class="btn btn-secondary" id="queuePlaylistBtn" type="button">加入队列</button>
           <button class="btn btn-secondary" id="cachePlaylistBtn" type="button">离线缓存</button>
-          <button class="btn btn-secondary" id="editPlaylistBtn" type="button">编辑歌单</button>
           <button class="icon-btn" id="playlistMoreBtn" type="button" title="更多操作" aria-label="更多操作">⋯</button>
         </div>
         <div id="playlistBulkCacheHost" class="hidden"></div>
@@ -5480,6 +5556,7 @@ async function renderPlaylistDetail(id, opts = {}) {
     const menu = els.contextMenu;
     if (!menu) return;
     menu.innerHTML = `
+      <button class="context-menu-item" id="ctxQueuePlaylistBtn" type="button">${icon('queue', 14)} 加入待播队列</button>
       <button class="context-menu-item" id="ctxEditPlaylistBtn" type="button">${icon('edit', 14)} 编辑名称与简介</button>
       ${isAdmin ? `<button class="context-menu-item" id="ctxRebindPlaylistBtn" type="button">${icon('music', 14)} 重新匹配本地曲库</button>` : ''}
       <button class="context-menu-item" id="ctxExportM3u8Btn" type="button">${icon('download', 14)} 导出 M3U8 歌单</button>
@@ -5491,6 +5568,12 @@ async function renderPlaylistDetail(id, opts = {}) {
     const menuRect = menu.getBoundingClientRect();
     menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - menuRect.width - 8))}px`;
     menu.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - menuRect.height - 8))}px`;
+    $('ctxQueuePlaylistBtn')?.addEventListener('click', () => {
+      closeContextMenu();
+      const playable = tracks.filter((tr) => !tr.unavailable);
+      playable.forEach((tr) => player.addToQueue(tr));
+      showToast(`已将 ${playable.length} 首可播放歌曲加入队列`, 'success');
+    });
     $('ctxEditPlaylistBtn')?.addEventListener('click', () => {
       closeContextMenu();
       openEditPlaylistModal(playlist);
@@ -6371,12 +6454,7 @@ async function renderSettings(opts = {}) {
           </div>
           <div class="media-dir-head-actions">
             <button class="btn btn-secondary btn-sm" id="forceFullScanBtn" type="button" title="忽略增量缓存，重新解析全部音频标签">全量重扫</button>
-            <button class="btn btn-secondary btn-sm" id="enrichMissingBtn" type="button" title="联网查询 iTunes 补全缺失专辑的曲目">补全缺失专辑</button>
-            <button class="btn btn-secondary btn-sm" id="enrichMissingCoversBtn" type="button" title="多源精准识别并补全无封面曲目的高清封面">补全缺失封面</button>
-            <button class="btn btn-secondary btn-sm" id="upgradeLibraryLosslessBtn" type="button" title="跨所有已启用的 LX 音源，将非无损曲目尝试升级为真无损（只升不降）">全库升级无损</button>
-            <button class="btn btn-secondary btn-sm" id="openLibraryAuditBtn" type="button" title="检测曲库中疑似 30s/60s 试听、假无损或残缺曲目并支持一键修复">异常曲目检测</button>
-            <button class="btn btn-secondary btn-sm" id="openDuplicatesBtn" type="button">重复曲目检测</button>
-            <a class="btn btn-secondary btn-sm" id="downloadBackupBtn" href="${api.backupUrl()}" download>${icon('backup', 14)} 下载曲库备份</a>
+            <a class="btn btn-secondary btn-sm" id="downloadBackupBtn" href="${api.backupUrl()}" download>${icon('backup', 14)} 备份曲库</a>
           </div>
         </div>
         <div class="stats-grid">
@@ -6385,6 +6463,7 @@ async function renderSettings(opts = {}) {
           <div class="stat-card"><div class="stat-value">${health?.artistCount ?? 0}</div><div class="stat-label">艺人数量</div></div>
           <div class="stat-card"><div class="stat-value">${health?.sourceCount ?? sources.length}</div><div class="stat-label">媒体目录</div></div>
         </div>
+        <div id="maintSummaryHost" style="margin-top:14px"></div>
       </div>
       <div class="panel-card" data-settings-cat="sources">
         <div class="media-dir-head">
@@ -6861,69 +6940,87 @@ async function renderSettings(opts = {}) {
   }).catch(() => {});
 
   $('forceFullScanBtn')?.addEventListener('click', () => triggerScan('', { force: true }));
-  $('enrichMissingBtn')?.addEventListener('click', async () => {
-    const btn = $('enrichMissingBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '正在匹配…'; }
+  const maintHost = $('maintSummaryHost');
+  const loadMaintSummary = async () => {
+    if (!isAdmin || !maintHost) return;
     try {
-      const res = await api.enrichMissing({ limit: 50 });
-      state.searchCache = null;
-      if (res.totalMissing === 0) {
-        showToast('当前曲库所有歌曲均已有专辑信息', 'success');
-      } else if (res.updated > 0) {
-        const extra = res.remaining > 0 ? `（还有 ${res.remaining} 首可再次点击继续）` : '';
-        showToast(`已联网补全 ${res.updated}/${res.checked} 首歌曲的专辑信息${extra}`, 'success');
-        renderSettings({ preserveScroll: true });
-      } else {
-        showToast(`已检查 ${res.checked} 首缺专辑曲目，暂未找到高置信度匹配`, 'info');
+      const m = await api.maintenanceSummary();
+      if (state.navSeq !== seq || !$('maintSummaryHost')) return;
+      const task = m?.task || {};
+      const taskRunning = Boolean(task.running);
+      const kindLabel = { covers: '补全封面', albums: '补全专辑', lyrics: '补全歌词' }[task.kind] || '整理曲库';
+      const taskBanner = taskRunning
+        ? `<div class="playlist-backfill-bar" style="margin-bottom:10px">
+            <div class="playlist-backfill-info"><strong>后台${kindLabel}中：</strong>已处理 ${task.checked || 0} / ${task.total || 0} 首（已更新 ${task.updated || 0} 首）</div>
+          </div>`
+        : (task.message ? `<div class="source-meta" style="margin-bottom:8px">上次整理：${escapeHtml(task.message)}</div>` : '');
+      const rows = [
+        { id: 'maintCoversBtn', label: '高清封面', meta: m.missingCovers > 0 ? `${m.missingCovers} 首缺少封面` : '全部已有封面', action: '一键补全', showBtn: m.missingCovers > 0, busy: taskRunning && task.kind === 'covers' },
+        { id: 'maintLyricsBtn', label: '中文/外文歌词', meta: m.missingLyrics > 0 ? `${m.missingLyrics} 首缺少歌词` : '全部已有歌词', action: '一键补全', showBtn: m.missingLyrics > 0, busy: taskRunning && task.kind === 'lyrics' },
+        { id: 'maintAlbumsBtn', label: '专辑元数据', meta: m.missingAlbums > 0 ? `${m.missingAlbums} 首缺少专辑` : '全部已有专辑', action: '一键补全', showBtn: m.missingAlbums > 0, busy: taskRunning && task.kind === 'albums' },
+        { id: 'maintUpgradeBtn', label: '无损音质', meta: m.nonLossless > 0 ? `${m.nonLossless} 首非无损曲目` : '曲库已全部无损', action: '升级无损', showBtn: m.nonLossless > 0, busy: false },
+        { id: 'maintDupsBtn', label: '重复曲目', meta: m.duplicateGroups > 0 ? `发现 ${m.duplicateGroups} 组重复副本` : '无重复曲目', action: '查看与去重', showBtn: m.duplicateGroups > 0, busy: false },
+        { id: 'maintAuditBtn', label: '异常曲目体检', meta: m.abnormalTracks > 0 ? `发现 ${m.abnormalTracks} 首疑似试听或异常文件` : '曲库文件健康', action: '查看与修复', showBtn: true, busy: false },
+        ...(m.orphanCovers > 0 ? [{ id: 'maintOrphansBtn', label: '封面缓存清理', meta: `${m.orphanCovers} 个孤立冗余封面文件`, action: '一键清理', showBtn: true, busy: false }] : []),
+      ];
+      maintHost.innerHTML = `
+        ${taskBanner}
+        <div style="display:flex;flex-direction:column;gap:6px">
+          ${rows.map((r) => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(255,255,255,0.03));border:1px solid var(--border-subtle,rgba(255,255,255,0.06))">
+              <div style="min-width:0">
+                <div style="font-weight:600;font-size:13px">${r.label}</div>
+                <div class="source-meta" style="font-size:12px">${r.meta}</div>
+              </div>
+              ${r.showBtn ? `<button type="button" class="btn btn-secondary btn-sm" id="${r.id}" ${taskRunning && (r.id === 'maintCoversBtn' || r.id === 'maintLyricsBtn' || r.id === 'maintAlbumsBtn') ? 'disabled' : ''}>${r.busy ? '后台处理中…' : r.action}</button>` : `<span class="source-meta" style="font-size:12px">已就绪</span>`}
+            </div>`).join('')}
+        </div>
+      `;
+      $('maintCoversBtn')?.addEventListener('click', async () => {
+        try {
+          const res = await api.enrichMissingCovers({ async: true });
+          showToast(res?.started ? `已启动后台补全 ${res.totalMissing} 首缺失封面` : '所有曲目均已有封面', 'success');
+          loadMaintSummary();
+        } catch (err) { showToast(`启动失败: ${err.message}`, 'error'); }
+      });
+      $('maintLyricsBtn')?.addEventListener('click', async () => {
+        try {
+          const res = await api.enrichMissingLyrics();
+          showToast(res?.started ? `已启动后台补全 ${res.total} 首缺失歌词` : '所有曲目均已有歌词', 'success');
+          loadMaintSummary();
+        } catch (err) { showToast(`启动失败: ${err.message}`, 'error'); }
+      });
+      $('maintAlbumsBtn')?.addEventListener('click', async () => {
+        try {
+          const res = await api.enrichMissing({ async: true });
+          showToast(res?.started ? `已启动后台补全 ${res.totalMissing} 首缺失专辑` : '所有曲目均已有专辑', 'success');
+          loadMaintSummary();
+        } catch (err) { showToast(`启动失败: ${err.message}`, 'error'); }
+      });
+      $('maintUpgradeBtn')?.addEventListener('click', async () => {
+        try {
+          const res = await api.upgradeLibraryLossless({});
+          showToast(res.queued > 0 ? `已将 ${res.queued} 首非无损曲目加入无损升级队列（只升不降）` : '相关曲目已在队列中', 'success');
+          refreshDownloadJobs().catch(() => {});
+        } catch (err) { showToast(`启动失败: ${err.message}`, 'error'); }
+      });
+      $('maintDupsBtn')?.addEventListener('click', openDuplicatesModal);
+      $('maintAuditBtn')?.addEventListener('click', openLibraryAuditModal);
+      $('maintOrphansBtn')?.addEventListener('click', async () => {
+        try {
+          const res = await api.cleanupOrphans();
+          showToast(`已清理 ${res?.removed || 0} 个孤立封面缓存`, 'success');
+          loadMaintSummary();
+        } catch (err) { showToast(`清理失败: ${err.message}`, 'error'); }
+      });
+      if (taskRunning) {
+        setTimeout(() => {
+          if (state.navSeq === seq && state.view === 'settings') loadMaintSummary();
+        }, 2500);
       }
-    } catch (err) {
-      showToast(`补全失败: ${err.message}`, 'error');
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '补全缺失专辑'; }
-    }
-  });
-  $('enrichMissingCoversBtn')?.addEventListener('click', async () => {
-    const btn = $('enrichMissingCoversBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '正在匹配封面…'; }
-    try {
-      const res = await api.enrichMissingCovers({ limit: 60 });
-      state.searchCache = null;
-      if (res.totalMissing === 0) {
-        showToast('当前曲库所有曲目均已有封面', 'success');
-      } else if (res.updated > 0) {
-        const extra = res.remaining > 0 ? `（还有 ${res.remaining} 首可再次点击继续）` : '';
-        showToast(`已为 ${res.updated}/${res.checked} 首无封面曲目补全高清封面${extra}`, 'success');
-        renderSettings({ preserveScroll: true });
-      } else {
-        showToast(`已检查 ${res.checked} 首无封面曲目，暂未找到高置信度匹配封面`, 'info');
-      }
-    } catch (err) {
-      showToast(`补全封面失败: ${err.message}`, 'error');
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '补全缺失封面'; }
-    }
-  });
-  $('upgradeLibraryLosslessBtn')?.addEventListener('click', async () => {
-    const btn = $('upgradeLibraryLosslessBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '正在加入队列…'; }
-    try {
-      const res = await api.upgradeLibraryLossless({});
-      if (res.queued > 0) {
-        showToast(`已将 ${res.queued} 首非无损曲目加入后台无损升级队列（只升不降）`, 'success');
-        refreshDownloadJobs().catch(() => {});
-      } else if (res.skipped > 0) {
-        showToast(`这 ${res.skipped} 首曲目已在后台队列中`, 'info');
-      } else {
-        showToast('当前曲库所有曲目均已是无损音质', 'success');
-      }
-    } catch (err) {
-      showToast(`启动无损升级失败: ${err.message}`, 'error');
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '全库升级无损'; }
-    }
-  });
-  $('openLibraryAuditBtn')?.addEventListener('click', openLibraryAuditModal);
-  $('openDuplicatesBtn')?.addEventListener('click', openDuplicatesModal);
+    } catch {}
+  };
+  loadMaintSummary();
   els.viewContainer.querySelectorAll('[data-scan-src-id]').forEach((btn) => {
     btn.addEventListener('click', () => triggerScan(btn.dataset.scanSrcId));
   });
@@ -7461,7 +7558,12 @@ async function openDuplicatesModal() {
       body.innerHTML = '<div class="empty-state" style="padding:24px 8px"><p style="margin:0">未发现重复曲目，曲库非常整洁！</p></div>';
       return;
     }
-    body.innerHTML = groups.map((group) => {
+    body.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <div style="font-size:13px;color:var(--text-secondary)">共检测到 <strong>${groups.length}</strong> 组重复曲目</div>
+        ${isAdminUser() ? `<button type="button" class="btn btn-primary btn-sm" id="autoCleanDupsBtn">一键自动去重（保留最高音质）</button>` : ''}
+      </div>
+    ` + groups.map((group) => {
       const head = group[0] || {};
       return `
         <div class="dup-group-card">
@@ -7483,6 +7585,20 @@ async function openDuplicatesModal() {
         </div>
       `;
     }).join('');
+    $('autoCleanDupsBtn')?.addEventListener('click', async () => {
+      const btn = $('autoCleanDupsBtn');
+      if (btn) { btn.disabled = true; btn.textContent = '正在去重…'; }
+      try {
+        const out = await api.autoCleanDuplicates({ deleteFiles: true });
+        const freed = out?.bytesFreed ? `，释放 ${formatMB(out.bytesFreed)}` : '';
+        showToast(`已清理 ${out?.groupsCleaned || 0} 组重复曲目（移除 ${out?.tracksRemoved || 0} 个冗余副本${freed}）`, 'success');
+        state.searchCache = null;
+        openDuplicatesModal();
+      } catch (err) {
+        showToast(`自动去重失败: ${err.message}`, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = '一键自动去重（保留最高音质）'; }
+      }
+    });
     body.querySelectorAll('[data-dup-del]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const trackId = btn.dataset.dupDel;

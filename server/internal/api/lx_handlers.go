@@ -369,17 +369,17 @@ func verifyGenuineLosslessAudio(ext string, meta scanner.AudioMeta, hasMeta bool
 	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
 	case "flac", "wav", "alac", "ape", "aiff", "dsf", "dff":
 	default:
-		return fmt.Errorf("升级无损模式仅接受无损格式，实际返回 %s，已拦截", ext)
+		return fmt.Errorf("%w（实际返回 %s）", lxsource.ErrNoLosslessSource, ext)
 	}
 	if hasMeta {
 		if meta.BitRate > 0 && meta.BitRate < 350 {
-			return fmt.Errorf("音频码率仅 %d kbps，疑似非真无损，已拦截", meta.BitRate)
+			return fmt.Errorf("%w（码率仅 %d kbps）", lxsource.ErrNoLosslessSource, meta.BitRate)
 		}
 		if meta.Duration >= 30 && written > 0 {
 			bytesPerSec := written / int64(meta.Duration)
 			// True lossless FLAC is typically > 65 KB/s; allow >= 42 KB/s for quiet acoustic tracks.
 			if bytesPerSec < 42*1024 {
-				return fmt.Errorf("音频体积偏小（%d KB/s），疑似低码率封装，已拦截", bytesPerSec/1024)
+				return fmt.Errorf("%w（体积偏小 %d KB/s）", lxsource.ErrNoLosslessSource, bytesPerSec/1024)
 			}
 		}
 	}

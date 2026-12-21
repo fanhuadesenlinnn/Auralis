@@ -424,6 +424,42 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleDownloadsRetryFailed(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+	jobs := s.Store.ListDownloadJobs(5000)
+	retried := 0
+	now := time.Now()
+	for _, job := range jobs {
+		if job.Status != "failed" {
+			continue
+		}
+		job.Status = "queued"
+		job.Progress = 0
+		job.BytesDone = 0
+		job.BytesTotal = 0
+		job.Error = ""
+		job.UpdatedAt = now
+		saved, err := s.Store.SaveDownloadJob(job)
+		if err != nil {
+			continue
+		}
+		if s.dlMgr != nil {
+			s.dlMgr.Enqueue(saved.ID)
+		}
+		retried++
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"retried": retried,
+		"summary": s.Store.CountDownloadJobsByStatus(),
+	})
+}
+
 func (s *Server) handleDownloadByID(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/downloads/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")

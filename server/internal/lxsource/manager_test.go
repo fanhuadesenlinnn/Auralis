@@ -231,3 +231,36 @@ send(EVENT_NAMES.inited, {
 		t.Fatalf("expected flac from Script B (%s), got quality=%q script=%q url=%q", scB.ID, res.Quality, res.ScriptID, res.URL)
 	}
 }
+
+func TestRankAndGroupSearchResults(t *testing.T) {
+	m := NewManager(t.TempDir())
+	st := State{
+		Enabled: true,
+		Scripts: []Script{
+			{
+				ID:      "sc1",
+				Enabled: true,
+				Sources: []SourceInfo{{Key: "tx", Actions: []string{"musicUrl"}, Qualitys: []string{"flac", "320k"}}},
+			},
+		},
+	}
+	raw := []SearchResult{
+		{Token: "t1", Name: "晴天 (翻唱)", Singer: "路人", Source: "kw", SourceName: "酷我", Interval: "04:29", Qualitys: []string{"flac"}},
+		{Token: "t2", Name: "晴天", Singer: "周杰伦", Source: "wy", SourceName: "网易云", Interval: "04:29", Qualitys: []string{"128k"}},
+		{Token: "t3", Name: "晴天", Singer: "周杰伦", Source: "tx", SourceName: "QQ音乐", Interval: "04:30", Qualitys: []string{"flac", "320k"}, Cover: "https://example.com/c.jpg"},
+		{Token: "t4", Name: "晴天 (Live)", Singer: "周杰伦", Source: "tx", SourceName: "QQ音乐", Interval: "04:45", Qualitys: []string{"flac"}},
+	}
+	grouped := m.rankAndGroupSearchResults(st, "晴天 周杰伦", raw)
+	if len(grouped) != 3 {
+		t.Fatalf("expected 3 grouped entries (studio merged + live + cover), got %d", len(grouped))
+	}
+	if grouped[0].Token != "t3" {
+		t.Fatalf("expected QQ lossless supported hit t3 first, got %+v", grouped[0])
+	}
+	if len(grouped[0].Alternatives) != 1 || grouped[0].Alternatives[0].Token != "t2" {
+		t.Fatalf("expected wy hit t2 folded into Alternatives, got %+v", grouped[0].Alternatives)
+	}
+	if grouped[len(grouped)-1].Token != "t1" {
+		t.Fatalf("expected cover hit t1 demoted to last, got %+v", grouped[len(grouped)-1])
+	}
+}
