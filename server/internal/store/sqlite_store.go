@@ -2686,6 +2686,28 @@ func (s *SQLiteStore) DeleteDownloadJob(id string) error {
 	return nil
 }
 
+func (s *SQLiteStore) ClearDownloadJobs(scope string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var query string
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "done":
+		query = `DELETE FROM download_jobs WHERE status = 'done'`
+	case "failed":
+		query = `DELETE FROM download_jobs WHERE status IN ('failed', 'canceled')`
+	case "all_inactive":
+		query = `DELETE FROM download_jobs WHERE status IN ('done', 'skipped', 'failed', 'canceled')`
+	default: // "finished"
+		query = `DELETE FROM download_jobs WHERE status IN ('done', 'skipped', 'canceled')`
+	}
+	res, err := s.db.Exec(query)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 func scanDownloadJob(r rowScanner) (model.DownloadJob, error) {
 	var job model.DownloadJob
 	var organize, saveLyrics, losslessOnly, keepCover int

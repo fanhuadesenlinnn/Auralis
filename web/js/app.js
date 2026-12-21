@@ -1993,10 +1993,18 @@ function renderDownloadQueuePopover() {
       </div>`
     : '';
 
+  const finishedCount = summary
+    ? (Number(summary.done) || 0) + (Number(summary.skipped) || 0) + (Number(summary.canceled) || 0)
+    : jobs.filter((j) => j.status === 'done' || j.status === 'skipped' || j.status === 'canceled').length;
+  const canClearFinished = isAdminUser() && finishedCount > 0;
+
   pop.innerHTML = `
     <div class="dl-pop-head">
       <span>后台下载队列${activeCount ? ` (${activeCount} 进行中)` : ''}</span>
-      <button type="button" class="link-btn" id="dlRefreshJobsBtn" style="font-size:12px">刷新</button>
+      <div style="display:flex;align-items:center;gap:10px">
+        ${canClearFinished ? `<button type="button" class="link-btn" id="dlClearFinishedBtn" style="font-size:12px" title="清理已完成、已跳过和已取消的历史记录（不影响排队或下载中的任务）">清理已完成</button>` : ''}
+        <button type="button" class="link-btn" id="dlRefreshJobsBtn" style="font-size:12px">刷新</button>
+      </div>
     </div>
     ${summaryBarHtml}
     <div class="dl-pop-list">
@@ -2023,6 +2031,18 @@ function renderDownloadQueuePopover() {
     </div>
   `;
   $('dlRefreshJobsBtn')?.addEventListener('click', () => refreshDownloadJobs());
+  $('dlClearFinishedBtn')?.addEventListener('click', async () => {
+    const btn = $('dlClearFinishedBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
+    try {
+      const res = await api.clearDownloads('finished');
+      showToast(res?.deleted > 0 ? `已清理 ${res.deleted} 条已完成记录` : '没有可清理的已完成记录', 'success');
+      await refreshDownloadJobs();
+    } catch (err) {
+      showToast(`清理失败: ${err.message}`, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '清理已完成'; }
+    }
+  });
   pop.querySelectorAll('[data-dl-retry]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
@@ -6352,6 +6372,7 @@ async function renderSettings(opts = {}) {
           <div class="media-dir-head-actions">
             <button class="btn btn-secondary btn-sm" id="forceFullScanBtn" type="button" title="忽略增量缓存，重新解析全部音频标签">全量重扫</button>
             <button class="btn btn-secondary btn-sm" id="enrichMissingBtn" type="button" title="联网查询 iTunes 补全缺失专辑的曲目">补全缺失专辑</button>
+            <button class="btn btn-secondary btn-sm" id="enrichMissingCoversBtn" type="button" title="多源精准识别并补全无封面曲目的高清封面">补全缺失封面</button>
             <button class="btn btn-secondary btn-sm" id="upgradeLibraryLosslessBtn" type="button" title="跨所有已启用的 LX 音源，将非无损曲目尝试升级为真无损（只升不降）">全库升级无损</button>
             <button class="btn btn-secondary btn-sm" id="openDuplicatesBtn" type="button">重复曲目检测</button>
             <a class="btn btn-secondary btn-sm" id="downloadBackupBtn" href="${api.backupUrl()}" download>${icon('backup', 14)} 下载曲库备份</a>
@@ -6858,6 +6879,27 @@ async function renderSettings(opts = {}) {
       showToast(`补全失败: ${err.message}`, 'error');
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = '补全缺失专辑'; }
+    }
+  });
+  $('enrichMissingCoversBtn')?.addEventListener('click', async () => {
+    const btn = $('enrichMissingCoversBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '正在匹配封面…'; }
+    try {
+      const res = await api.enrichMissingCovers({ limit: 60 });
+      state.searchCache = null;
+      if (res.totalMissing === 0) {
+        showToast('当前曲库所有曲目均已有封面', 'success');
+      } else if (res.updated > 0) {
+        const extra = res.remaining > 0 ? `（还有 ${res.remaining} 首可再次点击继续）` : '';
+        showToast(`已为 ${res.updated}/${res.checked} 首无封面曲目补全高清封面${extra}`, 'success');
+        renderSettings({ preserveScroll: true });
+      } else {
+        showToast(`已检查 ${res.checked} 首无封面曲目，暂未找到高置信度匹配封面`, 'info');
+      }
+    } catch (err) {
+      showToast(`补全封面失败: ${err.message}`, 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '补全缺失封面'; }
     }
   });
   $('upgradeLibraryLosslessBtn')?.addEventListener('click', async () => {

@@ -65,8 +65,12 @@ export const api = {
     request(`/api/tracks/${encodeURIComponent(id)}/enrich`, { method: 'POST', body: JSON.stringify(payload) }),
   enrichMissing: (payload = {}) =>
     request('/api/library/enrich-missing', { method: 'POST', body: JSON.stringify(payload) }),
+  enrichMissingCovers: (payload = {}) =>
+    request('/api/library/enrich-covers', { method: 'POST', body: JSON.stringify(payload) }),
   upgradeLibraryLossless: (payload = {}) =>
     request('/api/library/upgrade-lossless', { method: 'POST', body: JSON.stringify(payload) }),
+  clearDownloads: (scope = 'finished') =>
+    request(`/api/downloads?scope=${encodeURIComponent(scope)}`, { method: 'DELETE' }),
   networkSettings: () => request('/api/settings/network'),
   saveNetworkSettings: (payload = {}) =>
     request('/api/settings/network', { method: 'PUT', body: JSON.stringify(payload) }),

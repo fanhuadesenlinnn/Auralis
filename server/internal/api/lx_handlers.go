@@ -976,7 +976,7 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 			}
 		}
 		if !tr.HasCover && strings.TrimSpace(body.Cover) == "" {
-			if s.tryAutoFetchITunesCover(ctx, tr) {
+			if s.tryAutoFetchBestCover(ctx, tr) {
 				tr.HasCover = true
 			}
 		}
@@ -1148,7 +1148,7 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 		}
 	}
 	if !tr.HasCover && strings.TrimSpace(body.Cover) == "" {
-		if s.tryAutoFetchITunesCover(ctx, tr) {
+		if s.tryAutoFetchBestCover(ctx, tr) {
 			tr.HasCover = true
 		}
 	}

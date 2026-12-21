@@ -431,6 +431,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/scan/status", s.protect(s.handleScanStatus))
 	mux.HandleFunc("/api/library/duplicates", s.protect(s.handleDuplicates))
 	mux.HandleFunc("/api/library/enrich-missing", s.requireAdmin(s.handleEnrichMissing))
+	mux.HandleFunc("/api/library/enrich-covers", s.requireAdmin(s.handleEnrichMissingCovers))
 	mux.HandleFunc("/api/library/upgrade-lossless", s.requireAdmin(s.handleLibraryUpgradeLossless))
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))

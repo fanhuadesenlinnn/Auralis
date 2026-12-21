@@ -84,6 +84,7 @@ type Store interface {
 	CountDownloadJobsByStatus() model.DownloadJobSummary
 	GetDownloadJob(id string) (model.DownloadJob, error)
 	DeleteDownloadJob(id string) error
+	ClearDownloadJobs(scope string) (int, error)
 
 	// Users (RBAC)
 	ListUsers() []model.User
@@ -1965,6 +1966,36 @@ func (s *JSONStore) DeleteDownloadJob(id string) error {
 	}
 	delete(s.downloadJobs, id)
 	return s.saveDownloadJobsLocked()
+}
+
+func (s *JSONStore) ClearDownloadJobs(scope string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	match := func(st string) bool {
+		switch strings.ToLower(strings.TrimSpace(scope)) {
+		case "done":
+			return st == "done"
+		case "failed":
+			return st == "failed" || st == "canceled"
+		case "all_inactive":
+			return st == "done" || st == "skipped" || st == "failed" || st == "canceled"
+		default: // "finished"
+			return st == "done" || st == "skipped" || st == "canceled"
+		}
+	}
+	deleted := 0
+	for id, job := range s.downloadJobs {
+		if match(job.Status) {
+			delete(s.downloadJobs, id)
+			deleted++
+		}
+	}
+	if deleted > 0 {
+		if err := s.saveDownloadJobsLocked(); err != nil {
+			return 0, err
+		}
+	}
+	return deleted, nil
 }
 
 // --- Users (RBAC) ---

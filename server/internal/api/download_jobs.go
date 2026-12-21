@@ -401,6 +401,24 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"jobs": created})
+	case http.MethodDelete:
+		if !s.ensureAdmin(w, r) {
+			return
+		}
+		scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+		if scope == "" {
+			scope = "finished"
+		}
+		deleted, err := s.Store.ClearDownloadJobs(scope)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"deleted": deleted,
+			"scope":   scope,
+			"summary": s.Store.CountDownloadJobsByStatus(),
+		})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
