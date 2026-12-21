@@ -3500,6 +3500,7 @@ function setViewHtml(html, { preserveScroll = false } = {}) {
 
 async function navigate(view, params = {}, opts = {}) {
   cancelPendingSkeleton();
+  if (view !== 'search') state.replaceTarget = null;
   els.viewContainer?.classList.remove('no-rise');
   closeContextMenu();
   closeAllPopovers();
@@ -5070,8 +5071,9 @@ async function renderSearch(q, opts = {}) {
   const lossless = Boolean(state.searchFacet?.lossless);
   const isBrowseHome = !query && !genre && !lossless;
   const cacheKey = isBrowseHome ? '__browse__' : `${query}|${genre}|${lossless ? '1' : '0'}`;
+  const isReplaceMode = Boolean(state.replaceTarget?.track);
   if (!opts.keepTab && state.searchCache?.key !== cacheKey) {
-    state.searchTab = 'all';
+    state.searchTab = isReplaceMode ? 'online' : 'all';
   }
   if (els.globalSearch && els.globalSearch.value !== query) els.globalSearch.value = query;
   if (els.mobileSearchInput && els.mobileSearchInput.value !== query) els.mobileSearchInput.value = query;
@@ -5443,8 +5445,28 @@ async function renderSearch(q, opts = {}) {
 
   const lxMountHtml = query && (tab === 'all' || tab === 'online') ? '<div id="lxSearchMount"></div>' : '';
 
+  const replaceTarget = state.replaceTarget?.track || null;
+  const replaceBannerHtml = replaceTarget ? (() => {
+    const metaStr = [
+      replaceTarget.duration ? formatTime(replaceTarget.duration) : '',
+      replaceTarget.suffix ? String(replaceTarget.suffix).toUpperCase() : '',
+      replaceTarget.bitRate ? `${replaceTarget.bitRate}kbps` : '',
+      replaceTarget.size ? formatMB(replaceTarget.size) : '',
+    ].filter(Boolean).join(' · ');
+    return `
+      <div class="playlist-backfill-bar" id="replaceModeBanner">
+        <div class="playlist-backfill-info">
+          <strong>更换音源模式：</strong>正在替换「${escapeHtml(replaceTarget.title || '')} - ${escapeHtml(replaceTarget.artist || '未知艺人')}」${metaStr ? `（${escapeHtml(metaStr)}）` : ''}。可修改上方搜索词、先点「试听」确认完整版，再点「下载替换」。
+        </div>
+        <div class="playlist-backfill-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="exitReplaceModeBtn">退出替换</button>
+        </div>
+      </div>`;
+  })() : '';
+
   const prevScroll = opts.preserveScroll && els.mainScroll ? els.mainScroll.scrollTop : 0;
   resultsHost.innerHTML = `
+    ${replaceBannerHtml}
     ${historyHtml}
     ${suggestionHtml}
     ${facetPillsHtml}
@@ -5574,13 +5596,32 @@ async function renderSearch(q, opts = {}) {
     });
   });
 
+  $('exitReplaceModeBtn')?.addEventListener('click', () => {
+    const ret = state.replaceTarget;
+    state.replaceTarget = null;
+    if (ret?.returnView && ret.returnView !== 'search') {
+      navigate(ret.returnView, ret.returnParams || {});
+    } else {
+      renderSearch(query, { keepTab: false, preserveScroll: true });
+    }
+  });
   bindAlbumCards(albums);
   bindTrackRows(tracks);
   if (query && (tab === 'all' || tab === 'online')) {
+    const parseLxIntervalSec = (iv) => {
+      const parts = String(iv || '').trim().split(':');
+      if (parts.length === 2) {
+        const m = Number(parts[0]), s = Number(parts[1]);
+        if (Number.isFinite(m) && Number.isFinite(s)) return m * 60 + s;
+      }
+      return 0;
+    };
     mountLxSearch(query, () => state.navSeq !== seq, {
       mountEl: $('lxSearchMount'),
       signal: controller?.signal,
       toast: showToast,
+      replaceMode: Boolean(replaceTarget),
+      downloadLabel: replaceTarget ? '下载替换' : '下载',
       getPlayQuality: () => player.quality,
       getDownloadQuality: () => player.downloadQuality,
       confirmDowngrade: confirmDownloadDowngradeModal,
@@ -5631,11 +5672,46 @@ async function renderSearch(q, opts = {}) {
       onOpenMenu: (hit, event, helpers) => {
         openLxContextMenu(hit, event, helpers);
       },
-      onDownload: async (hit, r, actualQ) => {
+      onDownload: async (hit, r, actualQ, btn) => {
+        if (state.replaceTarget?.track) {
+          const target = state.replaceTarget.track;
+          const prevLabel = btn ? btn.textContent : '';
+          if (btn) { btn.disabled = true; btn.textContent = '替换中…'; }
+          try {
+            const saved = await api.lxSaveToLibrary({
+              token: hit.token,
+              streamToken: r?.streamToken || '',
+              quality: actualQ,
+              replaceTrackId: target.id,
+              sourceId: target.sourceId || '',
+              title: target.title || hit.name || '',
+              artist: target.artist || hit.singer || '',
+              album: target.album || hit.albumName || '',
+              duration: parseLxIntervalSec(hit.interval),
+              cover: hit.cover || '',
+              saveLyrics: true,
+            });
+            state.searchCache = null;
+            const ret = state.replaceTarget;
+            state.replaceTarget = null;
+            const newDur = saved?.track?.duration ? formatTime(saved.track.duration) : '';
+            const newSuf = saved?.track?.suffix ? String(saved.track.suffix).toUpperCase() : '';
+            showToast(`已替换「${target.title}」为新音源${newSuf || newDur ? `（${[newSuf, newDur].filter(Boolean).join(' · ')}）` : ''}`, 'success');
+            if (ret?.returnView && ret.returnView !== 'search') {
+              navigate(ret.returnView, ret.returnParams || {});
+            } else {
+              renderSearch(query, { keepTab: false });
+            }
+          } catch (err) {
+            showToast(`替换失败: ${err.message}`, 'error');
+            if (btn) { btn.disabled = false; btn.textContent = prevLabel || '下载替换'; }
+          }
+          return;
+        }
         const tr = lxHitToTrack(hit, r);
         await downloadLxTrack({ track: tr, streamUrl: r.streamUrl, actualQ, token: hit.token });
       },
-      onBatchDownload: isAdminUser() ? (hits, q) => enqueueLxBatchDownloads(hits, q) : null,
+      onBatchDownload: !replaceTarget && isAdminUser() ? (hits, q) => enqueueLxBatchDownloads(hits, q) : null,
     });
   }
 }
@@ -6849,123 +6925,17 @@ function openEditTrackModal(track) {
   });
 }
 
-function openReplaceTrackSourceModal(track) {
+function enterReplaceTrackSourceMode(track) {
   if (!track || !track.id) return;
-  const initQuery = `${track.title || ''} ${track.artist || ''}`.trim();
-  const metaSummary = [
-    track.duration ? formatTime(track.duration) : '',
-    track.suffix ? String(track.suffix).toUpperCase() : '',
-    track.bitRate ? `${track.bitRate}kbps` : '',
-    track.size ? formatMB(track.size) : '',
-  ].filter(Boolean).join(' · ');
-
-  openModal(`
-    <h3 style="margin:0 0 6px">更换音源（替换文件）</h3>
-    <p class="panel-desc" style="margin:0 0 12px">当前文件：<strong>${escapeHtml(track.title)}</strong> - ${escapeHtml(track.artist || '未知艺人')}${metaSummary ? `（${escapeHtml(metaSummary)}）` : ''}。替换成功后会自动删除旧文件并保留歌单与收藏。</p>
-    <form id="replaceSrcSearchForm" class="lrc-search-row" style="margin-bottom:10px">
-      <input id="replaceSrcQuery" value="${escapeHtml(initQuery)}" placeholder="可编辑关键词，如：危险派对 王以太" />
-      <select id="replaceSrcQuality" style="width:auto">
-        <option value="flac">无损 FLAC</option>
-        <option value="320k">320k 高品</option>
-        <option value="128k">128k 标准</option>
-      </select>
-      <button type="submit" class="btn btn-primary btn-sm" id="replaceSrcSearchBtn">搜索</button>
-    </form>
-    <div id="replaceSrcResults" class="lyric-match-list" style="max-height:340px;overflow-y:auto">
-      <div class="source-meta" style="padding:16px 4px">正在搜索 LX 候选音源…</div>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn btn-secondary" id="modalCancelBtn">关闭</button>
-    </div>
-  `);
-  $('modalCancelBtn')?.addEventListener('click', closeModal);
-
-  const parseIntervalSec = (iv) => {
-    const parts = String(iv || '').trim().split(':');
-    if (parts.length === 2) {
-      const m = Number(parts[0]), s = Number(parts[1]);
-      if (Number.isFinite(m) && Number.isFinite(s)) return m * 60 + s;
-    }
-    return 0;
+  state.replaceTarget = {
+    track,
+    returnView: state.view,
+    returnParams: { ...(state.params || {}) },
   };
-
-  const runSearch = async () => {
-    const q = String($('replaceSrcQuery')?.value || '').trim();
-    const listEl = $('replaceSrcResults');
-    const searchBtn = $('replaceSrcSearchBtn');
-    if (!q || !listEl) return;
-    if (searchBtn) { searchBtn.disabled = true; searchBtn.textContent = '搜索中…'; }
-    listEl.innerHTML = '<div class="source-meta" style="padding:16px 4px">正在聚合搜索已启用的 LX 音源…</div>';
-    try {
-      const res = await api.lxSearch(q, { source: 'all', page: 1, limit: 20 });
-      const hits = Array.isArray(res?.results) ? res.results : [];
-      if (!hits.length) {
-        listEl.innerHTML = '<div class="source-meta" style="padding:16px 4px">未搜到候选音源，可尝试精简关键词（例如只留歌名或改用中文艺人名）重新搜索。</div>';
-        return;
-      }
-      listEl.innerHTML = hits.map((hit, i) => `
-        <div class="dup-item-row" style="gap:10px;padding:10px">
-          <div style="min-width:0;flex:1">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <strong>${escapeHtml(hit.name || '')}</strong>
-              <span class="badge badge-muted">${escapeHtml(hit.sourceName || hit.source || 'LX')}</span>
-              ${hit.interval ? `<span class="source-meta">${escapeHtml(hit.interval)}</span>` : ''}
-            </div>
-            <div class="source-meta" style="margin-top:2px">${escapeHtml(hit.singer || '')}${hit.albumName ? ` · ${escapeHtml(hit.albumName)}` : ''}</div>
-          </div>
-          <div style="display:flex;gap:6px;flex-shrink:0">
-            <button type="button" class="btn btn-primary btn-sm" data-replace-hit="${i}">下载替换</button>
-          </div>
-        </div>
-      `).join('');
-
-      listEl.querySelectorAll('[data-replace-hit]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const hit = hits[Number(btn.dataset.replaceHit)];
-          if (!hit) return;
-          const quality = String($('replaceSrcQuality')?.value || 'flac');
-          btn.disabled = true;
-          btn.textContent = '替换中…';
-          try {
-            const saved = await api.lxSaveToLibrary({
-              token: hit.token,
-              quality,
-              replaceTrackId: track.id,
-              sourceId: track.sourceId || '',
-              title: track.title || hit.name || '',
-              artist: track.artist || hit.singer || '',
-              album: track.album || hit.albumName || '',
-              duration: parseIntervalSec(hit.interval),
-              cover: hit.cover || '',
-              saveLyrics: true,
-            });
-            state.searchCache = null;
-            closeModal();
-            const newDur = saved?.track?.duration ? formatTime(saved.track.duration) : '';
-            const newSuf = saved?.track?.suffix ? String(saved.track.suffix).toUpperCase() : '';
-            showToast(`已替换「${track.title}」为新音源${newSuf || newDur ? `（${[newSuf, newDur].filter(Boolean).join(' · ')}）` : ''}`, 'success');
-            if (['album', 'artist', 'playlist', 'tracks', 'home', 'search'].includes(state.view)) {
-              navigate(state.view, state.params || {}, { replaceState: true });
-            }
-          } catch (err) {
-            showToast(`替换失败: ${err.message}`, 'error');
-            btn.disabled = false;
-            btn.textContent = '下载替换';
-          }
-        });
-      });
-    } catch (err) {
-      listEl.innerHTML = `<div class="source-meta" style="padding:16px 4px;color:var(--accent)">搜索失败：${escapeHtml(err.message)}</div>`;
-    } finally {
-      if (searchBtn) { searchBtn.disabled = false; searchBtn.textContent = '搜索'; }
-    }
-  };
-
-  $('replaceSrcSearchForm')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    runSearch();
-  });
-  runSearch();
+  state.searchTab = 'online';
+  state.searchCache = null;
+  const q = `${track.title || ''} ${track.artist || ''}`.trim();
+  navigate('search', { q });
 }
 
 function openDeleteTrackModal(track, opts = {}) {
@@ -7025,7 +6995,7 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
     <button class="context-menu-item" data-cm="cache" type="button">${isCached ? `${icon('close', 14)} 移除离线缓存` : `${icon('cache', 14)} 离线缓存（${escapeHtml(shortUnifiedQuality(offline.getCacheQuality()))}）`}</button>
     <button class="context-menu-item" data-cm="download" type="button">${icon('download', 14)} ${track.sourceType === 'lx' ? `下载在线音频（${escapeHtml(shortUnifiedQuality(player.downloadQuality))}）` : '下载原文件'}</button>` : ''}
     ${canManageTrack ? `<div class="context-menu-sep"></div>
-    <button class="context-menu-item" data-cm="replace-source" type="button">${icon('search', 14)} 更换音源（替换文件）…</button>
+    <button class="context-menu-item" data-cm="replace-source" type="button">${icon('search', 14)} 更换音源（替换文件）</button>
     <button class="context-menu-item" data-cm="edit-track" type="button">${icon('edit', 14)} 编辑曲目信息…</button>
     <button class="context-menu-item danger" data-cm="delete-track" type="button">${icon('trash', 14)} 删除曲目…</button>` : ''}
     ${opts.playlistId ? `<div class="context-menu-sep"></div><button class="context-menu-item danger" data-cm="remove-pl" type="button">${icon('minus', 14)} 移出当前歌单</button>` : ''}
@@ -7086,7 +7056,7 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
         } else if (action === 'download') {
           triggerTrackDownload(track);
         } else if (action === 'replace-source') {
-          openReplaceTrackSourceModal(track);
+          enterReplaceTrackSourceMode(track);
         } else if (action === 'edit-track') {
           openEditTrackModal(track);
         } else if (action === 'delete-track') {

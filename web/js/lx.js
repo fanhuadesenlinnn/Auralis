@@ -317,7 +317,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : SVG_NOTE}</div>
       <div class="lx-result-main"><div class="lx-result-name">${esc(h.name)}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
       <span class="lx-src-badge">${esc(h.sourceName)}</span><span class="lx-result-dur">${esc(h.interval || '—')}</span>
-      <div class="lx-result-actions"><button type="button" class="btn btn-primary btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn btn-secondary btn-sm" data-lx-download="${esc(h.token)}">下载</button><button type="button" class="btn btn-secondary btn-sm lx-more-btn" data-lx-more="${esc(h.token)}" title="更多操作" aria-label="更多操作">${SVG_MORE}</button></div>
+      <div class="lx-result-actions"><button type="button" class="btn ${opts.replaceMode ? 'btn-secondary' : 'btn-primary'} btn-sm" data-lx-play="${esc(h.token)}">${opts.replaceMode ? '试听' : '播放'}</button><button type="button" class="btn ${opts.replaceMode ? 'btn-primary' : 'btn-secondary'} btn-sm" data-lx-download="${esc(h.token)}">${esc(opts.downloadLabel || '下载')}</button><button type="button" class="btn btn-secondary btn-sm lx-more-btn" data-lx-more="${esc(h.token)}" title="更多操作" aria-label="更多操作">${SVG_MORE}</button></div>
     </div>`;
   }).join('');
 
