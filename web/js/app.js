@@ -418,6 +418,7 @@ function podcastHelpers() {
 
 function refreshTrackCoverInUI(trackId, res = null) {
   if (!trackId) return;
+  offline.invalidateCover(trackId).catch(() => {});
   const bust = Date.now();
   const basePath = api.coverUrl(trackId);
   const bustedUrl = `${basePath}?t=${bust}`;
@@ -702,6 +703,7 @@ const player = new Player($('audioEl'), {
     state.stageManualScrollUntil = 0;
     state.drawerManualScrollUntil = 0;
     loadLyrics(track.id, true, track);
+    offline.scheduleAutoCacheTrack(track, player.quality);
     renderNowPlaying();
     if (state.stageOpen) renderStage();
     highlightPlayingRows();
@@ -719,6 +721,8 @@ const player = new Player($('audioEl'), {
     }
   },
   onQualityChange: () => {
+    const cur = player.currentTrack();
+    if (cur) offline.scheduleAutoCacheTrack(cur, player.quality);
     syncQualityBadge();
     renderNowPlaying();
     if (els.qualityPopover && !els.qualityPopover.classList.contains('hidden')) {
@@ -1663,7 +1667,7 @@ function describeTrackQuality(track) {
     };
   }
   const srcSuffix = String(track.suffix || 'AUDIO').toUpperCase();
-  const sourceLabel = track.sourceType === 'webdav' ? 'WebDAV 曲库' : '本地曲库';
+  const sourceLabel = track.sourceType === 'webdav' ? 'WebDAV 曲库' : track.sourceType === 'subsonic' ? '远程曲库' : '本地曲库';
   const bitRateNum = Number(track.bitRate) || 0;
   const lossless = isLosslessSuffix(track.suffix);
   const isHiRes = lossless && (bitRateNum >= 1500 || Number(track.sampleRate) > 48000 || Number(track.bitDepth) >= 24);
@@ -1677,12 +1681,12 @@ function describeTrackQuality(track) {
       return {
         tier,
         shortLabel: isHiRes ? '离线 Hi-Res' : lossless ? '离线无损' : `离线 ${srcSuffix}`,
-        fullLabel: `离线缓存 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`,
+        fullLabel: `离线下载 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`,
         format: srcSuffix,
         bitrate,
         size,
         sourceLabel,
-        modeLabel: '离线缓存',
+        modeLabel: '离线下载',
       };
     }
     const outFmt = cq === 'opus-128' ? 'OPUS' : 'MP3';
@@ -1690,12 +1694,43 @@ function describeTrackQuality(track) {
     return {
       tier: cq === 'mp3-320' ? 'high' : 'standard',
       shortLabel: `离线 ${shortUnifiedQuality(cq)}`,
-      fullLabel: `离线缓存 · ${outFmt} ${outBr}`,
+      fullLabel: `离线下载 · ${outFmt} ${outBr}`,
       format: outFmt,
       bitrate: outBr,
       size,
       sourceLabel,
-      modeLabel: '离线缓存',
+      modeLabel: '离线下载',
+    };
+  }
+
+  if (offline.willUseAutoCache(track.id, player.quality)) {
+    const cached = offline.getAutoCachedMeta(track.id);
+    const cq = normalizeQualityId(cached?.quality || 'original');
+    if (toLocalStreamQuality(cq) === 'original') {
+      const tier = isHiRes ? 'hires' : lossless ? 'lossless' : bitRateNum >= 256 ? 'high' : 'standard';
+      const bitrate = bitRateNum ? `${bitRateNum} kbps` : '';
+      return {
+        tier,
+        shortLabel: isHiRes ? '缓存 Hi-Res' : lossless ? '缓存无损' : `缓存 ${srcSuffix}`,
+        fullLabel: `本地缓存 · ${srcSuffix}${bitrate ? ` · ${bitrate}` : ''}`,
+        format: srcSuffix,
+        bitrate,
+        size,
+        sourceLabel,
+        modeLabel: '本地缓存',
+      };
+    }
+    const outFmt = cq === 'opus-128' ? 'OPUS' : 'MP3';
+    const outBr = cq === 'opus-128' ? '128 kbps' : '320 kbps';
+    return {
+      tier: cq === 'mp3-320' ? 'high' : 'standard',
+      shortLabel: `缓存 ${shortUnifiedQuality(cq)}`,
+      fullLabel: `本地缓存 · ${outFmt} ${outBr}`,
+      format: outFmt,
+      bitrate: outBr,
+      size,
+      sourceLabel,
+      modeLabel: '本地缓存',
     };
   }
 
@@ -1741,7 +1776,7 @@ function describeTrackQuality(track) {
 
 function describeActiveQuality(track) {
   const q = describeTrackQuality(track);
-  const mode = q.modeLabel === '离线缓存'
+  const mode = (q.modeLabel === '离线下载' || q.modeLabel === '本地缓存')
     ? 'offline'
     : q.modeLabel === '在线直连'
       ? 'lx'
@@ -6433,6 +6468,12 @@ async function renderSettings(opts = {}) {
   const previewSub = dlDest.subDir ? `/${dlDest.subDir.replace(/^\/+|\/+$/g, '')}` : '';
   const previewOrg = dlDest.organizeByArtistAlbum !== false ? '/艺人/专辑' : '';
   const cachedTracks = offline.listCached();
+  const autoMediaStats = offline.getAutoMediaStats();
+  const autoMediaPct = Math.min(100, Math.round((autoMediaStats.bytes / Math.max(1, autoMediaStats.quotaBytes)) * 100));
+  const autoMediaMeterClass = autoMediaPct >= 90 ? 'danger' : autoMediaPct >= 75 ? 'warn' : '';
+  const coverStats = offline.getCoverCacheStats();
+  const coverPct = Math.min(100, Math.round((coverStats.bytes / Math.max(1, coverStats.quotaBytes)) * 100));
+  const coverMeterClass = coverPct >= 90 ? 'danger' : coverPct >= 75 ? 'warn' : '';
   const curThemeMode = getThemeMode();
   const curAccent = document.documentElement.getAttribute('data-accent') || 'crimson';
   const quotaBytes = Math.max(1, offline.getQuotaMB() * 1024 * 1024);
@@ -6677,15 +6718,57 @@ async function renderSettings(opts = {}) {
       </div>
 
       <div class="panel-card" data-settings-cat="storage">
-        <h3>离线缓存管理</h3>
-        <p class="panel-desc">已缓存 ${cachedTracks.length} 首曲目，占用 ${formatMB(usedBytes)} / 配额 ${offline.getQuotaMB()} MB（${cachePct}%）。联网时若所选播放音质高于缓存音质将优先在线串流，断网时自动播放离线缓存。</p>
+        <h3>自动缓存（听歌与封面）</h3>
+        <p class="panel-desc">听过的歌曲、歌词与浏览过的封面会自动缓存在本机，二次播放与滑动列表秒开；达到上限后按最近最少使用（LRU）自动轮询清理，不影响已离线下载的歌曲。</p>
+        <div class="source-item" style="margin-bottom:12px">
+          <div style="min-width:0;flex:1">
+            <div class="source-name" style="font-size:13px">自动缓存听过的歌曲与歌词</div>
+            <div class="source-meta" id="autoMediaSummaryLine">已缓存 ${autoMediaStats.count} 首 · ${formatMB(autoMediaStats.bytes)} / ${autoMediaStats.quotaMB} MB（${autoMediaPct}%）</div>
+          </div>
+          <label class="src-toggle" title="自动缓存听过的歌曲与歌词">
+            <input type="checkbox" id="autoMediaEnabledToggle" ${autoMediaStats.enabled ? 'checked' : ''} />
+            <span class="src-toggle-track"></span>
+          </label>
+        </div>
+        <div class="quota-meter-wrap" style="margin-bottom:12px" aria-label="听歌自动缓存占用">
+          <div class="quota-meter-bar ${autoMediaMeterClass}" style="width:${autoMediaPct}%"></div>
+        </div>
+        <div class="source-item" style="margin-bottom:8px">
+          <div style="min-width:0;flex:1">
+            <div class="source-name" style="font-size:13px">封面海报自动缓存</div>
+            <div class="source-meta" id="coverCacheSummaryLine">已缓存 ${coverStats.count} 张 · ${formatMB(coverStats.bytes)} / ${coverStats.quotaMB} MB（${coverPct}%）</div>
+          </div>
+        </div>
+        <div class="quota-meter-wrap" style="margin-bottom:12px" aria-label="封面缓存占用">
+          <div class="quota-meter-bar ${coverMeterClass}" id="coverCacheMeterBar" style="width:${coverPct}%"></div>
+        </div>
+        <div class="form-grid" style="margin-bottom:12px">
+          <div class="field">
+            <label>听歌缓存上限 (MB)</label>
+            <input id="autoMediaQuotaInput" type="number" min="64" max="10240" value="${autoMediaStats.quotaMB}" />
+          </div>
+          <div class="field">
+            <label>封面缓存上限 (MB)</label>
+            <input id="coverQuotaInput" type="number" min="32" max="2048" value="${coverStats.quotaMB}" />
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn btn-secondary btn-sm" id="saveAutoCacheQuotaBtn" type="button">保存缓存上限</button>
+          <button class="btn btn-ghost btn-sm" id="clearAutoMediaBtn" type="button">清空听歌缓存</button>
+          <button class="btn btn-ghost btn-sm" id="clearCoverCacheBtn" type="button">清空封面缓存</button>
+        </div>
+      </div>
+
+      <div class="panel-card" data-settings-cat="storage">
+        <h3>离线下载管理</h3>
+        <p class="panel-desc">主动离线下载的歌曲会永久保留在本机（不会被自动缓存轮询清理）。当前已下载 ${cachedTracks.length} 首，占用 ${formatMB(usedBytes)} / 配额 ${offline.getQuotaMB()} MB（${cachePct}%）。</p>
         <div id="storageEstimateLine" class="source-meta" style="margin-bottom:8px">正在检测浏览器可用存储空间…</div>
-        <div class="quota-meter-wrap" aria-label="缓存占用进度">
+        <div class="quota-meter-wrap" aria-label="离线下载占用进度">
           <div class="quota-meter-bar ${cacheMeterClass}" style="width:${cachePct}%"></div>
         </div>
         <div class="form-grid" style="margin-bottom:12px">
           <div class="field">
-            <label>离线缓存音质</label>
+            <label>离线下载音质</label>
             <select id="offlineCacheQualitySelect">
               <option value="320k" ${offline.getCacheQuality() === '320k' || offline.getCacheQuality() === 'mp3-320' ? 'selected' : ''}>极高音质 (320k MP3 · 推荐)</option>
               <option value="128k" ${offline.getCacheQuality() === '128k' || offline.getCacheQuality() === 'opus-128' ? 'selected' : ''}>省流音质 (128k Opus)</option>
@@ -6693,13 +6776,13 @@ async function renderSettings(opts = {}) {
             </select>
           </div>
           <div class="field">
-            <label>缓存配额上限 (MB)</label>
-            <input id="offlineQuotaInput" type="number" min="50" max="10240" value="${offline.getQuotaMB()}" />
+            <label>离线下载配额上限 (MB)</label>
+            <input id="offlineQuotaInput" type="number" min="50" max="20480" value="${offline.getQuotaMB()}" />
           </div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">
           <button class="btn btn-secondary btn-sm" id="saveQuotaBtn" type="button">保存配额</button>
-          <button class="btn btn-danger btn-sm" id="clearOfflineBtn" type="button">清空全部离线缓存</button>
+          <button class="btn btn-danger btn-sm" id="clearOfflineBtn" type="button">清空全部离线下载</button>
         </div>
         ${cachedTracks.length ? `
           <div class="offline-cached-list">
@@ -7108,9 +7191,44 @@ async function renderSettings(opts = {}) {
     btn.addEventListener('click', () => triggerScan(btn.dataset.scanSrcId));
   });
 
+  offline.reconcileCoverCacheStats().then((cs) => {
+    if (state.navSeq !== seq) return;
+    const pct = Math.min(100, Math.round((cs.bytes / Math.max(1, cs.quotaBytes)) * 100));
+    const line = $('coverCacheSummaryLine');
+    if (line) line.textContent = `已缓存 ${cs.count} 张 · ${formatMB(cs.bytes)} / ${cs.quotaMB} MB（${pct}%）`;
+    const bar = $('coverCacheMeterBar');
+    if (bar) {
+      bar.style.width = `${pct}%`;
+      bar.className = `quota-meter-bar ${pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : ''}`;
+    }
+  }).catch(() => {});
+
+  $('autoMediaEnabledToggle')?.addEventListener('change', (e) => {
+    const on = offline.setAutoMediaEnabled(e.target.checked);
+    showToast(on ? '已开启听歌自动缓存' : '已关闭听歌自动缓存', 'success');
+  });
+  $('saveAutoCacheQuotaBtn')?.addEventListener('click', () => {
+    const mediaMB = offline.setAutoMediaQuotaMB($('autoMediaQuotaInput').value);
+    const coverMB = offline.setCoverQuotaMB($('coverQuotaInput').value);
+    showToast(`自动缓存上限已更新（听歌 ${mediaMB} MB · 封面 ${coverMB} MB）`, 'success');
+    renderSettings({ preserveScroll: true });
+  });
+  $('clearAutoMediaBtn')?.addEventListener('click', async () => {
+    await offline.clearAutoMediaCache();
+    showToast('已清空听歌自动缓存', 'success');
+    syncQualityBadge();
+    renderNowPlaying();
+    renderSettings({ preserveScroll: true });
+  });
+  $('clearCoverCacheBtn')?.addEventListener('click', async () => {
+    await offline.clearCoverCache();
+    showToast('已清空封面图片缓存', 'success');
+    renderSettings({ preserveScroll: true });
+  });
+
   $('saveQuotaBtn')?.addEventListener('click', () => {
     const mb = offline.setQuotaMB($('offlineQuotaInput').value);
-    showToast(`离线缓存配额已设为 ${mb} MB`, 'success');
+    showToast(`离线下载配额已设为 ${mb} MB`, 'success');
     renderSettings({ preserveScroll: true });
   });
   $('clearOfflineBtn')?.addEventListener('click', () => {
