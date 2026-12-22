@@ -6,10 +6,10 @@ COPY server/ ./
 
 RUN go mod download && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/auralis ./cmd/openmusic
 
-# Stage 2: Slim runtime image with ffmpeg & nodejs
+# Stage 2: Slim runtime image with ffmpeg, nodejs & yt-dlp
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs su-exec \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs yt-dlp su-exec \
     && adduser -D -H -u 10001 auralis
 
 WORKDIR /app

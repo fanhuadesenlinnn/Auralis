@@ -89,9 +89,11 @@ type Server struct {
 	scanState      ScanState
 	loginMu        sync.Mutex
 	loginFails     map[string][]time.Time
-	coverMu        sync.Mutex
-	coverFlights   map[string]*coverFlight
-	coverNeg       map[string]time.Time
+	coverMu            sync.Mutex
+	coverFlights       map[string]*coverFlight
+	coverNeg           map[string]time.Time
+	extractSweepCancel context.CancelFunc
+	extractSweepWg     sync.WaitGroup
 }
 
 // NewServer creates an API server instance.
@@ -130,11 +132,16 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		s.Podcasts.StartAutoRefresh(2 * time.Hour)
 	}
 	s.applyOutboundProxyToClients()
+	s.startExtractTmpSweeper()
 	return s
 }
 
 // Close gracefully shuts down background workers owned by Server.
 func (s *Server) Close() {
+	if s.extractSweepCancel != nil {
+		s.extractSweepCancel()
+		s.extractSweepWg.Wait()
+	}
 	if s.dlMgr != nil {
 		s.dlMgr.Close()
 	}
@@ -473,6 +480,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/connect/devices", s.protect(s.handleConnectDevices))
 	mux.HandleFunc("/api/ws/connect", s.protect(s.handleConnectWS))
 	mux.HandleFunc("/api/lx/", s.protect(s.handleLX))
+	mux.HandleFunc("/api/extract/probe", s.protect(s.handleExtractProbe))
+	mux.HandleFunc("/api/extract/download", s.protect(s.handleExtractDownload))
 	s.registerPodcastRoutes(mux)
 }
 

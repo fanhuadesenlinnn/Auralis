@@ -658,6 +658,12 @@ func resolveYouTubeAudioURL(ctx context.Context, videoID, proxyURL string) (stri
 	if err != nil {
 		return "", errors.New("yt-dlp 未安装或不在 PATH 中，无法解析 YouTube Music 音频流")
 	}
+	release, err := acquireSem(ctx, ytdlpSem)
+	if err != nil {
+		return "", fmt.Errorf("yt-dlp 并发队列等待取消: %w", err)
+	}
+	defer release()
+
 	args := []string{"-f", "bestaudio", "-g", "--no-playlist", "--no-warnings"}
 	proxyURL = strings.TrimSpace(proxyURL)
 	if proxyURL != "" {
@@ -669,8 +675,7 @@ func resolveYouTubeAudioURL(ctx context.Context, videoID, proxyURL string) (stri
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, ytdlpPath, args...)
-	out, err := cmd.Output()
+	out, _, err := runCmdWithPgid(cmdCtx, ytdlpPath, args...)
 	if err != nil {
 		return "", fmt.Errorf("yt-dlp 解析 YouTube Music 失败: %w", err)
 	}
@@ -693,6 +698,11 @@ type extStreamTicket struct {
 	CreatedAt        time.Time
 }
 
+const (
+	extTicketsMaxEntries = 500
+	extTicketsTTL        = 30 * time.Minute
+)
+
 var (
 	extTicketsMu sync.Mutex
 	extTickets   = make(map[string]extStreamTicket)
@@ -710,12 +720,26 @@ func putExtStreamTicket(rawURL, name string, headers map[string]string, useProxy
 
 	extTicketsMu.Lock()
 	defer extTicketsMu.Unlock()
-	if len(extTickets) > 400 {
+	if len(extTickets) >= extTicketsMaxEntries {
 		for k, v := range extTickets {
-			if now.Sub(v.CreatedAt) > 30*time.Minute {
+			if now.Sub(v.CreatedAt) > extTicketsTTL {
 				delete(extTickets, k)
 			}
 		}
+	}
+	for len(extTickets) >= extTicketsMaxEntries {
+		oldestKey := ""
+		var oldestTime time.Time
+		for k, v := range extTickets {
+			if oldestKey == "" || v.CreatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.CreatedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(extTickets, oldestKey)
 	}
 	extTickets[tok] = extStreamTicket{
 		URL:              rawURL,
@@ -737,7 +761,7 @@ func getExtStreamTicket(tok string) (extStreamTicket, bool) {
 	if !ok {
 		return extStreamTicket{}, false
 	}
-	if time.Since(t.CreatedAt) > 30*time.Minute {
+	if time.Since(t.CreatedAt) > extTicketsTTL {
 		delete(extTickets, tok)
 		return extStreamTicket{}, false
 	}

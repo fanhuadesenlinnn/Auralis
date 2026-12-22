@@ -351,6 +351,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // ── URL Audio Extraction ────────────────────────────────────────────────
+  extractProbe: (url) =>
+    request('/api/extract/probe', { method: 'POST', body: JSON.stringify({ url }) }),
+  extractDownload: (payload = {}) =>
+    request('/api/extract/download', { method: 'POST', body: JSON.stringify(payload) }),
+
   // ── Podcasts ────────────────────────────────────────────────────────────
   podcastSearch: (q) => request('/api/podcasts/search?q=' + encodeURIComponent(q)),
   podcasts: () => request('/api/podcasts'),

@@ -1069,6 +1069,20 @@ func (s *Server) executeSaveFromExternalURL(
 				ext = actualExt
 			}
 		}
+		// Standardize Bilibili/YTM streams (.m4s/.webm/.opus) to .m4a with metadata tags via ffmpeg.
+		if shouldRemuxExternalStream(rawURL, resp.Header.Get("Content-Type"), ext, body) {
+			if remuxDir, mkErr := os.MkdirTemp("", ".auralis-remux-*"); mkErr == nil {
+				defer func() { _ = os.RemoveAll(remuxDir) }()
+				if remuxedPath, remuxExt, rErr := s.remuxExternalAudioFile(ctx, tmpPath, remuxDir, ext, body.Title, body.Artist, body.Album); rErr == nil {
+					if info, sErr := os.Stat(remuxedPath); sErr == nil && info.Size() > 0 {
+						_ = os.Remove(tmpPath)
+						tmpPath = remuxedPath
+						ext = remuxExt
+						written = info.Size()
+					}
+				}
+			}
+		}
 		// Inspect audio metadata BEFORE uploading so VIP 30s-60s trial clips and bait-and-switch files are rejected early.
 		parsedMeta, hasParsedMeta := scanner.ReadAudioMetadata(tmpPath)
 		if !body.AllowShortClip {
@@ -1322,6 +1336,23 @@ func (s *Server) executeSaveFromExternalURL(
 			ext = actualExt
 			if nextFinal, fErr := filepath.Abs(filepath.Join(absTargetDir, baseName+ext)); fErr == nil && strings.HasPrefix(nextFinal, absRoot+string(os.PathSeparator)) {
 				absFinal = nextFinal
+			}
+		}
+	}
+	// Standardize Bilibili/YTM streams (.m4s/.webm/.opus) to .m4a with metadata tags via ffmpeg.
+	if shouldRemuxExternalStream(rawURL, resp.Header.Get("Content-Type"), ext, body) {
+		if remuxDir, mkErr := os.MkdirTemp(absTargetDir, ".auralis-remux-*"); mkErr == nil {
+			defer func() { _ = os.RemoveAll(remuxDir) }()
+			if remuxedPath, remuxExt, rErr := s.remuxExternalAudioFile(ctx, tmpPath, remuxDir, ext, body.Title, body.Artist, body.Album); rErr == nil {
+				if info, sErr := os.Stat(remuxedPath); sErr == nil && info.Size() > 0 {
+					_ = os.Remove(tmpPath)
+					tmpPath = remuxedPath
+					ext = remuxExt
+					written = info.Size()
+					if nextFinal, fErr := filepath.Abs(filepath.Join(absTargetDir, baseName+ext)); fErr == nil && strings.HasPrefix(nextFinal, absRoot+string(os.PathSeparator)) {
+						absFinal = nextFinal
+					}
+				}
 			}
 		}
 	}

@@ -88,7 +88,7 @@ func newDownloadManager(srv *Server) *downloadManager {
 	// Recover all pending jobs persisted before restart
 	if srv != nil && srv.Store != nil {
 		for _, job := range srv.Store.ListPendingDownloadJobs() {
-			if job.Status == "searching" || job.Status == "downloading" || job.Status == "uploading" {
+			if job.Status == "searching" || job.Status == "downloading" || job.Status == "processing" || job.Status == "uploading" {
 				job.Status = "queued"
 				job.Progress = 0
 				job.BytesDone = 0
@@ -264,7 +264,9 @@ func (m *downloadManager) runJob(jobID string) {
 
 	var res saveToLibraryResult
 	var runErr error
-	if strings.TrimSpace(job.Token) == "" && strings.TrimSpace(job.StreamToken) == "" {
+	if strings.HasPrefix(strings.TrimSpace(job.Token), "extract:") {
+		res, runErr = m.srv.executeURLExtractJob(jobCtx, job, onProgress)
+	} else if strings.TrimSpace(job.Token) == "" && strings.TrimSpace(job.StreamToken) == "" {
 		res, runErr = m.runAutoResolveDownload(jobCtx, &job, params, onProgress)
 	} else {
 		res, _, runErr = m.srv.executeSaveToLibrary(jobCtx, params, onProgress)
@@ -487,7 +489,7 @@ func (s *Server) handleDownloadByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		if job.Status == "downloading" || job.Status == "uploading" {
+		if job.Status == "downloading" || job.Status == "processing" || job.Status == "uploading" {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "download job is already running"})
 			return
 		}

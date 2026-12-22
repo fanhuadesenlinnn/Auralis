@@ -1481,6 +1481,7 @@ function closeDrawer() {
 function syncPlayerIdleState() {
   const hasTrack = Boolean(player.currentTrack());
   els.playerBar?.classList.toggle('is-idle', !hasTrack);
+  document.body.classList.toggle('player-idle', !hasTrack);
 }
 
 function syncPlayerStarBtn() {
@@ -2062,6 +2063,7 @@ function renderDownloadQueuePopover() {
     <div class="dl-pop-head">
       <span>后台下载队列${activeCount ? ` (${activeCount} 进行中)` : ''}</span>
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button type="button" class="link-btn" id="dlUrlExtractBtn" style="font-size:12px" title="从 B站 / YouTube / SoundCloud 等链接提取音频">从链接提取</button>
         ${canManageFailed ? `<button type="button" class="link-btn" id="dlRetryFailedBtn" style="font-size:12px" title="重新尝试全部失败任务">重试失败</button><button type="button" class="link-btn" id="dlClearFailedBtn" style="font-size:12px" title="清理全部失败记录">清理失败</button>` : ''}
         ${canClearFinished ? `<button type="button" class="link-btn" id="dlClearFinishedBtn" style="font-size:12px" title="清理已完成、已跳过和已取消的历史记录（不影响排队或下载中的任务）">清理已完成</button>` : ''}
         <button type="button" class="link-btn" id="dlRefreshJobsBtn" style="font-size:12px">刷新</button>
@@ -2091,6 +2093,10 @@ function renderDownloadQueuePopover() {
       }).join('') : '<div class="source-meta" style="padding:18px 8px;text-align:center">暂无后台下载任务</div>'}
     </div>
   `;
+  $('dlUrlExtractBtn')?.addEventListener('click', () => {
+    els.downloadQueuePopover?.classList.add('hidden');
+    openUrlExtractModal();
+  });
   $('dlRefreshJobsBtn')?.addEventListener('click', () => refreshDownloadJobs());
   $('dlClearFinishedBtn')?.addEventListener('click', async () => {
     const btn = $('dlClearFinishedBtn');
@@ -3657,6 +3663,7 @@ async function renderCmdPalette(rawQuery) {
     { kind: 'action', title: '睡眠定时 30 分钟', sub: '30 分钟后自动暂停播放', run: () => { player.setSleepTimer(30); showToast('已设置 30 分钟后自动暂停', 'success'); } },
     { kind: 'action', title: '沉浸式全屏歌词舞台', sub: '快捷键 F', run: () => openStage() },
     { kind: 'action', title: '新建播放列表', sub: '创建自定义歌单', run: () => openNewPlaylistModal() },
+    { kind: 'action', title: '从链接提取音频', sub: '粘贴 B站 / YouTube / SoundCloud 等链接提取入库', run: () => openUrlExtractModal() },
   ];
   const navActions = [
     { kind: 'action', title: '前往首页（现在就听）', sub: '页面跳转 · home', run: () => navigate('home') },
@@ -5953,6 +5960,7 @@ async function renderSearch(q, opts = {}) {
           <button class="search-facet-pill" id="browseRecentBtn" type="button">${icon('clock', 13)} 最近常听</button>
           <button class="search-facet-pill" id="browseArtistsBtn" type="button">${icon('artist', 13)} 全部艺人 (${data.totals?.artists || 0})</button>
           <button class="search-facet-pill" id="browseAlbumsBtn" type="button">${icon('album', 13)} 全部专辑 (${data.totals?.albums || 0})</button>
+          <button class="search-facet-pill" id="browseUrlExtractBtn" type="button">${icon('download', 13)} 从链接提取音频</button>
         </div>
       </div>
       ${browseGridHtml}
@@ -5967,6 +5975,7 @@ async function renderSearch(q, opts = {}) {
     $('browseRecentBtn')?.addEventListener('click', () => navigate('smart-playlist', { id: 'smart-frequent' }));
     $('browseArtistsBtn')?.addEventListener('click', () => navigate('artists'));
     $('browseAlbumsBtn')?.addEventListener('click', () => navigate('albums'));
+    $('browseUrlExtractBtn')?.addEventListener('click', () => openUrlExtractModal());
     resultsHost.querySelectorAll('[data-browse-genre]').forEach((tile) => {
       tile.addEventListener('click', () => {
         state.searchFacet = { genre: tile.dataset.browseGenre, lossless: false };
@@ -8653,6 +8662,221 @@ function closeModal() {
   restoreFocus();
 }
 
+function formatExtractSourceBadge(info = {}) {
+  const rawCodec = String(info.audioCodec || info.audioExt || '').trim().toLowerCase();
+  let codecLabel = '';
+  if (rawCodec.includes('flac')) codecLabel = 'FLAC';
+  else if (rawCodec.includes('alac')) codecLabel = 'ALAC';
+  else if (rawCodec.includes('wav') || rawCodec.includes('pcm')) codecLabel = 'WAV';
+  else if (rawCodec.includes('aac') || rawCodec.includes('mp4a')) codecLabel = 'AAC';
+  else if (rawCodec.includes('opus')) codecLabel = 'Opus';
+  else if (rawCodec.includes('mp3')) codecLabel = 'MP3';
+  else if (rawCodec.includes('vorbis') || rawCodec.includes('ogg')) codecLabel = 'Vorbis';
+  else if (rawCodec) codecLabel = rawCodec.toUpperCase();
+
+  const rawRate = Number(info.audioBitrate) || 0;
+  const kbps = rawRate > 10000 ? Math.round(rawRate / 1000) : Math.round(rawRate);
+
+  if (info.isLossless) {
+    return `原音轨：${codecLabel || '无损'} · 无损`;
+  }
+  if (codecLabel && kbps > 0) {
+    return `原音轨：${codecLabel} · ${kbps} kbps`;
+  }
+  if (codecLabel) {
+    return `原音轨：${codecLabel}`;
+  }
+  if (kbps > 0) {
+    return `原音轨：${kbps} kbps`;
+  }
+  return '原音轨：自动最佳';
+}
+
+function openUrlExtractModal(initialUrl = '') {
+  const qualityOptions = [
+    { id: 'best', name: '原轨最佳', tag: '推荐', spec: '无损重封装 / 256k M4A' },
+    { id: 'mp3-320', name: '通用 MP3', tag: '320 kbps', spec: '全设备兼容' },
+    { id: 'm4a-128', name: '省流轻便', tag: '128k M4A', spec: '适合长音频' },
+  ];
+  let selectedQuality = 'best';
+  let probed = null;
+  let probing = false;
+
+  openModal(`
+    <h3 style="margin:0 0 8px">从链接提取音频</h3>
+    <p class="panel-desc" style="margin:0 0 14px">支持 B站、YouTube、SoundCloud 等公开视频或音频链接，解析后自动提取最佳音轨并写入媒体库。</p>
+    <div class="extract-url-row">
+      <input id="extractUrlInput" type="url" value="${escapeHtml(initialUrl)}" placeholder="粘贴 B站 / YouTube / SoundCloud 等视频或音频链接" autocomplete="off" />
+      <button type="button" class="btn btn-primary" id="extractProbeBtn">解析预览</button>
+    </div>
+    <div id="extractErrorBox" class="extract-error-box hidden" role="alert"></div>
+    <div id="extractResultHost"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" id="extractCancelBtn">取消</button>
+      <button type="button" class="btn btn-primary hidden" id="extractDownloadBtn">加入下载队列</button>
+    </div>
+  `);
+
+  const urlInput = $('extractUrlInput');
+  const probeBtn = $('extractProbeBtn');
+  const errorBox = $('extractErrorBox');
+  const resultHost = $('extractResultHost');
+  const cancelBtn = $('extractCancelBtn');
+  const downloadBtn = $('extractDownloadBtn');
+
+  const showError = (msg) => {
+    if (!errorBox) return;
+    if (!msg) {
+      errorBox.textContent = '';
+      errorBox.classList.add('hidden');
+      return;
+    }
+    errorBox.textContent = msg;
+    errorBox.classList.remove('hidden');
+  };
+
+  const renderProbedResult = (info) => {
+    if (!resultHost) return;
+    const pillParts = [
+      info.sourceSite || '外部链接',
+      Number(info.duration) > 0 ? formatTime(Number(info.duration)) : '',
+      formatExtractSourceBadge(info),
+    ].filter(Boolean);
+    const thumbSrc = info.thumbnail || COVER_FALLBACK_URI;
+    resultHost.innerHTML = `
+      <div class="extract-preview-card">
+        <img class="extract-preview-thumb" src="${escapeHtml(thumbSrc)}" alt="" referrerpolicy="no-referrer" />
+        <div class="extract-preview-meta" style="min-width:0;flex:1">
+          <div class="extract-preview-title" style="font-weight:600;margin-bottom:6px;overflow-wrap:anywhere">${escapeHtml(info.title || '未命名音频')}</div>
+          <div class="extract-source-pill">${escapeHtml(pillParts.join(' · '))}</div>
+        </div>
+      </div>
+      <div class="form-grid" style="margin-top:14px">
+        <div class="field" style="grid-column:1 / -1">
+          <label for="extractTitleInput">歌曲名</label>
+          <input id="extractTitleInput" value="${escapeHtml(info.title || '')}" placeholder="输入歌曲名" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="extractArtistInput">艺人</label>
+          <input id="extractArtistInput" value="${escapeHtml(info.artist || '')}" placeholder="输入艺人名称" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="extractAlbumInput">专辑</label>
+          <input id="extractAlbumInput" value="${escapeHtml(info.album || '')}" placeholder="可选，留空自动归档" autocomplete="off" />
+        </div>
+      </div>
+      <div style="margin-top:14px">
+        <label style="display:block;font-size:12px;color:var(--text-secondary);margin-bottom:8px">输出音质</label>
+        <div class="extract-quality-grid" role="radiogroup" aria-label="音频提取输出音质">
+          ${qualityOptions
+            .map(
+              (opt) => `
+            <button type="button" class="quality-opt-card ${opt.id === selectedQuality ? 'active' : ''}" data-extract-quality="${escapeHtml(opt.id)}" aria-pressed="${opt.id === selectedQuality ? 'true' : 'false'}">
+              <div class="quality-opt-top"><strong>${escapeHtml(opt.name)}</strong><span>${escapeHtml(opt.tag)}</span></div>
+              <div class="quality-opt-spec">${escapeHtml(opt.spec)}</div>
+            </button>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+
+    resultHost.querySelectorAll('[data-extract-quality]').forEach((card) => {
+      card.addEventListener('click', () => {
+        selectedQuality = card.dataset.extractQuality || 'best';
+        resultHost.querySelectorAll('[data-extract-quality]').forEach((btn) => {
+          const active = btn.dataset.extractQuality === selectedQuality;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', String(active));
+        });
+      });
+    });
+  };
+
+  const runProbe = async () => {
+    if (probing) return;
+    const rawUrl = String(urlInput?.value || '').trim();
+    if (!rawUrl) {
+      showError('请先粘贴视频或音频链接');
+      urlInput?.focus();
+      return;
+    }
+    probing = true;
+    probed = null;
+    showError('');
+    if (probeBtn) {
+      probeBtn.disabled = true;
+      probeBtn.textContent = '解析中…';
+    }
+    downloadBtn?.classList.add('hidden');
+    if (resultHost) {
+      resultHost.innerHTML = `<div class="extract-loading-hint">正在解析链接与音轨信息，请稍候…</div>`;
+    }
+    try {
+      const res = await api.extractProbe(rawUrl);
+      probed = { ...(res || {}), url: res?.url || rawUrl };
+      renderProbedResult(probed);
+      downloadBtn?.classList.remove('hidden');
+    } catch (err) {
+      if (resultHost) resultHost.innerHTML = '';
+      showError(err?.message || '链接解析失败，请确认链接可公开访问后重试');
+    } finally {
+      probing = false;
+      if (probeBtn) {
+        probeBtn.disabled = false;
+        probeBtn.textContent = '解析预览';
+      }
+    }
+  };
+
+  cancelBtn?.addEventListener('click', closeModal);
+  probeBtn?.addEventListener('click', runProbe);
+  urlInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runProbe();
+    }
+  });
+
+  downloadBtn?.addEventListener('click', async () => {
+    if (!probed) return;
+    const targetUrl = String(probed.url || urlInput?.value || '').trim();
+    const title = String($('extractTitleInput')?.value || probed.title || '').trim();
+    const artist = String($('extractArtistInput')?.value || probed.artist || '').trim();
+    const album = String($('extractAlbumInput')?.value || probed.album || '').trim();
+    if (!targetUrl) {
+      showError('链接无效，请重新解析');
+      return;
+    }
+    showError('');
+    downloadBtn.disabled = true;
+    downloadBtn.textContent = '提交中…';
+    const dest = getDownloadDestination();
+    try {
+      await api.extractDownload({
+        url: targetUrl,
+        title,
+        artist,
+        album,
+        duration: Number(probed.duration) || 0,
+        thumbnail: probed.thumbnail || '',
+        qualityMode: selectedQuality,
+        targetSourceId: dest.sourceId || '',
+        subDir: dest.subDir || '',
+        organizeByArtistAlbum: dest.organizeByArtistAlbum !== false,
+        saveLyrics: dest.saveLyrics !== false,
+      });
+      closeModal();
+      showToast(`已加入下载队列：${title || '音频提取任务'}`, 'success');
+      startDownloadPolling();
+    } catch (err) {
+      showError(err?.message || '加入下载队列失败');
+      downloadBtn.disabled = false;
+      downloadBtn.textContent = '加入下载队列';
+    }
+  });
+}
+
 function openConfirmModal({ title, message, confirmText = '确认', danger = false, onConfirm }) {
   openModal(`
     <h3 style="margin:0 0 10px">${escapeHtml(title)}</h3>
@@ -9227,7 +9451,6 @@ function bindEvents() {
     const onSearch = state.view === 'search';
     navigate('search', { q: trimmed }, { replaceState: onSearch, silent: onSearch });
   };
-  let searchTimer;
   const bindSearchInput = (inputEl) => {
     if (!inputEl) return;
     inputEl.addEventListener('compositionstart', () => { state.searchComposing = true; });
@@ -9236,21 +9459,18 @@ function bindEvents() {
       const val = e.target.value;
       if (e.target !== els.globalSearch && els.globalSearch) els.globalSearch.value = val;
       if (e.target !== els.mobileSearchInput && els.mobileSearchInput) els.mobileSearchInput.value = val;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => handleSearch(val), 180);
+      if (state.view === 'search') state.search = String(val || '').trim();
     });
     inputEl.addEventListener('input', (e) => {
       if (state.searchComposing) return;
       const val = e.target.value;
       if (e.target !== els.globalSearch && els.globalSearch) els.globalSearch.value = val;
       if (e.target !== els.mobileSearchInput && els.mobileSearchInput) els.mobileSearchInput.value = val;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => handleSearch(val), 260);
+      if (state.view === 'search') state.search = String(val || '').trim();
     });
     inputEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !state.searchComposing) {
         e.preventDefault();
-        clearTimeout(searchTimer);
         handleSearch(inputEl.value, { commitHistory: true });
       }
     });
