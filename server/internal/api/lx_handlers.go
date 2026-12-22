@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,8 +208,8 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 
 	extCfg := s.getExtSourcesConfig()
 	wantLX := source != "bili" && source != "ytm"
-	wantBili := extCfg.BilibiliEnabled && extCfg.BilibiliSearch && (source == "" || source == "all" || source == "bili")
-	wantYTM := extCfg.YTMEnabled && extCfg.YTMSearch && (source == "" || source == "all" || source == "ytm")
+	wantBili := extCfg.BilibiliEnabled && (source == "bili" || (extCfg.BilibiliSearch && (source == "" || source == "all")))
+	wantYTM := extCfg.YTMEnabled && (source == "ytm" || (extCfg.YTMSearch && (source == "" || source == "all")))
 
 	extLimit := limit
 	if extLimit <= 0 || extLimit > 10 {
@@ -271,11 +272,153 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 	if results == nil {
 		results = []lxsource.SearchResult{}
 	}
+	if q != "" && len(results) > 1 {
+		rankUnifiedSearchResults(results, q)
+	}
 	resp := map[string]any{"results": results, "total": total}
 	if len(errs) > 0 {
 		resp["errors"] = errs
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+var searchVariantNoiseTerms = []string{
+	"dj", "remix", "伴奏", "翻唱", "cover", "铃声", "卡拉ok", "karaoke", "夜店", "慢摇", "加速版", "降调",
+}
+
+func unifiedSearchQualityTieBreaker(qualitys []string) float64 {
+	best := 0.0
+	for _, q := range qualitys {
+		ql := strings.ToLower(strings.TrimSpace(q))
+		switch ql {
+		case "flac24bit", "hires", "master":
+			if best < 4.0 {
+				best = 4.0
+			}
+		case "flac":
+			if best < 3.0 {
+				best = 3.0
+			}
+		case "320k":
+			if best < 1.5 {
+				best = 1.5
+			}
+		case "128k":
+			if best < 0.5 {
+				best = 0.5
+			}
+		}
+	}
+	return best
+}
+
+func tokenCoverageRatio(queryTokens, targetTokens map[string]struct{}) float64 {
+	if len(queryTokens) == 0 || len(targetTokens) == 0 {
+		return 0
+	}
+	hit := 0
+	for tok := range queryTokens {
+		if _, ok := targetTokens[tok]; ok {
+			hit++
+		}
+	}
+	return float64(hit) / float64(len(queryTokens))
+}
+
+// scoreUnifiedSearchResult scores a combined search hit (LX, Bilibili, YouTube Music)
+// by query relevance (exact/normalized title + artist token match primary) with a small
+// lossless quality tie-breaker so exact Bili/YTM matches rank alongside exact LX matches.
+func scoreUnifiedSearchResult(item lxsource.SearchResult, query string) float64 {
+	nq := lxNormalize(query)
+	if nq == "" {
+		return 0
+	}
+	nt := lxNormalize(item.Name)
+	ns := lxNormalize(item.Singer)
+	coreTitle := lxNormalize(splitTitleAndIntent(item.Name).CoreTitle)
+	combined := strings.TrimSpace(nt + " " + ns)
+
+	qTokens := lxTokens(nq)
+	titleTokens := lxTokens(nt)
+	artistTokens := lxTokens(ns)
+	combinedTokens := lxTokens(combined)
+
+	covCombined := tokenCoverageRatio(qTokens, combinedTokens)
+	covTitle := tokenCoverageRatio(qTokens, titleTokens)
+	covArtist := tokenCoverageRatio(qTokens, artistTokens)
+
+	titleSim := lxTextSim(nq, nt)
+	if coreTitle != "" {
+		if coreSim := lxTextSim(nq, coreTitle) * 0.96; coreSim > titleSim {
+			titleSim = coreSim
+		}
+	}
+
+	relevance := covCombined*52.0 + covTitle*22.0 + covArtist*8.0 + titleSim*18.0
+
+	// Exact normalized matches receive primary top-tier scores.
+	switch {
+	case nt != "" && ns != "" && (nt+" "+ns == nq || ns+" "+nt == nq):
+		if relevance < 100.0 {
+			relevance = 100.0
+		}
+	case nt != "" && ns != "" && strings.Contains(nq, nt) && strings.Contains(nq, ns):
+		if relevance < 96.0 {
+			relevance = 96.0
+		}
+	case nt != "" && nt == nq:
+		if relevance < 95.0 {
+			relevance = 95.0
+		}
+	case coreTitle != "" && coreTitle == nq:
+		if relevance < 89.0 {
+			relevance = 89.0
+		}
+	case nt != "" && strings.Contains(nt, nq):
+		ratio := float64(len([]rune(nq))) / float64(len([]rune(nt)))
+		cand := 74.0 + 18.0*ratio
+		if cand > relevance {
+			relevance = cand
+		}
+	case coreTitle != "" && strings.Contains(coreTitle, nq):
+		ratio := float64(len([]rune(nq))) / float64(len([]rune(coreTitle)))
+		cand := 72.0 + 16.0*ratio
+		if cand > relevance {
+			relevance = cand
+		}
+	}
+
+	// Penalize remix/cover/instrumental noise unless explicitly requested in the query.
+	rawLowerTitle := strings.ToLower(item.Name)
+	rawLowerQuery := strings.ToLower(query)
+	for _, term := range searchVariantNoiseTerms {
+		if strings.Contains(rawLowerTitle, term) && !strings.Contains(rawLowerQuery, term) {
+			relevance -= 12.0
+			break
+		}
+	}
+
+	return relevance + unifiedSearchQualityTieBreaker(item.Qualitys)
+}
+
+func rankUnifiedSearchResults(results []lxsource.SearchResult, query string) {
+	if len(results) <= 1 || strings.TrimSpace(query) == "" {
+		return
+	}
+	type scoredItem struct {
+		item  lxsource.SearchResult
+		score float64
+	}
+	scored := make([]scoredItem, len(results))
+	for i, r := range results {
+		scored[i] = scoredItem{item: r, score: scoreUnifiedSearchResult(r, query)}
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	for i, s := range scored {
+		results[i] = s.item
+	}
 }
 
 func (s *Server) handleLXResolve(w http.ResponseWriter, r *http.Request) {

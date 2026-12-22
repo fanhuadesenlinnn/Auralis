@@ -249,17 +249,18 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       lxStatusCache = { data: st, ts: Date.now() };
     }
   } catch { return; }
-  if (!st || !st.enabled) return;
   if (isStale && isStale()) return;
   const searchable = [];
-  for (const sc of (st.scripts || [])) {
-    if (!sc.enabled) continue;
-    for (const so of (sc.sources || [])) {
-      const acts = so.actions || [];
-      if (acts.includes('musicUrl') || acts.includes('search')) searchable.push({ sc, so });
+  if (st?.enabled) {
+    for (const sc of (st.scripts || [])) {
+      if (!sc.enabled) continue;
+      for (const so of (sc.sources || [])) {
+        const acts = so.actions || [];
+        if (acts.includes('musicUrl') || acts.includes('search')) searchable.push({ sc, so });
+      }
     }
   }
-  if (!searchable.length) return;
+  const hasLxSources = searchable.length > 0;
   const container = opts.mountEl || document.getElementById('viewContainer');
   if (!container) return;
   document.getElementById('lxResultsSection')?.remove();
@@ -270,13 +271,17 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   for (const { so } of searchable) {
     if ((so.actions || []).includes('musicUrl') && so.key) coveredPlatforms.add(so.key);
   }
-  const SOURCE_LABEL = { kw: '酷我音乐', kg: '酷狗音乐', tx: 'QQ音乐', wy: '网易云音乐', mg: '咪咕音乐' };
+  const SOURCE_LABEL = { kw: '酷我音乐', kg: '酷狗音乐', tx: 'QQ音乐', wy: '网易云音乐', mg: '咪咕音乐', bili: 'Bilibili', ytm: 'YouTube Music' };
+  const isBuiltinExtHit = (hit) => hit && (hit.source === 'bili' || hit.source === 'ytm' || String(hit.token || '').startsWith('bili:') || String(hit.token || '').startsWith('ytm:'));
   const coveredText = [...coveredPlatforms].map((k) => SOURCE_LABEL[k] || k).join(' / ');
   const subHint = coveredText
     ? `当前启用源支持解析：${esc(coveredText)} · 跟随全局统一音质偏好`
-    : '当前没有启用支持播放的 LX 源，请在「媒体库与设置」中启用或导入音源';
-  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源 · LX</h2><span class="lx-results-sub">${subHint}</span></div><button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button></div><div class="lx-results-body"><div class="lx-loading">正在查询 LX 在线音源…</div></div>`;
-  container.appendChild(sec);
+    : (hasLxSources
+      ? '当前没有启用支持播放的 LX 源，请在「媒体库与设置」中启用或导入音源'
+      : '内置在线音源 · 跟随全局统一音质偏好');
+  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源</h2><span class="lx-results-sub">${subHint}</span></div><button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button></div><div class="lx-results-body"><div class="lx-loading">正在查询在线音源…</div></div>`;
+  const ensureSection = () => { if (!sec.isConnected) container.appendChild(sec); };
+  if (hasLxSources) ensureSection();
   const body = sec.querySelector('.lx-results-body');
   const quals = [...new Set(searchable.flatMap((x) => x.so.qualitys || []))];
   quals.sort((a, b) => { const ia = LX_QUALITY_ORDER.indexOf(a), ib = LX_QUALITY_ORDER.indexOf(b); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib); });
@@ -301,6 +306,12 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       res = await api.lxSearch(q, { limit: 30, page: 1 }, opts.signal);
     } catch (err) {
       if (err?.name === 'AbortError') return;
+      if (!hasLxSources) {
+        sec.remove();
+        opts.onLoaded?.(0);
+        return;
+      }
+      ensureSection();
       body.innerHTML = `<div class="lx-empty">LX 源接口反馈搜索失败：${esc(err.message)}</div>`;
       opts.onLoaded?.(0);
       return;
@@ -315,12 +326,38 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   let activeSource = 'all', activeAlbum = '*';
   opts.onLoaded?.(allRows.length);
   if (!allRows.length) {
+    if (!hasLxSources) {
+      sec.remove();
+      return;
+    }
+    ensureSection();
     body.innerHTML = `<div class="lx-empty">${res.errors && res.errors.length ? `LX 源接口反馈无可用结果 · ${esc(res.errors[0]).slice(0, 180)}` : '未找到 LX 在线结果'}</div>`;
     return;
   }
-  const counts = {}; allRows.forEach((h) => { counts[h.source] = (counts[h.source] || 0) + 1; });
-  const sourceTabs = [['all', '全部'], ...Object.keys(SOURCE_LABEL).map((k) => [k, SOURCE_LABEL[k]])]
-    .map(([id, label]) => `<button type="button" class="lx-source-tab ${id === 'all' ? 'active' : ''}" data-lx-source="${id}">${esc(label)}${id !== 'all' && counts[id] ? ` <span>${counts[id]}</span>` : ''}</button>`).join('');
+  ensureSection();
+  const counts = {};
+  const sourceNames = {};
+  allRows.forEach((h) => {
+    if (!h?.source) return;
+    counts[h.source] = (counts[h.source] || 0) + 1;
+    if (!sourceNames[h.source] && h.sourceName) sourceNames[h.source] = h.sourceName;
+  });
+  const tabEntries = [['all', '全部']];
+  const seenTabKeys = new Set(['all']);
+  for (const k of Object.keys(SOURCE_LABEL)) {
+    if (coveredPlatforms.has(k) || counts[k] > 0) {
+      tabEntries.push([k, SOURCE_LABEL[k]]);
+      seenTabKeys.add(k);
+    }
+  }
+  for (const k of Object.keys(counts)) {
+    if (!seenTabKeys.has(k)) {
+      tabEntries.push([k, SOURCE_LABEL[k] || sourceNames[k] || k]);
+      seenTabKeys.add(k);
+    }
+  }
+  const sourceTabs = tabEntries
+    .map(([id, label]) => `<button type="button" class="lx-source-tab ${id === 'all' ? 'active' : ''}" data-lx-source="${esc(id)}">${esc(label)}${id !== 'all' && counts[id] ? ` <span>${counts[id]}</span>` : ''}</button>`).join('');
   body.innerHTML = `<div class="lx-source-tabs" role="tablist" aria-label="LX 搜索来源">${sourceTabs}</div>
     <div class="lx-album-strip"></div>
     <div class="lx-batch-bar hidden" id="lxBatchBar">
@@ -523,7 +560,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   });
 
   async function resolveHit(hit, button, quality) {
-    if (!coveredPlatforms.has(hit.source)) {
+    if (!isBuiltinExtHit(hit) && !coveredPlatforms.has(hit.source)) {
       const name = SOURCE_LABEL[hit.source] || hit.sourceName || hit.source;
       opts.toast?.(`LX 源接口不可用：当前没有启用的 LX 源支持「${name}」，请先在「媒体库与设置」中启用或导入对应音源`, 'info');
       return null;

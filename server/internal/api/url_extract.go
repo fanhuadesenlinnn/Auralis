@@ -39,6 +39,7 @@ const (
 	extractQualityBest       = "best"
 	extractQualityMP3320     = "mp3-320"
 	extractQualityM4A128     = "m4a-128"
+	ytdlpDownloadFormat      = "bestaudio/best[height<=480]/best"
 )
 
 var (
@@ -50,11 +51,33 @@ var (
 	extractLookupIP = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		return net.DefaultResolver.LookupIPAddr(ctx, host)
 	}
+	ytdlpExecCmd        = runCmdWithPgid
+	ytdlpLookPath       = exec.LookPath
 	ytdlpProbeRunner    = runYtdlpProbe
 	ytdlpDownloadRunner = runYtdlpDownload
 	ffmpegPostRunner    = runFFmpegPostProcess
 
 	extractDisallowedCIDRs []*net.IPNet
+
+	cnDirectExtractDomains = []string{
+		"bilibili.com",
+		"b23.tv",
+		"douyin.com",
+		"iesdouyin.com",
+		"weibo.com",
+		"xiaoyuzhoufm.com",
+		"ximalaya.com",
+		"163.com",
+		"qq.com",
+		"acfun.cn",
+		"youku.com",
+		"iqiyi.com",
+		"kugou.com",
+		"kuwo.cn",
+		"migu.cn",
+		"xiaohongshu.com",
+		"xhslink.com",
+	}
 )
 
 func init() {
@@ -385,6 +408,28 @@ func selectBestAudioFormat(info ytdlpJSONInfo) (codec string, bitrate int, ext s
 				found = true
 			}
 		}
+		if found {
+			return best, true
+		}
+		// Fallback for muxed streams (e.g. Douyin, Weibo, X/Twitter, Xiaohongshu)
+		// where yt-dlp leaves acodec empty instead of populating it.
+		for _, f := range list {
+			ac := strings.ToLower(strings.TrimSpace(f.ACodec))
+			vc := strings.ToLower(strings.TrimSpace(f.VCodec))
+			extLower := strings.ToLower(strings.TrimSpace(f.Ext))
+			if ac == "none" || vc == "images" || extLower == "mhtml" || extLower == "jpg" || extLower == "webp" || extLower == "png" {
+				continue
+			}
+			br := f.ABR
+			if br <= 0 {
+				br = f.TBR
+			}
+			if !found || br > bestScore {
+				best = f
+				bestScore = br
+				found = true
+			}
+		}
 		return best, found
 	}
 
@@ -482,8 +527,116 @@ func parseYtdlpProbeJSON(rawURL string, rawJSON []byte) (extractProbeResult, err
 	}, nil
 }
 
+// shouldBypassProxyForURL reports whether rawURL belongs to a common CN media domain
+// that should attempt direct connection first before falling back to an outbound proxy.
+func shouldBypassProxyForURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return false
+	}
+	for _, domain := range cnDirectExtractDomains {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeValidProxy(proxyURL string) string {
+	p := strings.TrimSpace(proxyURL)
+	if p == "" {
+		return ""
+	}
+	if _, err := validateProxyURL(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+func isYtdlpRetryableNetworkError(stderr string, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	low := strings.ToLower(stderr)
+	if err != nil {
+		low += " " + strings.ToLower(err.Error())
+	}
+	for _, kw := range []string{
+		"403", "forbidden", "timed out", "timeout", "connection",
+		"reset by peer", "proxy", "unable to download webpage",
+		"eof", "tls", "ssl", "network", "temporary failure",
+		"name resolution", "refused", "unreachable", "http error 429",
+		"http error 500", "http error 502", "http error 503", "http error 504",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// translateYtdlpError maps common yt-dlp stderr failures into concise Chinese user messages.
+func translateYtdlpError(stderr string, fallbackErr error) string {
+	low := strings.ToLower(strings.TrimSpace(stderr))
+	switch {
+	case strings.Contains(low, "unsupported url"):
+		return "暂不支持该链接格式或目标站点，请检查链接是否正确"
+	case strings.Contains(low, "private video") || strings.Contains(low, "video unavailable") ||
+		strings.Contains(low, "this video is unavailable") || strings.Contains(low, "members-only"):
+		return "该视频为私密内容、仅限会员或已被删除，无法提取"
+	case strings.Contains(low, "geo") || strings.Contains(low, "not available in your country") ||
+		strings.Contains(low, "blocked it in your country"):
+		return "该内容受地区版权限制（Geo-block），请尝试切换代理节点后重试"
+	case strings.Contains(low, "requested format is not available"):
+		return "未能找到可用的音视频流格式，该链接可能受平台限制"
+	case strings.Contains(low, "sign in") || strings.Contains(low, "login") || strings.Contains(low, "cookies") ||
+		strings.Contains(low, "confirm you're not a bot") || strings.Contains(low, "confirm you’re not a bot"):
+		return "目标平台要求登录或人机验证（需 Cookie），当前暂无法直接提取"
+	}
+
+	errDetail := strings.TrimSpace(stderr)
+	if len(errDetail) > 300 {
+		errDetail = errDetail[:300]
+	}
+	if errDetail != "" {
+		return errDetail
+	}
+	if fallbackErr != nil {
+		return fallbackErr.Error()
+	}
+	return "未知错误"
+}
+
+func buildYtdlpProbeArgs(rawURL, proxyURL string) []string {
+	args := []string{"--dump-single-json", "--no-playlist", "--no-warnings"}
+	if proxyURL != "" {
+		args = append(args, "--proxy", proxyURL)
+	}
+	args = append(args, rawURL)
+	return args
+}
+
+func buildYtdlpDownloadArgs(rawURL, outTpl, proxyURL string) []string {
+	args := []string{
+		"-f", ytdlpDownloadFormat,
+		"--no-playlist",
+		"--max-filesize", "150M",
+		"--no-warnings",
+		"-o", outTpl,
+	}
+	if proxyURL != "" {
+		args = append(args, "--proxy", proxyURL)
+	}
+	args = append(args, rawURL)
+	return args
+}
+
 func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error) {
-	ytdlpPath, err := exec.LookPath("yt-dlp")
+	ytdlpPath, err := ytdlpLookPath("yt-dlp")
 	if err != nil {
 		return nil, errors.New("yt-dlp 未安装或不在 PATH 中，无法解析外部链接")
 	}
@@ -493,30 +646,36 @@ func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error)
 	}
 	defer release()
 
-	args := []string{"--dump-single-json", "--no-playlist", "--no-warnings"}
-	proxyURL = strings.TrimSpace(proxyURL)
-	if proxyURL != "" {
-		if _, pErr := validateProxyURL(proxyURL); pErr == nil {
-			args = append(args, "--proxy", proxyURL)
+	validProxy := normalizeValidProxy(proxyURL)
+	firstProxy := validProxy
+	if shouldBypassProxyForURL(rawURL) {
+		firstProxy = ""
+	}
+
+	execOnce := func(p string) ([]byte, []byte, error) {
+		cmdCtx, cancel := context.WithTimeout(ctx, extractProbeTimeout)
+		defer cancel()
+		return ytdlpExecCmd(cmdCtx, ytdlpPath, buildYtdlpProbeArgs(rawURL, p)...)
+	}
+
+	stdout, stderr, err := execOnce(firstProxy)
+	if err != nil && validProxy != "" && ctx.Err() == nil && isYtdlpRetryableNetworkError(string(stderr), err) {
+		altProxy := validProxy
+		if firstProxy != "" {
+			altProxy = ""
+		}
+		if retryOut, retryStderr, retryErr := execOnce(altProxy); retryErr == nil {
+			stdout, stderr, err = retryOut, retryStderr, nil
+		} else {
+			stdout, stderr, err = retryOut, retryStderr, retryErr
 		}
 	}
-	args = append(args, rawURL)
 
-	cmdCtx, cancel := context.WithTimeout(ctx, extractProbeTimeout)
-	defer cancel()
-	stdout, stderr, err := runCmdWithPgid(cmdCtx, ytdlpPath, args...)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errors.New("yt-dlp 解析超时（超过 25 秒），请稍后重试或检查代理配置")
 		}
-		errDetail := strings.TrimSpace(string(stderr))
-		if len(errDetail) > 300 {
-			errDetail = errDetail[:300]
-		}
-		if errDetail != "" {
-			return nil, fmt.Errorf("yt-dlp 解析失败: %s", errDetail)
-		}
-		return nil, fmt.Errorf("yt-dlp 解析失败: %w", err)
+		return nil, fmt.Errorf("yt-dlp 解析失败: %s", translateYtdlpError(string(stderr), err))
 	}
 	if len(bytes.TrimSpace(stdout)) == 0 {
 		return nil, errors.New("yt-dlp 未返回有效元数据")
@@ -524,8 +683,20 @@ func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error)
 	return stdout, nil
 }
 
+func cleanupPartialRawFiles(tmpDir string) {
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasPrefix(ent.Name(), "raw.") {
+			_ = os.Remove(filepath.Join(tmpDir, ent.Name()))
+		}
+	}
+}
+
 func runYtdlpDownload(ctx context.Context, rawURL, tmpDir, proxyURL string) (string, error) {
-	ytdlpPath, err := exec.LookPath("yt-dlp")
+	ytdlpPath, err := ytdlpLookPath("yt-dlp")
 	if err != nil {
 		return "", errors.New("yt-dlp 未安装或不在 PATH 中，无法下载音频")
 	}
@@ -536,36 +707,38 @@ func runYtdlpDownload(ctx context.Context, rawURL, tmpDir, proxyURL string) (str
 	defer release()
 
 	outTpl := filepath.Join(tmpDir, "raw.%(ext)s")
-	args := []string{
-		"-f", "bestaudio",
-		"--no-playlist",
-		"--max-filesize", "150M",
-		"--no-warnings",
-		"-o", outTpl,
+	validProxy := normalizeValidProxy(proxyURL)
+	firstProxy := validProxy
+	if shouldBypassProxyForURL(rawURL) {
+		firstProxy = ""
 	}
-	proxyURL = strings.TrimSpace(proxyURL)
-	if proxyURL != "" {
-		if _, pErr := validateProxyURL(proxyURL); pErr == nil {
-			args = append(args, "--proxy", proxyURL)
+
+	execOnce := func(p string) ([]byte, error) {
+		cmdCtx, cancel := context.WithTimeout(ctx, extractDownloadTimeout)
+		defer cancel()
+		_, stderr, runErr := ytdlpExecCmd(cmdCtx, ytdlpPath, buildYtdlpDownloadArgs(rawURL, outTpl, p)...)
+		return stderr, runErr
+	}
+
+	stderr, err := execOnce(firstProxy)
+	if err != nil && validProxy != "" && ctx.Err() == nil && isYtdlpRetryableNetworkError(string(stderr), err) {
+		cleanupPartialRawFiles(tmpDir)
+		altProxy := validProxy
+		if firstProxy != "" {
+			altProxy = ""
+		}
+		if retryStderr, retryErr := execOnce(altProxy); retryErr == nil {
+			stderr, err = retryStderr, nil
+		} else {
+			stderr, err = retryStderr, retryErr
 		}
 	}
-	args = append(args, rawURL)
 
-	cmdCtx, cancel := context.WithTimeout(ctx, extractDownloadTimeout)
-	defer cancel()
-	_, stderr, err := runCmdWithPgid(cmdCtx, ytdlpPath, args...)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return "", errors.New("yt-dlp 下载超时（超过 4 分钟）")
 		}
-		errDetail := strings.TrimSpace(string(stderr))
-		if len(errDetail) > 300 {
-			errDetail = errDetail[:300]
-		}
-		if errDetail != "" {
-			return "", fmt.Errorf("yt-dlp 下载失败: %s", errDetail)
-		}
-		return "", fmt.Errorf("yt-dlp 下载失败: %w", err)
+		return "", fmt.Errorf("yt-dlp 下载失败: %s", translateYtdlpError(string(stderr), err))
 	}
 
 	entries, err := os.ReadDir(tmpDir)

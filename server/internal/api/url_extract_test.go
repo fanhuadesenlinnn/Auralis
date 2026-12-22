@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -209,6 +210,9 @@ func TestBuildExtractFFmpegArgs(t *testing.T) {
 			}
 			if !strings.HasSuffix(outPath, tc.wantExt) {
 				t.Fatalf("outPath %q does not end with %q", outPath, tc.wantExt)
+			}
+			if !slices.Contains(args, "-vn") {
+				t.Errorf("expected -vn to always strip video in %v", args)
 			}
 			for _, want := range tc.wantArgs {
 				if !slices.Contains(args, want) {
@@ -460,5 +464,199 @@ func TestHandleExtractDownloadAndWorkerHTTP(t *testing.T) {
 	jobTmpDir := filepath.Join(extractTmpBaseDir(dataDir), sanitizePathSegment(resp1.Job.ID))
 	if _, err := os.Stat(jobTmpDir); !os.IsNotExist(err) {
 		t.Fatalf("expected temp dir %s to be cleaned up", jobTmpDir)
+	}
+}
+
+func TestShouldBypassProxyForURL(t *testing.T) {
+	cnURLs := []string{
+		"https://www.bilibili.com/video/BV1xx411c7mD",
+		"https://b23.tv/abc123",
+		"https://v.douyin.com/iRNBho6/",
+		"https://www.iesdouyin.com/share/video/123",
+		"https://weibo.com/tv/show/1034:123456",
+		"https://www.xiaoyuzhoufm.com/episode/123",
+		"https://www.ximalaya.com/sound/123",
+		"https://music.163.com/#/song?id=123",
+		"https://y.qq.com/n/ryqq/songDetail/123",
+		"https://www.acfun.cn/v/ac123",
+		"https://v.youku.com/v_show/id_123.html",
+		"https://www.iqiyi.com/v_123.html",
+		"https://www.kugou.com/song/#hash=123",
+		"https://www.kuwo.cn/play_detail/123",
+		"https://music.migu.cn/v3/music/song/123",
+		"https://www.xiaohongshu.com/explore/123",
+		"https://xhslink.com/a/123",
+	}
+	for _, u := range cnURLs {
+		if !shouldBypassProxyForURL(u) {
+			t.Errorf("expected CN URL %q to bypass proxy first", u)
+		}
+	}
+
+	overseasURLs := []string{
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		"https://youtu.be/dQw4w9WgXcQ",
+		"https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+		"https://soundcloud.com/artist/track",
+		"https://vimeo.com/123456",
+		"https://x.com/user/status/123",
+		"https://notbilibili.com/video/123",
+		"not-a-valid-url",
+	}
+	for _, u := range overseasURLs {
+		if shouldBypassProxyForURL(u) {
+			t.Errorf("expected overseas/invalid URL %q NOT to bypass proxy", u)
+		}
+	}
+}
+
+func TestSelectBestAudioFormatMuxedFallback(t *testing.T) {
+	// 1. Muxed formats with explicit acodec/abr when no audio-only format exists
+	muxedExplicit := ytdlpJSONInfo{
+		Formats: []ytdlpFormat{
+			{FormatID: "v1", Ext: "mp4", ACodec: "none", VCodec: "avc1", TBR: 2000},
+			{FormatID: "m1", Ext: "mp4", ACodec: "mp4a.40.2", VCodec: "avc1", ABR: 96, TBR: 500},
+			{FormatID: "m2", Ext: "mp4", ACodec: "mp4a.40.2", VCodec: "avc1", ABR: 128, TBR: 800},
+		},
+	}
+	codec, br, ext, lossless := selectBestAudioFormat(muxedExplicit)
+	if codec != "mp4a.40.2" || br != 128 || ext != "mp4" || lossless {
+		t.Fatalf("unexpected muxed explicit format: codec=%q br=%d ext=%q lossless=%v", codec, br, ext, lossless)
+	}
+
+	// 2. Muxed formats without acodec metadata (e.g. Douyin / Weibo)
+	muxedUnknownCodec := ytdlpJSONInfo{
+		Formats: []ytdlpFormat{
+			{FormatID: "sb0", Ext: "mhtml", ACodec: "none", VCodec: "images"},
+			{FormatID: "mp4-low", Ext: "mp4", ACodec: "", VCodec: "h264", TBR: 320},
+			{FormatID: "mp4-mid", Ext: "mp4", ACodec: "", VCodec: "h264", TBR: 640},
+		},
+	}
+	codec, br, ext, lossless = selectBestAudioFormat(muxedUnknownCodec)
+	if codec != "" || br != 640 || ext != "mp4" || lossless {
+		t.Fatalf("unexpected muxed unknown-acodec fallback: codec=%q br=%d ext=%q lossless=%v", codec, br, ext, lossless)
+	}
+}
+
+func TestTranslateYtdlpError(t *testing.T) {
+	cases := []struct {
+		stderr   string
+		wantPart string
+	}{
+		{"ERROR: Unsupported URL: https://example.com/foo", "暂不支持该链接格式"},
+		{"ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies", "登录或人机验证"},
+		{"ERROR: [youtube] The uploader has not made this video available in your country (geo-restricted)", "地区版权限制"},
+		{"ERROR: [youtube] Private video. Sign in if you've been granted access", "私密内容"},
+		{"ERROR: [youtube] Video unavailable", "私密内容"},
+		{"ERROR: [generic] Requested format is not available. Use --list-formats", "未能找到可用的音视频流格式"},
+	}
+	for _, tc := range cases {
+		got := translateYtdlpError(tc.stderr, errors.New("exit status 1"))
+		if !strings.Contains(got, tc.wantPart) {
+			t.Errorf("translateYtdlpError(%q) = %q, want substring %q", tc.stderr, got, tc.wantPart)
+		}
+	}
+}
+
+func TestYtdlpDownloadFormatAndProxyAutoFallback(t *testing.T) {
+	// Verify download args include bestaudio/best[height<=480]/best
+	dlArgs := buildYtdlpDownloadArgs("https://v.douyin.com/abc/", "/tmp/raw.%(ext)s", "")
+	fIdx := slices.Index(dlArgs, "-f")
+	if fIdx < 0 || fIdx+1 >= len(dlArgs) || dlArgs[fIdx+1] != "bestaudio/best[height<=480]/best" {
+		t.Fatalf("expected -f bestaudio/best[height<=480]/best in %v", dlArgs)
+	}
+
+	origLookPath := ytdlpLookPath
+	origExec := ytdlpExecCmd
+	defer func() {
+		ytdlpLookPath = origLookPath
+		ytdlpExecCmd = origExec
+	}()
+	ytdlpLookPath = func(file string) (string, error) { return "/usr/local/bin/yt-dlp", nil }
+
+	proxy := "http://127.0.0.1:7890"
+
+	// 1. CN URL: tries direct first (no --proxy), falls back to --proxy on 403
+	var probeCalls [][]string
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		probeCalls = append(probeCalls, append([]string(nil), args...))
+		if len(probeCalls) == 1 {
+			return nil, []byte("ERROR: HTTP Error 403: Forbidden"), errors.New("exit status 1")
+		}
+		return []byte(`{"title":"ok"}`), nil, nil
+	}
+	out, err := runYtdlpProbe(context.Background(), "https://www.bilibili.com/video/BV1test", proxy)
+	if err != nil {
+		t.Fatalf("expected CN fallback probe to succeed, got err: %v", err)
+	}
+	if string(out) != `{"title":"ok"}` || len(probeCalls) != 2 {
+		t.Fatalf("expected 2 calls and valid output, calls=%d out=%s", len(probeCalls), string(out))
+	}
+	if slices.Contains(probeCalls[0], "--proxy") {
+		t.Fatalf("expected 1st CN call to be direct (no --proxy), got %v", probeCalls[0])
+	}
+	if !slices.Contains(probeCalls[1], "--proxy") {
+		t.Fatalf("expected 2nd CN fallback call to use --proxy, got %v", probeCalls[1])
+	}
+
+	// 2. Overseas URL: tries --proxy first, falls back to direct on proxy error
+	probeCalls = nil
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		probeCalls = append(probeCalls, append([]string(nil), args...))
+		if len(probeCalls) == 1 {
+			return nil, []byte("ERROR: Unable to download webpage: ProxyError connection refused"), errors.New("exit status 1")
+		}
+		return []byte(`{"title":"yt-ok"}`), nil, nil
+	}
+	out, err = runYtdlpProbe(context.Background(), "https://www.youtube.com/watch?v=abc", proxy)
+	if err != nil || string(out) != `{"title":"yt-ok"}` || len(probeCalls) != 2 {
+		t.Fatalf("expected overseas fallback probe to succeed in 2 calls, err=%v calls=%d", err, len(probeCalls))
+	}
+	if !slices.Contains(probeCalls[0], "--proxy") {
+		t.Fatalf("expected 1st overseas call to use --proxy, got %v", probeCalls[0])
+	}
+	if slices.Contains(probeCalls[1], "--proxy") {
+		t.Fatalf("expected 2nd overseas fallback call to be direct, got %v", probeCalls[1])
+	}
+
+	// 3. Non-network error does NOT retry and returns translated Chinese error
+	probeCalls = nil
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		probeCalls = append(probeCalls, append([]string(nil), args...))
+		return nil, []byte("ERROR: [youtube] Video unavailable"), errors.New("exit status 1")
+	}
+	_, err = runYtdlpProbe(context.Background(), "https://www.youtube.com/watch?v=gone", proxy)
+	if err == nil || !strings.Contains(err.Error(), "私密内容") {
+		t.Fatalf("expected translated Chinese error, got: %v", err)
+	}
+	if len(probeCalls) != 1 {
+		t.Fatalf("expected no retry on non-network error, got %d calls", len(probeCalls))
+	}
+
+	// 4. runYtdlpDownload uses bestaudio/best[height<=480]/best and retries on 403
+	tmpDir := t.TempDir()
+	var dlCalls [][]string
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		dlCalls = append(dlCalls, append([]string(nil), args...))
+		if len(dlCalls) == 1 {
+			return nil, []byte("ERROR: HTTP Error 403: Forbidden"), errors.New("exit status 1")
+		}
+		if wErr := os.WriteFile(filepath.Join(tmpDir, "raw.mp4"), []byte("muxed-mp4-data"), 0o644); wErr != nil {
+			return nil, nil, wErr
+		}
+		return nil, nil, nil
+	}
+	gotPath, err := runYtdlpDownload(context.Background(), "https://v.douyin.com/test/", tmpDir, proxy)
+	if err != nil {
+		t.Fatalf("expected runYtdlpDownload fallback to succeed, got: %v", err)
+	}
+	if filepath.Base(gotPath) != "raw.mp4" || len(dlCalls) != 2 {
+		t.Fatalf("unexpected download result path=%q calls=%d", gotPath, len(dlCalls))
+	}
+	if !slices.Contains(dlCalls[0], ytdlpDownloadFormat) || slices.Contains(dlCalls[0], "--proxy") {
+		t.Fatalf("expected 1st CN download call to be direct with %q, got %v", ytdlpDownloadFormat, dlCalls[0])
+	}
+	if !slices.Contains(dlCalls[1], "--proxy") {
+		t.Fatalf("expected 2nd CN download fallback call to use --proxy, got %v", dlCalls[1])
 	}
 }

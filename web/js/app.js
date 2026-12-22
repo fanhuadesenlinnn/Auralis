@@ -2044,12 +2044,9 @@ function renderDownloadQueuePopover() {
     failed: '失败',
     canceled: '已取消',
   }[s] || s);
-  const summaryBarHtml = summary && Number(summary.total) > 0
-    ? `<div class="dl-pop-summary" style="padding:6px 12px;font-size:12px;color:var(--text-muted, #9aa0a6);border-bottom:1px solid var(--border-subtle, rgba(255,255,255,0.08));line-height:1.45;">
-        总计 ${Number(summary.total) || 0} · 进行中 ${Number(summary.active) || 0} · 排队 ${Number(summary.queued) || 0} · 完成 ${Number(summary.done) || 0}${Number(summary.skipped) ? ` · 跳过 ${Number(summary.skipped)}` : ''}${Number(summary.failed) ? ` · 失败 ${Number(summary.failed)}` : ''}${Number(summary.total) > visibleJobs.length ? ` <span style="opacity:0.8">（仅展示最新 ${visibleJobs.length} 条）</span>` : ''}
-      </div>`
-    : '';
-
+  const doneCount = summary
+    ? (Number(summary.done) || 0)
+    : jobs.filter((j) => j.status === 'done').length;
   const finishedCount = summary
     ? (Number(summary.done) || 0) + (Number(summary.skipped) || 0) + (Number(summary.canceled) || 0)
     : jobs.filter((j) => j.status === 'done' || j.status === 'skipped' || j.status === 'canceled').length;
@@ -2058,18 +2055,27 @@ function renderDownloadQueuePopover() {
     : jobs.filter((j) => j.status === 'failed').length;
   const canClearFinished = isAdminUser() && finishedCount > 0;
   const canManageFailed = isAdminUser() && failedCount > 0;
+  const showToolbar = (summary && Number(summary.total) > 0) || visibleJobs.length > 0;
+  const toolbarHtml = showToolbar
+    ? `<div class="dl-pop-toolbar">
+        <span class="dl-pop-summary">进行中 ${activeCount} · 完成 ${doneCount} · 失败 ${failedCount}</span>
+        ${(canManageFailed || canClearFinished) ? `<div class="dl-pop-toolbar-actions">
+          ${canManageFailed ? `<button type="button" class="dl-pop-text-btn" id="dlRetryFailedBtn" title="重新尝试全部失败任务">重试失败</button><button type="button" class="dl-pop-text-btn is-danger" id="dlClearFailedBtn" title="清理全部失败记录">清理失败</button>` : ''}
+          ${canClearFinished ? `<button type="button" class="dl-pop-text-btn" id="dlClearFinishedBtn" title="清理已完成、已跳过和已取消的历史记录（不影响排队或下载中的任务）">清理已完成</button>` : ''}
+        </div>` : ''}
+      </div>`
+    : '';
+  const refreshSvg = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
 
   pop.innerHTML = `
     <div class="dl-pop-head">
-      <span>后台下载队列${activeCount ? ` (${activeCount} 进行中)` : ''}</span>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <button type="button" class="link-btn" id="dlUrlExtractBtn" style="font-size:12px" title="从 B站 / YouTube / SoundCloud 等链接提取音频">从链接提取</button>
-        ${canManageFailed ? `<button type="button" class="link-btn" id="dlRetryFailedBtn" style="font-size:12px" title="重新尝试全部失败任务">重试失败</button><button type="button" class="link-btn" id="dlClearFailedBtn" style="font-size:12px" title="清理全部失败记录">清理失败</button>` : ''}
-        ${canClearFinished ? `<button type="button" class="link-btn" id="dlClearFinishedBtn" style="font-size:12px" title="清理已完成、已跳过和已取消的历史记录（不影响排队或下载中的任务）">清理已完成</button>` : ''}
-        <button type="button" class="link-btn" id="dlRefreshJobsBtn" style="font-size:12px">刷新</button>
+      <span class="dl-pop-title">下载队列${activeCount ? `<span class="dl-pop-badge">${activeCount}</span>` : ''}</span>
+      <div class="dl-pop-head-actions">
+        <button type="button" class="dl-pop-pill-btn" id="dlUrlExtractBtn" title="从 B站 / YouTube / SoundCloud 等链接提取音频">+ 链接提取</button>
+        <button type="button" class="dl-pop-icon-btn" id="dlRefreshJobsBtn" title="刷新" aria-label="刷新下载队列">${refreshSvg}</button>
       </div>
     </div>
-    ${summaryBarHtml}
+    ${toolbarHtml}
     <div class="dl-pop-list">
       ${visibleJobs.length ? visibleJobs.map((job) => {
         const pct = Math.max(0, Math.min(100, Number(job.progress) || (job.status === 'done' ? 100 : 0)));
@@ -2090,7 +2096,7 @@ function renderDownloadQueuePopover() {
             </div>
             ${isRunning ? `<div class="dl-job-bar"><div class="dl-job-bar-fill" style="width:${pct}%"></div></div>` : ''}
           </div>`;
-      }).join('') : '<div class="source-meta" style="padding:18px 8px;text-align:center">暂无后台下载任务</div>'}
+      }).join('') : '<div class="dl-pop-empty">暂无后台下载任务，可点右上角「+ 链接提取」添加外部音频</div>'}
     </div>
   `;
   $('dlUrlExtractBtn')?.addEventListener('click', () => {

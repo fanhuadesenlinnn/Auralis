@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"openmusic/server/internal/config"
+	"openmusic/server/internal/lxsource"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/store"
 )
@@ -486,4 +487,139 @@ func TestHandleLXSearchAndResolveBilibili(t *testing.T) {
 		t.Fatalf("unexpected resolve result: %+v", resolved)
 	}
 	_ = time.Now()
+}
+
+func TestUnifiedSearchRelevanceRanking(t *testing.T) {
+	// Exact YTM & Bilibili matches must outrank noisy LX lossless rows,
+	// while an exact LX lossless match still wins the small quality tie-breaker.
+	results := []lxsource.SearchResult{
+		{Token: "lx:noisy-dj", Source: "wy", Name: "晴天 (DJ版 Remix)", Singer: "DJ小王", Qualitys: []string{"flac24bit", "flac"}},
+		{Token: "lx:partial", Source: "tx", Name: "晴天雨天都是你", Singer: "网络歌手", Qualitys: []string{"flac"}},
+		{Token: "lx:exact-flac", Source: "wy", Name: "晴天", Singer: "周杰伦", Qualitys: []string{"flac", "320k"}},
+		{Token: "bili:BV1exact", Source: "bili", Name: "晴天", Singer: "周杰伦", Qualitys: []string{"128k"}},
+		{Token: "ytm:exact123", Source: "ytm", Name: "晴天", Singer: "周杰伦", Qualitys: []string{"128k"}},
+	}
+
+	rankUnifiedSearchResults(results, "周杰伦 晴天")
+
+	// Top 3 must be the 3 exact matches (with LX FLAC tie-breaking first), followed by partial, then DJ noise.
+	if results[0].Token != "lx:exact-flac" {
+		t.Fatalf("expected exact LX FLAC at #1, got %+v", results)
+	}
+	topExt := map[string]bool{results[1].Token: true, results[2].Token: true}
+	if !topExt["bili:BV1exact"] || !topExt["ytm:exact123"] {
+		t.Fatalf("expected exact bili & ytm matches at #2/#3 ahead of noisy LX rows, got order: %s, %s, %s, %s, %s",
+			results[0].Token, results[1].Token, results[2].Token, results[3].Token, results[4].Token)
+	}
+	if results[4].Token != "lx:noisy-dj" {
+		t.Fatalf("expected noisy DJ remix LX row last, got %+v", results[4])
+	}
+
+	// When LX only has noisy rows, exact YTM match must rank #1.
+	ytmCase := []lxsource.SearchResult{
+		{Token: "lx:noise1", Source: "kw", Name: "Never Gonna Give You Up (Karaoke 伴奏)", Singer: "Backing Track", Qualitys: []string{"flac"}},
+		{Token: "lx:noise2", Source: "wy", Name: "Never Gonna Let You Go", Singer: "Other Artist", Qualitys: []string{"flac24bit"}},
+		{Token: "ytm:dQw4w9WgXcQ", Source: "ytm", Name: "Never Gonna Give You Up", Singer: "Rick Astley", Qualitys: []string{"128k"}},
+	}
+	rankUnifiedSearchResults(ytmCase, "Never Gonna Give You Up Rick Astley")
+	if ytmCase[0].Token != "ytm:dQw4w9WgXcQ" {
+		t.Fatalf("expected exact YTM match to rank #1 over noisy LX FLAC rows, got %+v", ytmCase)
+	}
+}
+
+func TestHandleLXSearchSourceFilterYTMAndBili(t *testing.T) {
+	biliTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"result": []map[string]any{
+					{"bvid": "BV1onlybili", "title": "夜曲", "author": "周杰伦", "duration": "03:46", "pic": "//i0.hdslb.com/p.jpg"},
+				},
+			},
+		})
+	}))
+	defer biliTS.Close()
+
+	ytmTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"contents": map[string]any{
+				"items": []any{
+					map[string]any{
+						"musicResponsiveListItemRenderer": map[string]any{
+							"playlistItemData": map[string]any{"videoId": "ytmOnly1234"},
+							"flexColumns": []any{
+								map[string]any{
+									"musicResponsiveListItemFlexColumnRenderer": map[string]any{
+										"text": map[string]any{"runs": []any{map[string]any{"text": "夜曲"}}},
+									},
+								},
+								map[string]any{
+									"musicResponsiveListItemFlexColumnRenderer": map[string]any{
+										"text": map[string]any{"runs": []any{
+											map[string]any{"text": "Song"},
+											map[string]any{"text": " • "},
+											map[string]any{"text": "周杰伦"},
+											map[string]any{"text": " • "},
+											map[string]any{"text": "3:46"},
+										}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ytmTS.Close()
+
+	origBili, origYTM := bilibiliAPIBase, ytmAPIBase
+	bilibiliAPIBase, ytmAPIBase = biliTS.URL, ytmTS.URL
+	defer func() {
+		bilibiliAPIBase = origBili
+		ytmAPIBase = origYTM
+	}()
+
+	srv, cleanup := newExtSourcesTestServer(t, false)
+	defer cleanup()
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{
+		BilibiliEnabled: true,
+		BilibiliSearch:  true,
+		YTMEnabled:      true,
+		YTMSearch:       true,
+	})
+
+	// source=ytm must return only ytm
+	req := httptest.NewRequest(http.MethodGet, "/api/lx/search?q=夜曲&source=ytm", nil)
+	rr := httptest.NewRecorder()
+	srv.handleLX(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("source=ytm expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var ytmResp struct {
+		Results []lxsource.SearchResult `json:"results"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &ytmResp); err != nil {
+		t.Fatalf("unmarshal ytm resp: %v", err)
+	}
+	if len(ytmResp.Results) != 1 || ytmResp.Results[0].Source != "ytm" || ytmResp.Results[0].Token != "ytm:ytmOnly1234" {
+		t.Fatalf("expected only ytm result for source=ytm, got %+v", ytmResp.Results)
+	}
+
+	// source=bili must return only bili
+	req = httptest.NewRequest(http.MethodGet, "/api/lx/search?q=夜曲&source=bili", nil)
+	rr = httptest.NewRecorder()
+	srv.handleLX(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("source=bili expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var biliResp struct {
+		Results []lxsource.SearchResult `json:"results"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &biliResp); err != nil {
+		t.Fatalf("unmarshal bili resp: %v", err)
+	}
+	if len(biliResp.Results) != 1 || biliResp.Results[0].Source != "bili" || biliResp.Results[0].Token != "bili:BV1onlybili" {
+		t.Fatalf("expected only bili result for source=bili, got %+v", biliResp.Results)
+	}
 }

@@ -5674,9 +5674,9 @@ html[data-accent="emerald"] .remote-banner {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  width: 340px;
+  width: 360px;
   max-width: calc(100vw - 24px);
-  max-height: 420px;
+  max-height: 440px;
   display: flex;
   flex-direction: column;
   border-radius: 14px;
@@ -5692,10 +5692,151 @@ html[data-accent="emerald"] .remote-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 14px;
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 11px 12px 10px 14px;
   border-bottom: 1px solid var(--border);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
+}
+.dl-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.dl-pop-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.dl-pop-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.dl-pop-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.dl-pop-pill-btn:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.dl-pop-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.dl-pop-icon-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.dl-pop-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 7px 14px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.dl-pop-summary {
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.dl-pop-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-left: auto;
+}
+.dl-pop-text-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+.dl-pop-text-btn:hover {
+  opacity: 0.8;
+  text-decoration: underline;
+}
+.dl-pop-text-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  text-decoration: none;
+}
+.dl-pop-text-btn.is-danger {
+  color: #ff5c6c;
+}
+html[data-theme="light"] .dl-pop-text-btn.is-danger {
+  color: #b3261e;
+}
+.dl-pop-empty {
+  padding: 20px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+@media (max-width: 720px) {
+  .dl-queue-popover {
+    width: min(360px, calc(100vw - 24px));
+  }
+  .dl-pop-head {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .dl-pop-toolbar {
+    padding: 7px 12px;
+  }
 }
 .dl-pop-list {
   overflow-y: auto;
