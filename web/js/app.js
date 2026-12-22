@@ -85,6 +85,27 @@ function isAdminUser() {
   return !state.auth?.enabled || state.auth?.user?.role === 'admin';
 }
 
+function isPodcastsEnabled() {
+  return localStorage.getItem('auralis_podcasts_enabled') !== '0';
+}
+
+function syncPodcastsVisibility() {
+  const show = isPodcastsEnabled();
+  document.querySelectorAll('[data-view="podcasts"]').forEach((el) => {
+    el.classList.toggle('hidden', !show);
+  });
+}
+
+function setPodcastsEnabled(enabled) {
+  const flag = Boolean(enabled);
+  localStorage.setItem('auralis_podcasts_enabled', flag ? '1' : '0');
+  syncPodcastsVisibility();
+  if (!flag && (state.view === 'podcasts' || state.view === 'podcast')) {
+    navigate('home');
+  }
+  return flag;
+}
+
 function loadSearchHistory() {
   try {
     const arr = JSON.parse(localStorage.getItem('openmusic_search_history') || '[]');
@@ -3643,7 +3664,7 @@ async function renderCmdPalette(rawQuery) {
     { kind: 'action', title: '前往艺人', sub: '页面跳转 · artists', run: () => navigate('artists') },
     { kind: 'action', title: '前往歌曲', sub: '页面跳转 · tracks', run: () => navigate('tracks') },
     { kind: 'action', title: '前往歌单', sub: '页面跳转 · playlists', run: () => navigate('playlists') },
-    { kind: 'action', title: '前往播客', sub: '订阅、收听与管理播客 · podcasts', run: () => navigate('podcasts') },
+    ...(isPodcastsEnabled() ? [{ kind: 'action', title: '前往播客', sub: '订阅、收听与管理播客 · podcasts', run: () => navigate('podcasts') }] : []),
     { kind: 'action', title: '前往听歌统计', sub: '页面跳转 · stats', run: () => navigate('stats') },
     { kind: 'action', title: '前往离线曲库', sub: '页面跳转 · offline', run: () => navigate('offline') },
     { kind: 'action', title: '前往搜索与浏览', sub: '快捷键 /', run: () => navigate('search', { q: '' }) },
@@ -4070,14 +4091,20 @@ async function navigate(view, params = {}, opts = {}) {
   }
   syncHistoryButtons();
 
+  if (!isPodcastsEnabled() && (view === 'podcasts' || view === 'podcast')) {
+    view = 'home';
+    params = {};
+  }
   state.view = view;
   state.params = params || {};
   if (view !== 'tracks' && tracksScrollObserver) {
     tracksScrollObserver.disconnect();
     tracksScrollObserver = null;
   }
+  const librarySubViews = new Set(['library', 'albums', 'album', 'artists', 'artist', 'tracks', 'playlists', 'playlist', 'smart-playlist', 'offline']);
   document.querySelectorAll('.nav-item[data-view], .mobile-nav-item[data-view], .nav-label-btn[data-view]').forEach((btn) => {
-    const isMatch = btn.dataset.view === view || (view === 'podcast' && btn.dataset.view === 'podcasts');
+    const isMobileLib = btn.classList.contains('mobile-nav-item') && btn.dataset.view === 'library' && librarySubViews.has(view);
+    const isMatch = isMobileLib || btn.dataset.view === view || (view === 'podcast' && btn.dataset.view === 'podcasts');
     btn.classList.toggle('active', isMatch);
   });
   renderSidebarPlaylistsDOM();
@@ -6656,6 +6683,16 @@ async function renderSettings(opts = {}) {
             </select>
           </div>
         </div>
+        <div class="source-item" style="margin-top:12px">
+          <div style="min-width:0;flex:1">
+            <div class="source-name" style="font-size:13px">显示播客模块</div>
+            <div class="source-meta">关闭后隐藏桌面端侧栏与移动端底部栏中的播客入口（已订阅内容与进度不会删除）</div>
+          </div>
+          <label class="src-toggle" title="显示播客模块">
+            <input type="checkbox" id="settingPodcastsToggle" ${isPodcastsEnabled() ? 'checked' : ''} />
+            <span class="src-toggle-track"></span>
+          </label>
+        </div>
       </div>
 
       <div class="panel-card" data-settings-cat="playback">
@@ -7052,6 +7089,10 @@ async function renderSettings(opts = {}) {
     localStorage.setItem('openmusic_lyrics_focus', e.target.value === 'true' ? '1' : '0');
     syncLyricsControlsUI();
     showToast(state.lyricsFocusMode ? '已开启全屏歌词专注模式' : '已恢复双栏歌词舞台', 'success');
+  });
+  $('settingPodcastsToggle')?.addEventListener('change', (e) => {
+    const on = setPodcastsEnabled(e.target.checked);
+    showToast(on ? '已显示播客模块' : '已隐藏播客模块', 'success');
   });
 
   els.viewContainer.querySelectorAll('[data-stream-q]').forEach((btn) => {
@@ -9753,6 +9794,7 @@ async function boot() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) savePlaybackSession(true);
   });
+  syncPodcastsVisibility();
   renderConnectPopover();
   syncQualityBadge();
   if ('serviceWorker' in navigator) {

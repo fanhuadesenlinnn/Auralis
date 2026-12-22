@@ -4627,8 +4627,9 @@ html[data-theme="light"] .track-trial-tag {
 
   /* Mobile bottom navigation with safe-area bottom inset */
   .mobile-nav {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    display: flex;
+    align-items: stretch;
+    justify-content: space-around;
     height: var(--mobile-nav-h);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--bg-glass);
@@ -4636,6 +4637,8 @@ html[data-theme="light"] .track-trial-tag {
     border-top: 1px solid var(--border);
   }
   .mobile-nav-item {
+    flex: 1 1 0;
+    min-width: 0;
     border: none;
     background: transparent;
     display: flex;
@@ -4649,6 +4652,7 @@ html[data-theme="light"] .track-trial-tag {
     color: var(--text-secondary);
     cursor: pointer;
   }
+  .mobile-nav-item.hidden { display: none; }
   .mobile-nav-item.active { color: var(--accent-text); }
   .mobile-nav-item svg {
     width: 19px;
