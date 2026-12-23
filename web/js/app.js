@@ -86,7 +86,7 @@ function isAdminUser() {
 }
 
 function isPodcastsEnabled() {
-  return localStorage.getItem('auralis_podcasts_enabled') !== '0';
+  return false;
 }
 
 function syncPodcastsVisibility() {
@@ -2454,6 +2454,7 @@ function renderNowPlaying() {
     <div class="now-quick-actions">
       <button class="now-action-pill" id="nowStageBtn" type="button">全屏舞台</button>
       <button class="now-action-pill" id="nowAddPlBtn" type="button">加入歌单</button>
+      ${cur.sourceType !== 'lx' ? `<button class="now-action-pill" id="nowIdentifyBtn" type="button">识别并补全</button>` : ''}
       ${cur.sourceType !== 'lx' ? `<button class="now-action-pill ${isCached ? 'active' : ''}" id="nowCacheBtn" type="button">${isCached ? '已离线缓存' : '离线缓存'}</button>` : ''}
     </div>
     ${aboutCardHtml}
@@ -2474,6 +2475,7 @@ function renderNowPlaying() {
   $('nowCoverOpenStage')?.addEventListener('click', () => openStage());
   $('nowStageBtn')?.addEventListener('click', () => openStage());
   $('nowAddPlBtn')?.addEventListener('click', () => openAddToPlaylistModal(cur.id, cur));
+  $('nowIdentifyBtn')?.addEventListener('click', () => identifyAndComplete(cur));
   $('nowCacheBtn')?.addEventListener('click', async () => {
     try {
       if (offline.isCached(cur.id)) {
@@ -3677,7 +3679,6 @@ async function renderCmdPalette(rawQuery) {
     { kind: 'action', title: '前往艺人', sub: '页面跳转 · artists', run: () => navigate('artists') },
     { kind: 'action', title: '前往歌曲', sub: '页面跳转 · tracks', run: () => navigate('tracks') },
     { kind: 'action', title: '前往歌单', sub: '页面跳转 · playlists', run: () => navigate('playlists') },
-    ...(isPodcastsEnabled() ? [{ kind: 'action', title: '前往播客', sub: '订阅、收听与管理播客 · podcasts', run: () => navigate('podcasts') }] : []),
     { kind: 'action', title: '前往听歌统计', sub: '页面跳转 · stats', run: () => navigate('stats') },
     { kind: 'action', title: '前往离线曲库', sub: '页面跳转 · offline', run: () => navigate('offline') },
     { kind: 'action', title: '前往搜索与浏览', sub: '快捷键 /', run: () => navigate('search', { q: '' }) },
@@ -6698,15 +6699,13 @@ async function renderSettings(opts = {}) {
             </select>
           </div>
         </div>
-        <div class="source-item" style="margin-top:12px">
-          <div style="min-width:0;flex:1">
-            <div class="source-name" style="font-size:13px">显示播客模块</div>
-            <div class="source-meta">关闭后隐藏桌面端侧栏与移动端底部栏中的播客入口（已订阅内容与进度不会删除）</div>
+        <div class="field" style="margin-top:12px">
+          <label>AcoustID Client Key</label>
+          <div style="display:flex;gap:8px">
+            <input id="settingAcoustid" type="password" autocomplete="off" placeholder="听歌识曲用，留空则只比对曲库里已有指纹" style="flex:1" />
+            <button type="button" class="btn btn-primary btn-sm" id="settingAcoustidSave">保存</button>
           </div>
-          <label class="src-toggle" title="显示播客模块">
-            <input type="checkbox" id="settingPodcastsToggle" ${isPodcastsEnabled() ? 'checked' : ''} />
-            <span class="src-toggle-track"></span>
-          </label>
+          <div class="source-meta" id="settingAcoustidHint">没有这把钥匙时，识别会说明原因，不会假装认出歌名。</div>
         </div>
       </div>
 
@@ -7105,9 +7104,21 @@ async function renderSettings(opts = {}) {
     syncLyricsControlsUI();
     showToast(state.lyricsFocusMode ? '已开启全屏歌词专注模式' : '已恢复双栏歌词舞台', 'success');
   });
-  $('settingPodcastsToggle')?.addEventListener('change', (e) => {
-    const on = setPodcastsEnabled(e.target.checked);
-    showToast(on ? '已显示播客模块' : '已隐藏播客模块', 'success');
+  if (isAdminUser()) {
+    api.acoustidSettings().then((cfg) => {
+      const input = $('settingAcoustid');
+      if (input) input.value = cfg?.client || '';
+      const hint = $('settingAcoustidHint');
+      if (hint && cfg?.fromEnv) hint.textContent = '服务器已经设置了环境变量 ACOUSTID_CLIENT，这里保存的钥匙只在环境变量为空时使用。';
+    }).catch(() => {});
+  }
+  $('settingAcoustidSave')?.addEventListener('click', async () => {
+    try {
+      await api.saveAcoustidSettings({ client: $('settingAcoustid')?.value?.trim() || '' });
+      showToast('已保存 AcoustID client', 'success');
+    } catch (err) {
+      showToast(`保存失败: ${err.message}`, 'error');
+    }
   });
 
   els.viewContainer.querySelectorAll('[data-stream-q]').forEach((btn) => {
@@ -7859,7 +7870,7 @@ async function openLibraryAuditModal() {
 async function openDuplicatesModal() {
   openModal(`
     <h3 style="margin:0 0 8px">重复曲目检测</h3>
-    <p class="panel-desc" style="margin:0 0 14px">按「艺人 + 歌名」规范化键检测曲库中的重复音频，方便保留高音质版本并清理多余副本。</p>
+    <p class="panel-desc" style="margin:0 0 14px">先按艺人和歌名找出可能重复的歌。自动清理会再算音频指纹：只有确认是同一条录音，才会删除 Seafile 里音质较低的那份。现场版和录音室版会留下。指纹算不出来的也不会删。</p>
     <div id="dupModalBody" class="dup-modal-body"><div class="source-meta" style="padding:16px 0">正在扫描曲库重复项…</div></div>
     <div class="modal-actions">
       <button type="button" class="btn btn-primary" id="modalCancelBtn">关闭</button>
@@ -7878,7 +7889,7 @@ async function openDuplicatesModal() {
     body.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
         <div style="font-size:13px;color:var(--text-secondary)">共检测到 <strong>${groups.length}</strong> 组重复曲目</div>
-        ${isAdminUser() ? `<button type="button" class="btn btn-primary btn-sm" id="autoCleanDupsBtn">一键自动去重（保留最高音质）</button>` : ''}
+        ${isAdminUser() ? `<button type="button" class="btn btn-primary btn-sm" id="autoCleanDupsBtn">按指纹清理同一录音</button>` : ''}
       </div>
     ` + groups.map((group) => {
       const head = group[0] || {};
@@ -7903,17 +7914,28 @@ async function openDuplicatesModal() {
       `;
     }).join('');
     $('autoCleanDupsBtn')?.addEventListener('click', async () => {
+      const ok = window.confirm('将用音频指纹核对这几组重复。只有确认为同一条录音，才会删除 Seafile 里音质较低的文件。现场版会留下，指纹失败的也不会删。确定开始？');
+      if (!ok) return;
       const btn = $('autoCleanDupsBtn');
-      if (btn) { btn.disabled = true; btn.textContent = '正在去重…'; }
+      if (btn) { btn.disabled = true; btn.textContent = '正在核对指纹…'; }
       try {
-        const out = await api.autoCleanDuplicates({ deleteFiles: true });
-        const freed = out?.bytesFreed ? `，释放 ${formatMB(out.bytesFreed)}` : '';
-        showToast(`已清理 ${out?.groupsCleaned || 0} 组重复曲目（移除 ${out?.tracksRemoved || 0} 个冗余副本${freed}）`, 'success');
-        state.searchCache = null;
-        openDuplicatesModal();
+        const out = await api.autoCleanDuplicates({ confirm: true, deleteFiles: true });
+        showToast(out?.message || '已开始核对', 'info');
+        for (let i = 0; i < 90; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          const st = await api.maintenanceStatus();
+          if (st && st.kind === 'duplicates' && !st.running) {
+            showToast(st.message || '核对完成', 'success');
+            state.searchCache = null;
+            openDuplicatesModal();
+            return;
+          }
+          if (btn && st?.message) btn.textContent = st.message.slice(0, 42);
+        }
+        showToast('核对还在进行，可以稍后再打开这个窗口看结果', 'info');
       } catch (err) {
         showToast(`自动去重失败: ${err.message}`, 'error');
-        if (btn) { btn.disabled = false; btn.textContent = '一键自动去重（保留最高音质）'; }
+        if (btn) { btn.disabled = false; btn.textContent = '按指纹清理同一录音'; }
       }
     });
     body.querySelectorAll('[data-dup-del]').forEach((btn) => {
@@ -8285,6 +8307,24 @@ function openDeleteTrackModal(track, opts = {}) {
   });
 }
 
+async function identifyAndComplete(track) {
+  if (!track?.id) return;
+  showToast(`正在识别「${track.title || '这首歌'}」…`);
+  const res = await api.identifyTrack(track.id);
+  showToast(res?.message || '识别完成', 'success');
+  if (res?.track) {
+    state.searchCache = null;
+    if (player.currentTrack()?.id === track.id) renderNowPlaying();
+  }
+}
+
+async function measureTrackReplayGain(track) {
+  if (!track?.id) return;
+  showToast(`正在测量「${track.title || '这首歌'}」的响度，不改音轨…`);
+  const res = await api.replayGainTrack(track.id);
+  showToast(res?.message || '响度已写入', 'success');
+}
+
 function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
   if (!els.contextMenu || !track) return;
   const isStarred = state.starredIds.has(track.id) || Boolean(track.starred);
@@ -8310,6 +8350,8 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
     <button class="context-menu-item" data-cm="cache" type="button">${isCached ? `${icon('close', 14)} 移除离线缓存` : `${icon('cache', 14)} 离线缓存（${escapeHtml(shortUnifiedQuality(offline.getCacheQuality()))}）`}</button>
     <button class="context-menu-item" data-cm="download" type="button">${icon('download', 14)} ${track.sourceType === 'lx' ? `下载在线音频（${escapeHtml(shortUnifiedQuality(player.downloadQuality))}）` : '下载原文件'}</button>` : ''}
     ${canManageTrack ? `<div class="context-menu-sep"></div>
+    <button class="context-menu-item" data-cm="identify" type="button">${icon('search', 14)} 识别并补全</button>
+    <button class="context-menu-item" data-cm="replaygain" type="button">${icon('music', 14)} 测量响度</button>
     <button class="context-menu-item" data-cm="replace-source" type="button">${icon('search', 14)} 更换音源（替换文件）</button>
     <button class="context-menu-item" data-cm="pick-cover" type="button">${icon('album', 14)} 在线换封面…</button>
     <button class="context-menu-item" data-cm="edit-track" type="button">${icon('edit', 14)} 编辑曲目信息…</button>
@@ -8401,6 +8443,10 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
           renderNowPlaying();
         } else if (action === 'download') {
           triggerTrackDownload(track);
+        } else if (action === 'identify') {
+          await identifyAndComplete(track);
+        } else if (action === 'replaygain') {
+          await measureTrackReplayGain(track);
         } else if (action === 'replace-source') {
           enterReplaceTrackSourceMode(track);
         } else if (action === 'pick-cover') {
@@ -9483,6 +9529,41 @@ function bindEvents() {
   };
   bindSearchInput(els.globalSearch);
   bindSearchInput(els.mobileSearchInput);
+  $('identifyClipBtn')?.addEventListener('click', () => $('identifyClipFile')?.click());
+  $('identifyClipFile')?.addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const box = $('identifyClipResult');
+    if (box) {
+      box.classList.remove('hidden');
+      box.textContent = `正在识别「${file.name}」…`;
+    }
+    try {
+      const res = await api.identifyClip(file);
+      const match = Array.isArray(res?.matches) && res.matches[0];
+      const suggestion = res?.suggestion;
+      const text = res?.message || (suggestion ? `识别为 ${suggestion.artist || ''} - ${suggestion.title || ''}` : '没有识别结果');
+      if (box) {
+        box.textContent = text;
+        if (match?.trackId) {
+          const play = document.createElement('button');
+          play.type = 'button';
+          play.className = 'meta-link';
+          play.textContent = ' 播放曲库里的这首';
+          play.addEventListener('click', async () => {
+            const tr = await api.track(match.trackId);
+            if (tr) player.playQueue([tr.track || tr], 0);
+          });
+          box.appendChild(play);
+        }
+      }
+      showToast(text, match ? 'success' : 'info');
+    } catch (err) {
+      if (box) box.textContent = err.message;
+      showToast(err.message, 'error');
+    }
+  });
 
   els.sidebarImportPlBtn?.addEventListener('click', openImportPlaylistModal);
   els.newPlaylistBtn?.addEventListener('click', openNewPlaylistModal);

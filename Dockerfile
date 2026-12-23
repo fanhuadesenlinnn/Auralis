@@ -9,7 +9,7 @@ RUN go mod download && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s 
 # Stage 2: Slim runtime image with ffmpeg, nodejs & yt-dlp
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs python3 curl su-exec \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg chromaprint nodejs python3 curl su-exec \
     && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
     && chmod a+rx /usr/local/bin/yt-dlp \
     && adduser -D -H -u 10001 auralis

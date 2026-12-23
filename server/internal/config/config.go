@@ -71,7 +71,7 @@ func Load() Config {
 		FFmpegPath:           getEnv("FFMPEG_PATH", "ffmpeg"),
 		LyricsScraperEnabled: getBoolEnv("LYRICS_SCRAPER_ENABLED", true),
 		LyricsScraperURL:     strings.TrimRight(getEnv("LYRICS_SCRAPER_URL", "https://lrclib.net"), "/"),
-		Version:              "1.7.1",
+		Version:              "1.8.0",
 	}
 }
 

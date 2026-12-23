@@ -27,19 +27,19 @@ import (
 )
 
 const (
-	extractMaxDurationSec    = 10800 // 3 hours
-	extractProbeTimeout      = 25 * time.Second
-	extractDownloadTimeout   = 4 * time.Minute
-	extractFFmpegTimeout     = 2 * time.Minute
-	extractTmpSweepInterval  = time.Hour
-	extractTmpMaxAge         = time.Hour
-	extractMaxStdoutBytes    = 16 * 1024 * 1024
-	extractMaxStderrBytes    = 1 * 1024 * 1024
-	extractTokenPrefix       = "extract:"
-	extractQualityBest       = "best"
-	extractQualityMP3320     = "mp3-320"
-	extractQualityM4A128     = "m4a-128"
-	ytdlpDownloadFormat      = "bestaudio/best[height<=480]/best"
+	extractMaxDurationSec   = 10800 // 3 hours
+	extractProbeTimeout     = 25 * time.Second
+	extractDownloadTimeout  = 4 * time.Minute
+	extractFFmpegTimeout    = 2 * time.Minute
+	extractTmpSweepInterval = time.Hour
+	extractTmpMaxAge        = time.Hour
+	extractMaxStdoutBytes   = 16 * 1024 * 1024
+	extractMaxStderrBytes   = 1 * 1024 * 1024
+	extractTokenPrefix      = "extract:"
+	extractQualityBest      = "best"
+	extractQualityMP3320    = "mp3-320"
+	extractQualityM4A128    = "m4a-128"
+	ytdlpDownloadFormat     = "bestaudio/best[height<=480]/best"
 )
 
 var (
@@ -334,19 +334,19 @@ type ytdlpFormat struct {
 }
 
 type ytdlpJSONInfo struct {
-	ID               string        `json:"id"`
-	Title            string        `json:"title"`
-	Track            string        `json:"track"`
-	Artist           string        `json:"artist"`
-	Creator          string        `json:"creator"`
-	Uploader         string        `json:"uploader"`
-	Channel          string        `json:"channel"`
-	Album            string        `json:"album"`
-	Duration         float64       `json:"duration"`
-	IsLive           bool          `json:"is_live"`
-	LiveStatus       string        `json:"live_status"`
-	Thumbnail        string        `json:"thumbnail"`
-	Thumbnails       []struct {
+	ID         string  `json:"id"`
+	Title      string  `json:"title"`
+	Track      string  `json:"track"`
+	Artist     string  `json:"artist"`
+	Creator    string  `json:"creator"`
+	Uploader   string  `json:"uploader"`
+	Channel    string  `json:"channel"`
+	Album      string  `json:"album"`
+	Duration   float64 `json:"duration"`
+	IsLive     bool    `json:"is_live"`
+	LiveStatus string  `json:"live_status"`
+	Thumbnail  string  `json:"thumbnail"`
+	Thumbnails []struct {
 		URL string `json:"url"`
 	} `json:"thumbnails"`
 	Extractor        string        `json:"extractor"`
@@ -579,23 +579,42 @@ func isYtdlpRetryableNetworkError(stderr string, err error) bool {
 	return false
 }
 
+func withYtdlpDetail(msg, stderr string) string {
+	line := ""
+	for _, raw := range strings.Split(stderr, "\n") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.HasPrefix(raw, "WARNING") {
+			continue
+		}
+		line = raw
+		break
+	}
+	if len(line) > 240 {
+		line = line[:240]
+	}
+	if line == "" || strings.Contains(msg, line) {
+		return msg
+	}
+	return msg + "：" + line
+}
+
 // translateYtdlpError maps common yt-dlp stderr failures into concise Chinese user messages.
 func translateYtdlpError(stderr string, fallbackErr error) string {
 	low := strings.ToLower(strings.TrimSpace(stderr))
 	switch {
 	case strings.Contains(low, "unsupported url"):
-		return "暂不支持该链接格式或目标站点，请检查链接是否正确"
+		return withYtdlpDetail("暂不支持该链接格式或目标站点，请检查链接是否正确", stderr)
 	case strings.Contains(low, "private video") || strings.Contains(low, "video unavailable") ||
 		strings.Contains(low, "this video is unavailable") || strings.Contains(low, "members-only"):
-		return "该视频为私密内容、仅限会员或已被删除，无法提取"
+		return withYtdlpDetail("该视频为私密内容、仅限会员或已被删除，无法提取", stderr)
 	case strings.Contains(low, "geo") || strings.Contains(low, "not available in your country") ||
 		strings.Contains(low, "blocked it in your country"):
-		return "该内容受地区版权限制（Geo-block），请尝试切换代理节点后重试"
+		return withYtdlpDetail("该内容受地区版权限制，当前网络访问被拒绝", stderr)
 	case strings.Contains(low, "requested format is not available"):
-		return "未能找到可用的音视频流格式，该链接可能受平台限制"
+		return withYtdlpDetail("未能找到可用的音视频流格式", stderr)
 	case strings.Contains(low, "sign in") || strings.Contains(low, "login") || strings.Contains(low, "cookies") ||
 		strings.Contains(low, "confirm you're not a bot") || strings.Contains(low, "confirm you’re not a bot"):
-		return "目标平台要求登录或人机验证（需 Cookie），当前暂无法直接提取"
+		return withYtdlpDetail("目标平台要求登录或人机验证", stderr)
 	}
 
 	errDetail := strings.TrimSpace(stderr)
@@ -808,9 +827,21 @@ func buildExtractFFmpegArgs(inputPath, outDir, qualityMode, srcExt, srcCodec, ti
 		case extLower == "aac" || extLower == "m4a" || extLower == "mp4" || extLower == "m4s" || codecLower == "aac":
 			targetExt = ".m4a"
 			codecArgs = []string{"-c:a", "copy", "-movflags", "+faststart"}
+		case extLower == "webm" || codecLower == "opus":
+			targetExt = ".webm"
+			codecArgs = []string{"-c:a", "copy"}
+		case extLower == "ogg" || codecLower == "vorbis":
+			targetExt = ".ogg"
+			codecArgs = []string{"-c:a", "copy"}
+		case extLower == "opus":
+			targetExt = ".opus"
+			codecArgs = []string{"-c:a", "copy"}
 		default:
-			targetExt = ".m4a"
-			codecArgs = []string{"-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"}
+			if extLower == "" {
+				extLower = "m4a"
+			}
+			targetExt = "." + extLower
+			codecArgs = []string{"-c:a", "copy"}
 		}
 	}
 
@@ -891,21 +922,6 @@ func shouldRemuxExternalStream(rawURL, contentType, ext string, body saveToLibra
 		return true
 	}
 	return false
-}
-
-// remuxExternalAudioFile standardizes a Bilibili/YTM downloaded file (.m4s/.webm/.opus)
-// into a universally playable .m4a with metadata tags under ffmpegPostSem.
-func (s *Server) remuxExternalAudioFile(ctx context.Context, inputPath, outDir, rawExt, title, artist, album string) (string, string, error) {
-	outPath, targetExt, args := buildExtractFFmpegArgs(inputPath, outDir, extractQualityBest, rawExt, "", title, artist, album)
-	if err := ffmpegPostRunner(ctx, s.ffmpegBinaryPath(), args); err != nil {
-		return "", "", err
-	}
-	info, err := os.Stat(outPath)
-	if err != nil || info.Size() == 0 {
-		_ = os.Remove(outPath)
-		return "", "", errors.New("ffmpeg 输出文件为空")
-	}
-	return outPath, targetExt, nil
 }
 
 // --- HTTP Handlers ---
@@ -1357,7 +1373,7 @@ func (s *Server) persistExtractedFileToLibrary(
 	written, copyErr := io.Copy(dstTmp, inFile)
 	closeErr := dstTmp.Close()
 	if copyErr != nil || closeErr != nil || written == 0 {
-		return saveToLibraryResult{}, fmt.Errorf("写入目标音频文件失败")
+		return saveToLibraryResult{}, ioCopyFailure("写入目标音频文件失败", copyErr, closeErr, written, 0)
 	}
 	_ = os.Chmod(dstTmpPath, 0o644)
 	if err := os.Rename(dstTmpPath, absFinal); err != nil {

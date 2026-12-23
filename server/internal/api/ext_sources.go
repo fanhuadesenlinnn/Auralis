@@ -695,6 +695,7 @@ type extStreamTicket struct {
 	Name             string
 	Headers          map[string]string
 	UseOverseasProxy bool
+	YtdlpVideoID     string
 	CreatedAt        time.Time
 }
 
@@ -707,6 +708,16 @@ var (
 	extTicketsMu sync.Mutex
 	extTickets   = make(map[string]extStreamTicket)
 )
+
+func putYtdlpStreamTicket(videoID, name string) string {
+	tok := putExtStreamTicket("https://music.youtube.com/watch?v="+videoID, name, map[string]string{"User-Agent": extChromeUA}, true)
+	extTicketsMu.Lock()
+	t := extTickets[tok]
+	t.YtdlpVideoID = videoID
+	extTickets[tok] = t
+	extTicketsMu.Unlock()
+	return tok
+}
 
 func putExtStreamTicket(rawURL, name string, headers map[string]string, useProxy bool) string {
 	var buf [12]byte

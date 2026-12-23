@@ -131,6 +131,27 @@ export const api = {
     request('/api/library/audit/repair', { method: 'POST', body: JSON.stringify(payload) }),
   autoCleanDuplicates: (payload = {}) =>
     request('/api/library/duplicates/auto-clean', { method: 'POST', body: JSON.stringify(payload) }),
+  identifyTrack: (id) =>
+    request(`/api/tracks/${encodeURIComponent(id)}/identify`, { method: 'POST', body: '{}' }),
+  replayGainTrack: (id) =>
+    request(`/api/tracks/${encodeURIComponent(id)}/replaygain`, { method: 'POST', body: '{}' }),
+  acoustidSettings: () => request('/api/settings/acoustid'),
+  saveAcoustidSettings: (payload = {}) =>
+    request('/api/settings/acoustid', { method: 'PUT', body: JSON.stringify(payload) }),
+  identifyClip: async (file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/identify', { method: 'POST', credentials: 'same-origin', body: fd });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    if (!res.ok) {
+      const err = new Error((data && data.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  },
   maintenanceSummary: () => request('/api/library/maintenance/summary'),
   maintenanceStatus: () => request('/api/library/maintenance/status'),
   cleanupOrphans: () => request('/api/library/cleanup-orphans', { method: 'POST', body: '{}' }),

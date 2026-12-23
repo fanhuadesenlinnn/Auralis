@@ -6,6 +6,31 @@ const AUTO_SKIP_DELAY_MS = 1500;
 const MAX_CONSECUTIVE_ERRORS = 3;
 const SLEEP_FADE_MS = 10000;
 
+const MEDIA_ERROR_TEXT = {
+  1: '播放被中断',
+  2: '网络读取失败',
+  3: '解码失败',
+  4: '浏览器不支持这种音频格式',
+};
+
+async function describeMediaError(el) {
+  const code = el?.error?.code;
+  const named = MEDIA_ERROR_TEXT[code] || (code ? `媒体错误 ${code}` : '播放器没有给出媒体错误码');
+  const browserMsg = el?.error?.message ? `，浏览器说明：${el.error.message}` : '';
+  let probe = '';
+  const src = el?.currentSrc || el?.src || '';
+  if (src && !src.startsWith('blob:')) {
+    try {
+      const res = await fetch(src, { headers: { Range: 'bytes=0-1' }, credentials: 'same-origin' });
+      const ctype = res.headers.get('content-type') || '未知';
+      probe = `；Range 请求 HTTP ${res.status}，Content-Type ${ctype}`;
+    } catch (err) {
+      probe = `；探测播放地址失败：${err.message}`;
+    }
+  }
+  return `${named}${code ? `（MediaError ${code}）` : ''}${browserMsg}${probe}`;
+}
+
 export const EQ_BANDS = [60, 230, 910, 3600, 14000];
 export const EQ_PRESETS = {
   flat: [0, 0, 0, 0, 0],
@@ -396,9 +421,10 @@ export class Player {
 
     // Unrecoverable playback error: emit toast + auto-skip with 3-strike circuit breaker.
     this._consecutiveErrors += 1;
+    const mediaDetail = await describeMediaError(el);
     const baseMsg = cur && cur.sourceType === 'lx'
-      ? 'LX 源接口返回的音频流无法播放（链接已失效、受平台/VIP 限制或源站不可用），请尝试其他平台结果或切换 LX 源'
-      : '音频加载失败，请检查文件或 WebDAV 连通性';
+      ? `LX 音频流无法播放。${mediaDetail}`
+      : `音频加载失败。${mediaDetail}`;
 
     const nextIdx = this.peekNextIndex();
     const canSkip = nextIdx >= 0 && nextIdx !== this.currentIndex;

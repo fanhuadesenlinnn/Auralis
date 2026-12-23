@@ -40,6 +40,7 @@ var audioExts = map[string]string{
 	".ogg":  "audio/ogg",
 	".aac":  "audio/aac",
 	".opus": "audio/opus",
+	".webm": "audio/webm",
 }
 
 var coverNames = map[string]bool{
@@ -351,6 +352,8 @@ func (c *Client) ScanIncremental(
 					rgTrack := 0.0
 					rgAlbum := 0.0
 					embeddedCover := false
+					suffix := strings.TrimPrefix(job.ext, ".")
+					ct := job.ct
 					if ctx.Err() == nil {
 						if meta, ok := c.FetchHeadMeta(ctx, e.URL, src, job.ext, e.Size); ok {
 							if meta.Title != "" {
@@ -386,6 +389,12 @@ func (c *Client) ScanIncremental(
 							rgTrack = meta.ReplayGainTrack
 							rgAlbum = meta.ReplayGainAlbum
 							embeddedCover = meta.HasEmbeddedArt
+							if meta.ContainerExt != "" {
+								suffix = strings.TrimPrefix(strings.ToLower(meta.ContainerExt), ".")
+								if mapped, okCT := audioExts["."+suffix]; okCT {
+									ct = mapped
+								}
+							}
 						}
 					}
 
@@ -438,8 +447,8 @@ func (c *Client) ScanIncremental(
 						Duration:        duration,
 						Size:            e.Size,
 						BitRate:         bitRate,
-						Suffix:          strings.TrimPrefix(job.ext, "."),
-						ContentType:     job.ct,
+						Suffix:          suffix,
+						ContentType:     ct,
 						SourceID:        src.ID,
 						SourceType:      model.SourceWebDAV,
 						Location:        e.URL,
@@ -477,6 +486,10 @@ func (c *Client) ScanIncremental(
 }
 
 func webdavEntryUnchanged(e Entry, prev model.Track) bool {
+	// A lossless label with no bitrate was usually a mis-sniffed file. Re-read it.
+	if prev.BitRate == 0 && (prev.Suffix == "flac" || strings.EqualFold(prev.ContentType, "audio/flac")) {
+		return false
+	}
 	if prev.Location != e.URL || prev.Size != e.Size {
 		return false
 	}
@@ -619,7 +632,16 @@ func (c *Client) FetchHeadMeta(ctx context.Context, targetURL string, src model.
 	if err != nil && len(data) == 0 {
 		return scanner.AudioMeta{}, false
 	}
-	return scanner.ParseAudioMetaFromBytes(ext, data, totalSize)
+	parseExt := ext
+	if sniffed := scanner.SniffAudioExt(data); sniffed != "" {
+		parseExt = sniffed
+	}
+	meta, ok := scanner.ParseAudioMetaFromBytes(parseExt, data, totalSize)
+	if parseExt != "" && !strings.EqualFold(parseExt, ext) {
+		meta.ContainerExt = parseExt
+		ok = true
+	}
+	return meta, ok
 }
 
 const maxWebDAVCoverBytes = 4 * 1024 * 1024

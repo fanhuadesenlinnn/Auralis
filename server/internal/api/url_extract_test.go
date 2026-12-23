@@ -177,12 +177,12 @@ func TestBuildExtractFFmpegArgs(t *testing.T) {
 			wantArgs:    []string{"-c:a", "copy", "-movflags", "+faststart"},
 		},
 		{
-			name:        "best opus/webm transcodes to aac 256k",
+			name:        "best opus/webm keeps the original stream",
 			qualityMode: "best",
 			srcExt:      ".webm",
 			srcCodec:    "opus",
-			wantExt:     ".m4a",
-			wantArgs:    []string{"-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"},
+			wantExt:     ".webm",
+			wantArgs:    []string{"-c:a", "copy"},
 		},
 		{
 			name:        "mp3-320 transcodes to libmp3lame 320k",

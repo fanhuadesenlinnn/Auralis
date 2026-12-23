@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
 )
 
@@ -22,35 +22,12 @@ func detectAudioExtFromMagic(path string) string {
 		return ""
 	}
 	defer f.Close()
-	var buf [16]byte
-	n, err := f.Read(buf[:])
+	buf := make([]byte, 256*1024)
+	n, err := f.Read(buf)
 	if err != nil || n < 4 {
 		return ""
 	}
-	b := buf[:n]
-	if bytes.HasPrefix(b, []byte("fLaC")) {
-		return ".flac"
-	}
-	if bytes.HasPrefix(b, []byte("ID3")) {
-		return ".mp3"
-	}
-	if bytes.HasPrefix(b, []byte("OggS")) {
-		return ".ogg"
-	}
-	if n >= 12 && bytes.HasPrefix(b, []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WAVE")) {
-		return ".wav"
-	}
-	if n >= 8 && bytes.Equal(b[4:8], []byte("ftyp")) {
-		return ".m4a"
-	}
-	if bytes.HasPrefix(b, []byte("MAC ")) {
-		return ".ape"
-	}
-	// Raw MPEG ADTS / MP3 frame sync (0xFF 0xE0..0xFF with non-zero layer bits)
-	if b[0] == 0xFF && (b[1]&0xE0) == 0xE0 && (b[1]&0x06) != 0 {
-		return ".mp3"
-	}
-	return ""
+	return scanner.SniffAudioExt(buf[:n])
 }
 
 type libraryAuditIssue struct {

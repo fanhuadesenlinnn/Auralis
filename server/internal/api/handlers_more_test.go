@@ -135,17 +135,26 @@ func TestTracksPaginationSearchStarAndScrobble(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &smart); err != nil {
 		t.Fatal(err)
 	}
-	if len(smart.Playlists) != 4 {
-		t.Fatalf("smart playlists = %d, want 4", len(smart.Playlists))
+	if len(smart.Playlists) != 7 {
+		t.Fatalf("smart playlists = %d, want 7", len(smart.Playlists))
 	}
 	foundRecent := false
+	foundRules := map[string]bool{"smart-lossless": false, "smart-added": false, "smart-unplayed": false}
 	for _, p := range smart.Playlists {
 		if p.ID == "smart-recent" && p.TrackCount == 1 && p.Tracks[0].ID == "tr-2" {
 			foundRecent = true
 		}
+		if _, ok := foundRules[p.ID]; ok {
+			foundRules[p.ID] = true
+		}
 	}
 	if !foundRecent {
 		t.Fatalf("smart-recent missing scrobbled track: %+v", smart.Playlists)
+	}
+	for id, ok := range foundRules {
+		if !ok {
+			t.Fatalf("missing smart playlist %s", id)
+		}
 	}
 
 	// Unsupported methods / missing IDs.

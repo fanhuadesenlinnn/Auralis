@@ -25,6 +25,7 @@ type AudioMeta struct {
 	ReplayGainTrack float64 // dB
 	ReplayGainAlbum float64 // dB
 	HasEmbeddedArt  bool
+	ContainerExt    string // sniffed container, including the leading dot, when it differs from the filename
 }
 
 // ID3MP4Offset reports whether path starts with an ID3v2 tag followed by an
@@ -218,6 +219,53 @@ func parseYear(raw string) int {
 		}
 	}
 	return 0
+}
+
+// SniffAudioExt reports the container from magic bytes. ID3-prefixed MP4 is
+// recognized as .m4a, and AAC ADTS (layer bits 00) as .aac.
+func SniffAudioExt(data []byte) string {
+	if len(data) < 4 {
+		return ""
+	}
+	if bytes.HasPrefix(data, []byte("fLaC")) {
+		return ".flac"
+	}
+	if bytes.HasPrefix(data, []byte("OggS")) {
+		return ".ogg"
+	}
+	if bytes.HasPrefix(data, []byte("ID3")) && len(data) >= 10 {
+		size := int(data[6]&0x7f)<<21 | int(data[7]&0x7f)<<14 | int(data[8]&0x7f)<<7 | int(data[9]&0x7f)
+		restAt := 10 + size
+		rest := data
+		if restAt > 0 && restAt < len(data) {
+			rest = data[restAt:]
+		} else {
+			rest = nil
+		}
+		if len(rest) >= 8 && bytes.Equal(rest[4:8], []byte("ftyp")) {
+			return ".m4a"
+		}
+		if len(rest) >= 2 && rest[0] == 0xFF && rest[1]&0xE0 == 0xE0 {
+			if rest[1]&0x06 == 0 {
+				return ".aac"
+			}
+			return ".mp3"
+		}
+		return ".mp3"
+	}
+	if len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WAVE")) {
+		return ".wav"
+	}
+	if len(data) >= 8 && bytes.Equal(data[4:8], []byte("ftyp")) {
+		return ".m4a"
+	}
+	if data[0] == 0xFF && data[1]&0xE0 == 0xE0 {
+		if data[1]&0x06 == 0 {
+			return ".aac"
+		}
+		return ".mp3"
+	}
+	return ""
 }
 
 // ParseAudioMetaFromBytes parses embedded metadata (ID3v2/MP3, FLAC, MP4, or Ogg/Opus header)

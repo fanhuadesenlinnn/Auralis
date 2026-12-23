@@ -454,16 +454,15 @@ func (s *Server) handleLXResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(tok, "ytm:") {
 		vid := strings.TrimPrefix(tok, "ytm:")
-		rawURL, err := resolveYouTubeAudioURL(r.Context(), vid, s.getOutboundProxyRaw())
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "YouTube Music 解析失败：" + err.Error()})
+		if !reYTMVideoID.MatchString(vid) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "YouTube Music 视频 ID 无效：" + vid})
 			return
 		}
-		ticketTok := putExtStreamTicket(rawURL, vid+".m4a", map[string]string{"User-Agent": extChromeUA}, true)
+		ticketTok := putYtdlpStreamTicket(vid, vid)
 		writeJSON(w, http.StatusOK, &lxsource.ResolveResult{
-			URL:       rawURL,
+			URL:       "https://music.youtube.com/watch?v=" + vid,
 			StreamURL: "/api/lx/stream?token=" + ticketTok,
-			Quality:   "128k",
+			Quality:   "bestaudio",
 			ScriptID:  "builtin-ytm",
 			Source:    "ytm",
 		})
@@ -491,6 +490,10 @@ func (s *Server) handleLXStream(w http.ResponseWriter, r *http.Request) {
 	var extraHeaders map[string]string
 	useProxy := false
 	if extT, ok := getExtStreamTicket(tok); ok {
+		if extT.YtdlpVideoID != "" {
+			s.serveYoutubeAudio(w, r, extT.YtdlpVideoID)
+			return
+		}
 		rawURL = extT.URL
 		name = extT.Name
 		extraHeaders = extT.Headers
@@ -580,7 +583,7 @@ var lxStreamHTTPClient = &http.Client{
 
 func hasAudioExt(name string) bool {
 	lower := strings.ToLower(name)
-	for _, ext := range []string{".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"} {
+	for _, ext := range []string{".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac", ".webm"} {
 		if strings.HasSuffix(lower, ext) {
 			return true
 		}
@@ -601,6 +604,8 @@ func extFromContentType(ct string) string {
 		return ".aac"
 	case strings.Contains(lower, "wav"):
 		return ".wav"
+	case strings.Contains(lower, "webm"):
+		return ".webm"
 	default:
 		return ".mp3"
 	}
@@ -828,6 +833,7 @@ type saveToLibraryResult struct {
 	Bytes              int64
 	LyricsSaved        bool
 	LyricsRelativePath string
+	Notes              []string
 }
 
 func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
@@ -858,6 +864,7 @@ func (s *Server) handleLXSaveToLibrary(w http.ResponseWriter, r *http.Request) {
 		"bytes":              res.Bytes,
 		"lyricsSaved":        res.LyricsSaved,
 		"lyricsRelativePath": res.LyricsRelativePath,
+		"notes":              res.Notes,
 	})
 }
 
@@ -931,17 +938,9 @@ func (s *Server) executeSaveToLibrary(ctx context.Context, body saveToLibraryPar
 				return saveToLibraryResult{}, http.StatusUnprocessableEntity, lxsource.ErrNoLosslessSource
 			}
 			vid := strings.TrimPrefix(tok, "ytm:")
-			u, err := resolveYouTubeAudioURL(ctx, vid, s.getOutboundProxyRaw())
-			if err != nil {
-				return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("YouTube Music 音频解析失败：%w", err)
-			}
-			rawURL = u
-			extraHeaders = map[string]string{
-				"User-Agent":          extChromeUA,
-				"X-Auralis-Use-Proxy": "1",
-			}
-			suggestedName = vid + ".m4a"
-			resolvedQuality = "128k"
+			rawURL = "https://music.youtube.com/watch?v=" + vid
+			suggestedName = vid
+			resolvedQuality = "bestaudio"
 		default:
 			if s.LX != nil {
 				if u, name, ok := s.LX.GetTicket(tok); ok {
@@ -1104,46 +1103,84 @@ func (s *Server) executeSaveFromExternalURL(
 		relParts = append(relParts, artistPart, albumPart)
 	}
 
-	// 3. Download audio stream
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return saveToLibraryResult{}, http.StatusBadGateway, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX library saver)")
-	useProxy := false
-	for k, v := range extraHeaders {
-		if strings.EqualFold(k, "X-Auralis-Use-Proxy") {
-			useProxy = v == "1" || strings.EqualFold(v, "true")
-			continue
+	// 3. Download audio. YouTube is fetched by yt-dlp so the original best audio stream is kept.
+	var audioRC io.ReadCloser
+	var fetchedCT string
+	var contentLen int64
+	ext := ""
+	if vid := youtubeVideoID(body.Token); vid != "" {
+		body.Quality = "bestaudio"
+		resolvedQuality = "bestaudio"
+		dir, mkErr := os.MkdirTemp("", "auralis-ytm-*")
+		if mkErr != nil {
+			return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("创建 YouTube 临时目录失败: %w", mkErr)
 		}
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			req.Header.Set(k, v)
+		defer func() { _ = os.RemoveAll(dir) }()
+		path, dlErr := runYtdlpDownload(ctx, "https://music.youtube.com/watch?v="+vid, dir, s.getOutboundProxyRaw())
+		if dlErr != nil {
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("YouTube 音频下载失败: %w", dlErr)
+		}
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("打开 YouTube 音频失败: %w", openErr)
+		}
+		info, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("读取 YouTube 音频大小失败: %w", statErr)
+		}
+		audioRC = f
+		contentLen = info.Size()
+		ext = strings.ToLower(filepath.Ext(path))
+		fetchedCT = contentTypeForExt(ext)
+		if onProgress != nil {
+			onProgress("downloading", contentLen, contentLen, 100)
+		}
+	} else {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return saveToLibraryResult{}, http.StatusBadGateway, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis LX library saver)")
+		useProxy := false
+		for k, v := range extraHeaders {
+			if strings.EqualFold(k, "X-Auralis-Use-Proxy") {
+				useProxy = v == "1" || strings.EqualFold(v, "true")
+				continue
+			}
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := s.extDownloadHTTPClient(useProxy).Do(req)
+		if err != nil {
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("音频下载失败: %w", err)
+		}
+		audioRC = resp.Body
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("音频地址拒绝访问或已失效（HTTP %d）", resp.StatusCode)
+		}
+		finalURL := strings.ToLower(resp.Request.URL.String())
+		upstreamCT := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(finalURL, "music.163.com/404") || strings.HasPrefix(upstreamCT, "text/") || strings.Contains(upstreamCT, "html") || strings.Contains(upstreamCT, "json") {
+			_ = resp.Body.Close()
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("下载到的不是音频（HTTP %d，Content-Type %s）", resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+		fetchedCT = resp.Header.Get("Content-Type")
+		contentLen = resp.ContentLength
+		ext = extFromContentType(fetchedCT)
+		if uParsed, err := url.Parse(rawURL); err == nil {
+			urlExt := strings.ToLower(filepath.Ext(uParsed.Path))
+			if hasAudioExt("a" + urlExt) {
+				ext = urlExt
+			}
+		}
+		if strings.Contains(strings.ToLower(resolvedQuality), "flac") {
+			ext = ".flac"
 		}
 	}
-	resp, err := s.extDownloadHTTPClient(useProxy).Do(req)
-	if err != nil {
-		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("LX 源接口音频下载失败：%w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("LX 源接口返回的音频拒绝访问或已失效（HTTP %d）", resp.StatusCode)
-	}
-	finalURL := strings.ToLower(resp.Request.URL.String())
-	upstreamCT := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(finalURL, "music.163.com/404") || strings.HasPrefix(upstreamCT, "text/") || strings.Contains(upstreamCT, "html") || strings.Contains(upstreamCT, "json") {
-		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("LX 源接口返回了网页或错误数据而非音频文件，已取消保存")
-	}
-
-	ext := extFromContentType(resp.Header.Get("Content-Type"))
-	if uParsed, err := url.Parse(rawURL); err == nil {
-		urlExt := strings.ToLower(filepath.Ext(uParsed.Path))
-		if hasAudioExt("a" + urlExt) {
-			ext = urlExt
-		}
-	}
-	if strings.Contains(strings.ToLower(resolvedQuality), "flac") {
-		ext = ".flac"
-	}
+	defer audioRC.Close()
 
 	filenamePattern := model.NormalizeFilenamePattern(targetSrc.FilenamePattern)
 	albumMode := model.NormalizeAlbumMode(targetSrc.AlbumMode)
@@ -1167,16 +1204,12 @@ func (s *Server) executeSaveFromExternalURL(
 		saveLyrics = *body.SaveLyrics
 	}
 
-	contentLen := resp.ContentLength
-	var dlBody io.Reader = resp.Body
-	if onProgress != nil {
+	var dlBody io.Reader = audioRC
+	if onProgress != nil && youtubeVideoID(body.Token) == "" {
 		onProgress("downloading", 0, contentLen, 0)
-		dlMaxPct := 95
-		if targetSrc.Type == model.SourceWebDAV {
-			dlMaxPct = 65
-		}
+		dlMaxPct := 100
 		dlBody = &progressReader{
-			r:     resp.Body,
+			r:     audioRC,
 			total: contentLen,
 			onChunk: func(done, total int64) {
 				pct := 0
@@ -1202,7 +1235,7 @@ func (s *Server) executeSaveFromExternalURL(
 		written, copyErr := io.Copy(tmpFile, dlBody)
 		closeErr := tmpFile.Close()
 		if copyErr != nil || closeErr != nil || written == 0 {
-			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("下载上游音频失败或文件为空")
+			return saveToLibraryResult{}, http.StatusBadGateway, ioCopyFailure("下载音频失败", copyErr, closeErr, written, contentLen)
 		}
 		// Sniff magic bytes to correct mismatched extensions (e.g. 30s MP3 stream saved as .flac)
 		if actualExt := detectAudioExtFromMagic(tmpPath); actualExt != "" && actualExt != ext {
@@ -1212,19 +1245,21 @@ func (s *Server) executeSaveFromExternalURL(
 				ext = actualExt
 			}
 		}
-		// Standardize Bilibili/YTM streams (.m4s/.webm/.opus) to .m4a with metadata tags via ffmpeg.
-		if shouldRemuxExternalStream(rawURL, resp.Header.Get("Content-Type"), ext, body) {
-			if remuxDir, mkErr := os.MkdirTemp("", ".auralis-remux-*"); mkErr == nil {
-				defer func() { _ = os.RemoveAll(remuxDir) }()
-				if remuxedPath, remuxExt, rErr := s.remuxExternalAudioFile(ctx, tmpPath, remuxDir, ext, body.Title, body.Artist, body.Album); rErr == nil {
-					if info, sErr := os.Stat(remuxedPath); sErr == nil && info.Size() > 0 {
-						_ = os.Remove(tmpPath)
-						tmpPath = remuxedPath
-						ext = remuxExt
-						written = info.Size()
-					}
-				}
-			}
+		tagOpt, tagCleanup := s.gatherIngestTags(ctx, body, saveLyrics)
+		defer tagCleanup()
+		embeddedPath, embeddedExt, embeddedSize, embedCleanup, embedMiss, embErr := s.embedDownloadedAudio(ctx, tmpPath, ext, tagOpt, shouldRemuxExternalStream(rawURL, fetchedCT, ext, body))
+		defer embedCleanup()
+		if embErr != nil {
+			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("写入标签时保留原音轨失败: %w", embErr)
+		}
+		if embedMiss != "" {
+			tagOpt.Misses = append(tagOpt.Misses, embedMiss)
+		}
+		if embeddedPath != tmpPath {
+			_ = os.Remove(tmpPath)
+			tmpPath = embeddedPath
+			ext = embeddedExt
+			written = embeddedSize
 		}
 		// Inspect audio metadata BEFORE uploading so VIP 30s-60s trial clips and bait-and-switch files are rejected early.
 		parsedMeta, hasParsedMeta := scanner.ReadAudioMetadata(tmpPath)
@@ -1281,6 +1316,9 @@ func (s *Server) executeSaveFromExternalURL(
 		if putErr != nil {
 			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("上传音频到 WebDAV 失败: %w", putErr)
 		}
+		if err := s.writeWebDAVCoverSidecar(ctx, targetSrc, relParts, tagOpt); err != nil {
+			tagOpt.Misses = append(tagOpt.Misses, "封面文件上传失败："+err.Error())
+		}
 
 		// Parse embedded tags from local temp file before building indexed track
 		title := strings.TrimSpace(body.Title)
@@ -1324,6 +1362,15 @@ func (s *Server) executeSaveFromExternalURL(
 				bitRate = meta.BitRate
 			}
 			embeddedCover = meta.HasEmbeddedArt
+		}
+		if year == 0 && tagOpt.Year > 0 {
+			year = tagOpt.Year
+		}
+		if genre == "" && tagOpt.Genre != "" {
+			genre = tagOpt.Genre
+		}
+		if album == "" && tagOpt.Album != "" && albumMode != model.AlbumModeFolder {
+			album = tagOpt.Album
 		}
 		if albumMode == model.AlbumModeFolder {
 			album = folderAlbum
@@ -1375,15 +1422,17 @@ func (s *Server) executeSaveFromExternalURL(
 		lyricsSaved := false
 		lyricsRelPath := ""
 		if saveLyrics {
-			lrcRaw := ""
-			if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok && strings.TrimSpace(cached) != "" {
-				lrcRaw = cached
-			} else if s.Scraper != nil {
-				lrcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-				if fetched, _, err := s.Scraper.Fetch(lrcCtx, tr); err == nil && strings.TrimSpace(fetched) != "" {
-					lrcRaw = fetched
+			lrcRaw := tagOpt.Lyrics
+			if strings.TrimSpace(lrcRaw) == "" && !tagOpt.LyricsChecked {
+				if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok && strings.TrimSpace(cached) != "" {
+					lrcRaw = cached
+				} else if s.Scraper != nil {
+					lrcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+					if fetched, _, err := s.Scraper.Fetch(lrcCtx, tr); err == nil && strings.TrimSpace(fetched) != "" {
+						lrcRaw = fetched
+					}
+					cancel()
 				}
-				cancel()
 			}
 			if strings.TrimSpace(lrcRaw) != "" {
 				lrcParts := append(append([]string{}, relParts...), baseName+".lrc")
@@ -1398,6 +1447,11 @@ func (s *Server) executeSaveFromExternalURL(
 			}
 		}
 
+		if !tr.HasCover && len(tagOpt.CoverBody) > 0 {
+			if path, err := s.SaveTrackCoverToCache(tr.ID, tagOpt.CoverBody, tagOpt.CoverType); err == nil && path != "" {
+				tr.HasCover = true
+			}
+		}
 		if !tr.HasCover && strings.TrimSpace(body.Cover) != "" {
 			if s.cacheExternalTrackCover(ctx, tr.ID, body.Cover) {
 				tr.HasCover = true
@@ -1431,6 +1485,7 @@ func (s *Server) executeSaveFromExternalURL(
 			Bytes:              written,
 			LyricsSaved:        lyricsSaved,
 			LyricsRelativePath: lyricsRelPath,
+			Notes:              tagOpt.Misses,
 		}, http.StatusCreated, nil
 	}
 
@@ -1470,7 +1525,7 @@ func (s *Server) executeSaveFromExternalURL(
 	written, copyErr := io.Copy(tmpFile, dlBody)
 	closeErr := tmpFile.Close()
 	if copyErr != nil || closeErr != nil || written == 0 {
-		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("写入音频文件失败或文件为空")
+		return saveToLibraryResult{}, http.StatusBadGateway, ioCopyFailure("写入音频文件失败", copyErr, closeErr, written, contentLen)
 	}
 	if actualExt := detectAudioExtFromMagic(tmpPath); actualExt != "" && actualExt != ext {
 		newTmp := strings.TrimSuffix(tmpPath, filepath.Ext(tmpPath)) + actualExt
@@ -1482,21 +1537,23 @@ func (s *Server) executeSaveFromExternalURL(
 			}
 		}
 	}
-	// Standardize Bilibili/YTM streams (.m4s/.webm/.opus) to .m4a with metadata tags via ffmpeg.
-	if shouldRemuxExternalStream(rawURL, resp.Header.Get("Content-Type"), ext, body) {
-		if remuxDir, mkErr := os.MkdirTemp(absTargetDir, ".auralis-remux-*"); mkErr == nil {
-			defer func() { _ = os.RemoveAll(remuxDir) }()
-			if remuxedPath, remuxExt, rErr := s.remuxExternalAudioFile(ctx, tmpPath, remuxDir, ext, body.Title, body.Artist, body.Album); rErr == nil {
-				if info, sErr := os.Stat(remuxedPath); sErr == nil && info.Size() > 0 {
-					_ = os.Remove(tmpPath)
-					tmpPath = remuxedPath
-					ext = remuxExt
-					written = info.Size()
-					if nextFinal, fErr := filepath.Abs(filepath.Join(absTargetDir, baseName+ext)); fErr == nil && strings.HasPrefix(nextFinal, absRoot+string(os.PathSeparator)) {
-						absFinal = nextFinal
-					}
-				}
-			}
+	tagOpt, tagCleanup := s.gatherIngestTags(ctx, body, saveLyrics)
+	defer tagCleanup()
+	embeddedPath, embeddedExt, embeddedSize, embedCleanup, embedMiss, embErr := s.embedDownloadedAudio(ctx, tmpPath, ext, tagOpt, shouldRemuxExternalStream(rawURL, fetchedCT, ext, body))
+	defer embedCleanup()
+	if embErr != nil {
+		return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("写入标签时保留原音轨失败: %w", embErr)
+	}
+	if embedMiss != "" {
+		tagOpt.Misses = append(tagOpt.Misses, embedMiss)
+	}
+	if embeddedPath != tmpPath {
+		_ = os.Remove(tmpPath)
+		tmpPath = embeddedPath
+		ext = embeddedExt
+		written = embeddedSize
+		if nextFinal, fErr := filepath.Abs(filepath.Join(absTargetDir, baseName+ext)); fErr == nil && strings.HasPrefix(nextFinal, absRoot+string(os.PathSeparator)) {
+			absFinal = nextFinal
 		}
 	}
 	preMeta, hasPreMeta := scanner.ReadAudioMetadata(tmpPath)
@@ -1548,6 +1605,16 @@ func (s *Server) executeSaveFromExternalURL(
 	if tr.Duration == 0 && body.Duration > 0 {
 		tr.Duration = body.Duration
 	}
+	if tr.Year == 0 && tagOpt.Year > 0 {
+		tr.Year = tagOpt.Year
+	}
+	if strings.TrimSpace(tr.Genre) == "" && tagOpt.Genre != "" {
+		tr.Genre = tagOpt.Genre
+	}
+	if albumMode != model.AlbumModeFolder && tr.Album == "" && tagOpt.Album != "" {
+		tr.Album = tagOpt.Album
+		metaChanged = true
+	}
 	if metaChanged {
 		tr.ArtistID = scanner.StableID("ar", strings.ToLower(tr.Artist))
 		if albumMode != model.AlbumModeFolder && tr.Album != "" {
@@ -1559,16 +1626,21 @@ func (s *Server) executeSaveFromExternalURL(
 	// 6. Optionally fetch and write sidecar .lrc lyrics file alongside the saved audio file
 	lyricsSaved := false
 	lyricsRelPath := ""
+	if err := writeLocalCoverSidecar(absRoot, absTargetDir, tagOpt); err != nil {
+		tagOpt.Misses = append(tagOpt.Misses, "封面文件保存失败："+err.Error())
+	}
 	if saveLyrics {
-		lrcRaw := ""
-		if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok && strings.TrimSpace(cached) != "" {
-			lrcRaw = cached
-		} else if s.Scraper != nil {
-			lrcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			if fetched, _, err := s.Scraper.Fetch(lrcCtx, tr); err == nil && strings.TrimSpace(fetched) != "" {
-				lrcRaw = fetched
+		lrcRaw := tagOpt.Lyrics
+		if strings.TrimSpace(lrcRaw) == "" && !tagOpt.LyricsChecked {
+			if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok && strings.TrimSpace(cached) != "" {
+				lrcRaw = cached
+			} else if s.Scraper != nil {
+				lrcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				if fetched, _, err := s.Scraper.Fetch(lrcCtx, tr); err == nil && strings.TrimSpace(fetched) != "" {
+					lrcRaw = fetched
+				}
+				cancel()
 			}
-			cancel()
 		}
 		if strings.TrimSpace(lrcRaw) != "" {
 			absLrc, lrcPathErr := filepath.Abs(filepath.Join(absTargetDir, baseName+".lrc"))
@@ -1597,12 +1669,17 @@ func (s *Server) executeSaveFromExternalURL(
 		}
 	}
 
+	if !tr.HasCover && len(tagOpt.CoverBody) > 0 {
+		if path, err := s.SaveTrackCoverToCache(tr.ID, tagOpt.CoverBody, tagOpt.CoverType); err == nil && path != "" {
+			tr.HasCover = true
+		}
+	}
 	if !tr.HasCover && strings.TrimSpace(body.Cover) != "" {
 		if s.cacheExternalTrackCover(ctx, tr.ID, body.Cover) {
 			tr.HasCover = true
 		}
 	}
-	if !tr.HasCover && strings.TrimSpace(body.Cover) == "" {
+	if !tr.HasCover && strings.TrimSpace(body.Cover) == "" && len(tagOpt.CoverBody) == 0 {
 		if s.tryAutoFetchBestCover(ctx, tr) {
 			tr.HasCover = true
 		}
@@ -1631,6 +1708,7 @@ func (s *Server) executeSaveFromExternalURL(
 		Bytes:              written,
 		LyricsSaved:        lyricsSaved,
 		LyricsRelativePath: lyricsRelPath,
+		Notes:              tagOpt.Misses,
 	}, http.StatusCreated, nil
 }
 
@@ -1659,27 +1737,6 @@ func sanitizeSubDirParts(subDir string) []string {
 		}
 	}
 	return out
-}
-
-func contentTypeForExt(ext string) string {
-	switch strings.ToLower(ext) {
-	case ".flac":
-		return "audio/flac"
-	case ".mp3":
-		return "audio/mpeg"
-	case ".m4a", ".mp4":
-		return "audio/mp4"
-	case ".wav":
-		return "audio/wav"
-	case ".ogg":
-		return "audio/ogg"
-	case ".aac":
-		return "audio/aac"
-	case ".opus":
-		return "audio/opus"
-	default:
-		return "application/octet-stream"
-	}
 }
 
 // nodeAvailable tells the settings UI whether the server can spawn the JS host.

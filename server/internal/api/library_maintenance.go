@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"openmusic/server/internal/fingerprint"
 	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/model"
 	"openmusic/server/internal/store"
@@ -211,15 +212,40 @@ func (s *Server) handleAutoCleanDuplicates(w http.ResponseWriter, r *http.Reques
 	}
 	var body struct {
 		DeleteFiles *bool `json:"deleteFiles"`
+		Confirm     bool  `json:"confirm"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if !body.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "删除曲库里的文件前需要确认。只会删除音频指纹判定为同一条录音的副本"})
+		return
 	}
 	deleteFiles := true
 	if body.DeleteFiles != nil {
 		deleteFiles = *body.DeleteFiles
 	}
+	runner := s.getMaintRunner()
+	if !runner.tryStart("duplicates", 0, "正在用音频指纹核对重复录音") {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有维护任务在跑：" + runner.snapshot().Message})
+		return
+	}
+	go s.cleanConfirmedDuplicates(deleteFiles)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"started": true,
+		"message": "已开始核对。只有指纹确认是同一条录音才会删除文件，现场版会留下",
+	})
+}
 
+func (s *Server) cleanConfirmedDuplicates(deleteFiles bool) {
+	runner := s.getMaintRunner()
+	defer func() {
+		if rec := recover(); rec != nil {
+			runner.finish(fmt.Sprintf("核对中断：%v", rec))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	defer cancel()
 	tracks := s.Store.ListTracks(model.TrackQuery{})
 	groups := make(map[string][]model.Track)
 	for _, tr := range tracks {
@@ -238,7 +264,14 @@ func (s *Server) handleAutoCleanDuplicates(w http.ResponseWriter, r *http.Reques
 
 	groupsCleaned := 0
 	tracksRemoved := 0
+	skipped := 0
 	var bytesFreed int64
+	var notes []string
+	note := func(msg string) {
+		if len(notes) < 6 {
+			notes = append(notes, msg)
+		}
+	}
 
 	for _, group := range groups {
 		if len(group) < 2 {
@@ -246,6 +279,14 @@ func (s *Server) handleAutoCleanDuplicates(w http.ResponseWriter, r *http.Reques
 		}
 		keeper, ok := store.PickBestTrack(group, 0)
 		if !ok {
+			runner.advance(0)
+			continue
+		}
+		keeperFP, kErr := s.fingerprintOf(ctx, keeper)
+		if kErr != nil {
+			skipped += len(group) - 1
+			note(fmt.Sprintf("「%s」保留文件的指纹失败：%s", keeper.Title, kErr.Error()))
+			runner.advance(0)
 			continue
 		}
 		cleanedInGroup := 0
@@ -253,35 +294,77 @@ func (s *Server) handleAutoCleanDuplicates(w http.ResponseWriter, r *http.Reques
 			if dup.ID == keeper.ID {
 				continue
 			}
+			dupFP, dErr := s.fingerprintOf(ctx, dup)
+			if dErr != nil {
+				skipped++
+				note(fmt.Sprintf("「%s」副本指纹失败：%s", dup.Title, dErr.Error()))
+				continue
+			}
+			score := fingerprint.Similarity(keeperFP, dupFP)
+			if score < fingerprint.SameRecording {
+				skipped++
+				note(fmt.Sprintf("「%s」指纹相似度 %.0f%%，不是同一条录音，已留下", dup.Title, score*100))
+				continue
+			}
 			_ = s.Store.RebindTrackReferences(dup.ID, dup.CanonicalKey, keeper)
 			if deleteFiles && dup.Location != "" && dup.Location != keeper.Location {
-				if dup.SourceType == model.SourceWebDAV {
-					if src, err := s.Store.GetSource(dup.SourceID); err == nil && s.WebDAV != nil {
-						_ = s.WebDAV.DeleteFile(r.Context(), dup.Location, src)
-					}
-				} else if dup.SourceType == model.SourceLocal {
-					_ = os.Remove(dup.Location)
+				delErr := s.deleteTrackFile(ctx, dup)
+				if delErr != nil {
+					skipped++
+					note(fmt.Sprintf("「%s」文件删除失败：%s", dup.Title, delErr.Error()))
+					continue
 				}
 			}
-			if err := s.Store.DeleteTrack(dup.ID); err == nil {
-				s.invalidateCoverCache(dup.ID)
-				tracksRemoved++
-				bytesFreed += dup.Size
-				cleanedInGroup++
+			if err := s.Store.DeleteTrack(dup.ID); err != nil {
+				skipped++
+				note(fmt.Sprintf("「%s」曲库记录删除失败：%s", dup.Title, err.Error()))
+				continue
 			}
+			s.invalidateCoverCache(dup.ID)
+			_ = s.Store.SetMeta(fingerprintMetaKey(dup.ID), "")
+			tracksRemoved++
+			bytesFreed += dup.Size
+			cleanedInGroup++
 		}
 		if cleanedInGroup > 0 {
 			groupsCleaned++
 		}
+		runner.advance(1)
 	}
 	if tracksRemoved > 0 {
 		s.cleanOrphanCovers()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"groupsCleaned": groupsCleaned,
-		"tracksRemoved": tracksRemoved,
-		"bytesFreed":    bytesFreed,
-	})
+	msg := fmt.Sprintf("核对完成：清理 %d 组，删除 %d 首同一录音，跳过 %d 首。跳过的是现场版、指纹失败或文件删不掉的副本", groupsCleaned, tracksRemoved, skipped)
+	if len(notes) > 0 {
+		msg += "。" + strings.Join(notes, "；")
+	}
+	runner.finish(msg)
+}
+
+func (s *Server) deleteTrackFile(ctx context.Context, tr model.Track) error {
+	if tr.Location == "" {
+		return nil
+	}
+	switch tr.SourceType {
+	case model.SourceWebDAV:
+		if s.WebDAV == nil {
+			return fmt.Errorf("WebDAV 未连接")
+		}
+		src, err := s.Store.GetSource(tr.SourceID)
+		if err != nil {
+			return fmt.Errorf("曲库来源不存在：%w", err)
+		}
+		if err := s.WebDAV.DeleteFile(ctx, tr.Location, src); err != nil {
+			return err
+		}
+	case model.SourceLocal:
+		if err := os.Remove(tr.Location); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	default:
+		return fmt.Errorf("来源 %s 没有可删除的文件", tr.SourceType)
+	}
+	return nil
 }
 
 // fetchNetEasePublicLyrics queries NetEase Cloud Music's public search & lyric

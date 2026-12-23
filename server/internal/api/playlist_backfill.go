@@ -655,16 +655,7 @@ func (m *downloadManager) tryTier2FallbackDownload(
 				if ctx.Err() != nil {
 					return saveToLibraryResult{}, ctx.Err()
 				}
-				rawURL, rErr := resolveYouTubeAudioURL(ctx, cand.hit.ID, m.srv.getOutboundProxyRaw())
-				if rErr != nil {
-					lastErr = rErr
-					continue
-				}
-				headers := map[string]string{
-					"User-Agent":          extChromeUA,
-					"X-Auralis-Use-Proxy": "1",
-				}
-				if res, dErr := tryDownload(rawURL, headers, cand.hit); dErr == nil {
+				if res, dErr := tryDownload("https://music.youtube.com/watch?v="+cand.hit.ID, nil, cand.hit); dErr == nil {
 					return res, nil
 				} else {
 					lastErr = dErr

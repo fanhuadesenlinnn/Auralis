@@ -73,22 +73,22 @@ type ScanState struct {
 
 // Server exposes REST API endpoints, WebSocket Connect, and static Web UI.
 type Server struct {
-	Cfg            config.Config
-	Store          store.Store
-	WebDAV         *webdav.Client
-	Scraper        lyrics.Scraper
-	Enricher       *metadata.Enricher
-	Hub            *connect.Hub
-	LX             *lxsource.Manager
-	Podcasts       *podcast.Manager
-	Sessions       *auth.SessionManager
-	TranscodeCache *transcode.Cache
-	dlMgr          *downloadManager
-	scanMu         sync.Mutex
-	scanning       bool
-	scanState      ScanState
-	loginMu        sync.Mutex
-	loginFails     map[string][]time.Time
+	Cfg                config.Config
+	Store              store.Store
+	WebDAV             *webdav.Client
+	Scraper            lyrics.Scraper
+	Enricher           *metadata.Enricher
+	Hub                *connect.Hub
+	LX                 *lxsource.Manager
+	Podcasts           *podcast.Manager
+	Sessions           *auth.SessionManager
+	TranscodeCache     *transcode.Cache
+	dlMgr              *downloadManager
+	scanMu             sync.Mutex
+	scanning           bool
+	scanState          ScanState
+	loginMu            sync.Mutex
+	loginFails         map[string][]time.Time
 	coverMu            sync.Mutex
 	coverFlights       map[string]*coverFlight
 	coverNeg           map[string]time.Time
@@ -127,10 +127,6 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 		coverNeg:       make(map[string]time.Time),
 	}
 	s.dlMgr = newDownloadManager(s)
-	s.Podcasts = podcast.NewManager(cfg.DataDir, s.overseasHTTPClient)
-	if s.Podcasts != nil {
-		s.Podcasts.StartAutoRefresh(2 * time.Hour)
-	}
 	s.applyOutboundProxyToClients()
 	s.startExtractTmpSweeper()
 	return s
@@ -450,6 +446,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
 	mux.HandleFunc("/api/settings/ext-sources", s.requireAdmin(s.handleExtSourcesSettings))
+	mux.HandleFunc("/api/settings/acoustid", s.requireAdmin(s.handleAcoustidSettings))
+	mux.HandleFunc("/api/identify", s.protect(s.handleIdentifyUpload))
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
 	mux.HandleFunc("/api/backup/export", s.requireAdmin(s.handleBackupExport))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
@@ -482,7 +480,6 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/lx/", s.protect(s.handleLX))
 	mux.HandleFunc("/api/extract/probe", s.protect(s.handleExtractProbe))
 	mux.HandleFunc("/api/extract/download", s.protect(s.handleExtractDownload))
-	s.registerPodcastRoutes(mux)
 }
 
 var (
@@ -2074,6 +2071,15 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "identify" {
+		s.handleIdentifyTrack(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "replaygain" {
+		s.handleReplayGain(w, r, id)
+		return
+	}
+
 	// GET /api/tracks/{id}/similar
 	if len(parts) == 2 && parts[1] == "similar" {
 		if r.Method != http.MethodGet {
@@ -2375,12 +2381,42 @@ func (s *Server) handleSmartPlaylists(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	library := s.Store.ListTracks(model.TrackQuery{})
+	var lossless, recentAdded, unplayed []model.Track
+	cutoff := time.Now().Add(-30 * 24 * time.Hour)
+	for _, tr := range library {
+		if tr.Unavailable {
+			continue
+		}
+		if store.IsLosslessTrack(tr) {
+			lossless = append(lossless, tr)
+		}
+		if !tr.AddedAt.IsZero() && tr.AddedAt.After(cutoff) {
+			recentAdded = append(recentAdded, tr)
+		}
+		if tr.PlayCount == 0 {
+			unplayed = append(unplayed, tr)
+		}
+	}
+	if len(lossless) > 200 {
+		lossless = lossless[:200]
+	}
+	if len(recentAdded) > 200 {
+		recentAdded = recentAdded[:200]
+	}
+	if len(unplayed) > 200 {
+		unplayed = unplayed[:200]
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"playlists": []model.SmartPlaylist{
 			makeSmart("smart-daily", "今日推荐", "根据每日种子生成的个性化精选", daily),
 			makeSmart("smart-frequent", "最近常听", "按播放次数排序的高频曲目", frequent),
 			makeSmart("smart-recent", "最近播放", "最近聆听过的曲目记录", recent),
 			makeSmart("smart-starred", "我的收藏", "已标星喜爱的全部歌曲", starred),
+			makeSmart("smart-lossless", "无损", "曲库里的无损文件", lossless),
+			makeSmart("smart-added", "最近加入", "最近 30 天入库的歌", recentAdded),
+			makeSmart("smart-unplayed", "还没听过", "播放次数为 0 的歌", unplayed),
 		},
 	})
 }
