@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#fa243c" />
+  <meta name="theme-color" content="#e0233a" />
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Auralis</title>
   <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link id="dynamicFavicon" rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
   <script>
     (function () {
@@ -17,12 +17,22 @@
         var resolved = mode === 'system'
           ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
           : mode;
-        var accent = localStorage.getItem('openmusic-accent') === 'emerald' ? 'emerald' : 'crimson';
+        var rawAccent = localStorage.getItem('openmusic-accent') || 'crimson';
+        var validAccents = { crimson: 1, emerald: 1, indigo: 1, amber: 1, dynamic: 1 };
+        var accent = validAccents[rawAccent] ? rawAccent : 'crimson';
         var root = document.documentElement;
         root.setAttribute('data-theme-mode', mode);
         root.setAttribute('data-theme', resolved);
         root.setAttribute('data-accent', accent);
         root.style.colorScheme = resolved;
+        var metaColors = {
+          dark: { crimson: '#e0233a', emerald: '#10b981', indigo: '#6366f1', amber: '#d97706', dynamic: '#e0233a' },
+          light: { crimson: '#d60017', emerald: '#0d8a60', indigo: '#4f46e5', amber: '#b45309', dynamic: '#d60017' }
+        };
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta && metaColors[resolved] && metaColors[resolved][accent]) {
+          meta.setAttribute('content', metaColors[resolved][accent]);
+        }
       } catch (e) {}
     })();
   </script>
@@ -35,7 +45,9 @@
     <aside class="sidebar" id="sidebar" aria-label="主导航">
       <div class="brand">
         <div class="brand-left">
-          <img src="/icons/icon.svg" alt="Auralis" class="brand-icon" />
+          <svg class="brand-icon" viewBox="0 0 512 512" role="img" aria-label="Auralis">
+            <path d="M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z" fill="#ffffff"/>
+          </svg>
           <span class="brand-name">Auralis</span>
         </div>
         <button id="sidebarCollapseBtn" class="icon-btn" type="button" title="折叠 / 展开侧边栏" aria-label="折叠侧边栏">
@@ -153,13 +165,40 @@
               <button id="menuSettingsBtn" class="user-menu-item" type="button" role="menuitem">媒体库与设置</button>
               <button id="menuScanBtn" class="user-menu-item" type="button" role="menuitem">扫描更新曲库</button>
               <div class="user-menu-sep" role="separator"></div>
-              <button id="menuAccentBtn" class="user-menu-item" type="button" role="menuitem">
-                <span class="accent-dot" aria-hidden="true"></span>
-                <span id="accentLabel">切换至翡翠绿</span>
-              </button>
-              <button id="menuThemeBtn" class="user-menu-item" type="button" role="menuitem">
-                <span id="themeLabel">外观：跟随系统</span>
-              </button>
+              <div class="user-menu-section" role="group" aria-label="主题色选择">
+                <div class="user-menu-section-head">
+                  <span>主题色</span>
+                  <span id="menuAccentCurrentName" class="user-menu-section-val">绯红</span>
+                </div>
+                <div class="menu-accent-strip" role="radiogroup" aria-label="主题色">
+                  <button type="button" role="radio" aria-checked="true" class="menu-accent-swatch swatch-crimson active" data-accent-pick="crimson" title="绯红" aria-label="绯红">
+                    <svg class="swatch-check" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="menu-accent-swatch swatch-emerald" data-accent-pick="emerald" title="松石绿" aria-label="松石绿">
+                    <svg class="swatch-check" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="menu-accent-swatch swatch-indigo" data-accent-pick="indigo" title="靛蓝" aria-label="靛蓝">
+                    <svg class="swatch-check" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="menu-accent-swatch swatch-amber" data-accent-pick="amber" title="琥珀金" aria-label="琥珀金">
+                    <svg class="swatch-check" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="menu-accent-swatch swatch-dynamic" data-accent-pick="dynamic" title="跟随封面" aria-label="跟随封面">
+                    <svg class="swatch-sparkle" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="user-menu-section" role="group" aria-label="外观模式">
+                <div class="user-menu-section-head">
+                  <span>外观</span>
+                  <span id="menuThemeCurrentName" class="user-menu-section-val">跟随系统</span>
+                </div>
+                <div class="menu-theme-seg" role="radiogroup" aria-label="外观模式">
+                  <button type="button" role="radio" aria-checked="true" class="menu-theme-btn active" data-theme-mode="system">自动</button>
+                  <button type="button" role="radio" aria-checked="false" class="menu-theme-btn" data-theme-mode="dark">深色</button>
+                  <button type="button" role="radio" aria-checked="false" class="menu-theme-btn" data-theme-mode="light">浅色</button>
+                </div>
+              </div>
               <div class="user-menu-sep" role="separator"></div>
               <button id="menuShortcutsBtn" class="user-menu-item" type="button" role="menuitem">键盘快捷键 (?)</button>
               <button id="menuOnboardingBtn" class="user-menu-item" type="button" role="menuitem">欢迎导览</button>
@@ -447,7 +486,11 @@
   <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="登录 Auralis">
     <div class="auth-card">
       <div class="auth-brand">
-        <div class="auth-logo" aria-hidden="true">♫</div>
+        <div class="auth-logo" aria-hidden="true">
+          <svg class="brand-icon auth-brand-icon" viewBox="0 0 512 512">
+            <path d="M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z" fill="#ffffff"/>
+          </svg>
+        </div>
         <div>
           <h2>登录 Auralis</h2>
           <p>请输入管理员或听众账号以访问个人音乐库</p>

@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { applyAmbientColor, defaultAccentRGB, extractCoverColor } from './color.js';
+import { applyAmbientColor, extractCoverColor } from './color.js';
 import { ConnectClient } from './connect.js';
 import { buildLyricsModel, computeEntryProgress, findActiveLyricIndex, formatTime, parsePlainLyrics } from './lrc.js';
 import { OfflineCacheManager } from './offline.js';
@@ -187,6 +187,9 @@ const state = {
   cmdSeq: 0,
   lyricsSeq: 0,
   ambientSeq: 0,
+  dynamicSeq: 0,
+  dynamicSourceRgb: null,
+  dynamicPalette: null,
   lastFocusedEl: null,
   cmdOpen: false,
   cmdItems: [],
@@ -255,8 +258,8 @@ const els = {
   userMenuPopover: $('userMenuPopover'),
   menuSettingsBtn: $('menuSettingsBtn'),
   menuScanBtn: $('menuScanBtn'),
-  menuAccentBtn: $('menuAccentBtn'),
-  menuThemeBtn: $('menuThemeBtn'),
+  menuAccentCurrentName: $('menuAccentCurrentName'),
+  menuThemeCurrentName: $('menuThemeCurrentName'),
   menuShortcutsBtn: $('menuShortcutsBtn'),
   menuOnboardingBtn: $('menuOnboardingBtn'),
   menuUserInfo: $('menuUserInfo'),
@@ -333,8 +336,6 @@ const els = {
   mobileSearchInput: $('mobileSearchInput'),
   sidebarImportPlBtn: $('sidebarImportPlBtn'),
   newPlaylistBtn: $('newPlaylistBtn'),
-  accentLabel: $('accentLabel'),
-  themeLabel: $('themeLabel'),
   toast: $('toast'),
   sideDrawer: $('sideDrawer'),
   closeDrawerBtn: $('closeDrawerBtn'),
@@ -468,6 +469,9 @@ function refreshTrackCoverInUI(trackId, res = null) {
     }
     renderNowPlaying();
     if (state.stageOpen) renderStage();
+    if (getAccent() === 'dynamic') {
+      syncDynamicAccentFromTrack(cur, curCover);
+    }
   }
   state.searchCache = null;
 }
@@ -640,8 +644,16 @@ function getTimeGreeting() {
 
 async function applyAmbientFromCover(coverUrl) {
   const seq = ++state.ambientSeq;
+  if (!coverUrl || coverUrl.endsWith('.svg') || coverUrl.startsWith('data:')) {
+    applyAmbientColor(getAccentDefaultRGB());
+    return;
+  }
   const rgb = await extractCoverColor(coverUrl);
   if (state.ambientSeq !== seq) return;
+  if (isColorFallbackRGB(rgb)) {
+    applyAmbientColor(getAccentDefaultRGB());
+    return;
+  }
   applyAmbientColor(rgb);
 }
 
@@ -730,6 +742,9 @@ const player = new Player($('audioEl'), {
     highlightPlayingRows();
     publishConnectState(true);
     savePlaybackSession(true);
+    if (getAccent() === 'dynamic') {
+      syncDynamicAccentFromTrack(track, cover);
+    }
     if (state.view === 'home' || state.stageOpen) {
       applyAmbientFromCover(cover);
     }
@@ -1347,8 +1362,140 @@ function renderAudioEqPopover() {
 }
 
 const THEME_MODE_LABELS = { system: '跟随系统', dark: '深色', light: '浅色' };
+const ACCENT_ORDER = ['crimson', 'emerald', 'indigo', 'amber', 'dynamic'];
+const ACCENT_PRESETS = {
+  crimson: {
+    id: 'crimson',
+    label: '绯红',
+    desc: '经典冷萃红',
+    swatchClass: 'swatch-crimson',
+    dark: { accent: '#e0233a', gradStart: '#ff4d67', gradEnd: '#d6002b', rgb: [224, 35, 58] },
+    light: { accent: '#d60017', gradStart: '#ff4d67', gradEnd: '#d6002b', rgb: [214, 0, 23] },
+  },
+  emerald: {
+    id: 'emerald',
+    label: '松石绿',
+    desc: '低眩光青翠',
+    swatchClass: 'swatch-emerald',
+    dark: { accent: '#10b981', gradStart: '#2dd4bf', gradEnd: '#059669', rgb: [16, 185, 129] },
+    light: { accent: '#0d8a60', gradStart: '#14b8a6', gradEnd: '#059669', rgb: [13, 138, 96] },
+  },
+  indigo: {
+    id: 'indigo',
+    label: '靛蓝',
+    desc: '录音室静谧蓝',
+    swatchClass: 'swatch-indigo',
+    dark: { accent: '#6366f1', gradStart: '#818cf8', gradEnd: '#4f46e5', rgb: [99, 102, 241] },
+    light: { accent: '#4f46e5', gradStart: '#6366f1', gradEnd: '#4338ca', rgb: [79, 70, 229] },
+  },
+  amber: {
+    id: 'amber',
+    label: '琥珀金',
+    desc: '黑胶暖金调',
+    swatchClass: 'swatch-amber',
+    dark: { accent: '#d97706', gradStart: '#fbbf24', gradEnd: '#d97706', rgb: [217, 119, 6] },
+    light: { accent: '#b45309', gradStart: '#f59e0b', gradEnd: '#b45309', rgb: [180, 83, 9] },
+  },
+  dynamic: {
+    id: 'dynamic',
+    label: '跟随封面',
+    desc: '随播放专辑取色',
+    swatchClass: 'swatch-dynamic',
+    dark: { accent: '#e0233a', gradStart: '#ff4d67', gradEnd: '#d6002b', rgb: [224, 35, 58] },
+    light: { accent: '#d60017', gradStart: '#ff4d67', gradEnd: '#d6002b', rgb: [214, 0, 23] },
+  },
+};
+
+const DYNAMIC_ACCENT_PROPS = [
+  '--accent',
+  '--accent-hover',
+  '--accent-soft',
+  '--accent-glow',
+  '--accent-text',
+  '--brand-grad-start',
+  '--brand-grad-end',
+];
+
+const BRAND_NOTE_SVG_PATH =
+  'M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z';
+
 let _themeMediaBound = false;
 let _themeTransitionTimer = null;
+let _faviconTimer = null;
+let _lastFaviconKey = '';
+
+function clampNumber(v, min, max) {
+  return Math.min(max, Math.max(min, v));
+}
+
+function rgbToHsl(r, g, b) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  const l = (max + min) / 2;
+  if (d === 0) return { h: 0, s: 0, l: l * 100 };
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
+  else if (max === gn) h = ((bn - rn) / d + 2) * 60;
+  else h = ((rn - gn) / d + 4) * 60;
+  return { h, s: s * 100, l: l * 100 };
+}
+
+function hslToRgb(h, s, l) {
+  const hn = (((h % 360) + 360) % 360) / 360;
+  const sn = clampNumber(s, 0, 100) / 100;
+  const ln = clampNumber(l, 0, 100) / 100;
+  if (sn === 0) {
+    const gray = Math.round(ln * 255);
+    return [gray, gray, gray];
+  }
+  const hue2rgb = (p, q, t) => {
+    let tn = t;
+    if (tn < 0) tn += 1;
+    if (tn > 1) tn -= 1;
+    if (tn < 1 / 6) return p + (q - p) * 6 * tn;
+    if (tn < 1 / 2) return q;
+    if (tn < 2 / 3) return p + (q - p) * (2 / 3 - tn) * 6;
+    return p;
+  };
+  const q = ln < 0.5 ? ln * (1 + sn) : ln + sn - ln * sn;
+  const p = 2 * ln - q;
+  return [
+    Math.round(hue2rgb(p, q, hn + 1 / 3) * 255),
+    Math.round(hue2rgb(p, q, hn) * 255),
+    Math.round(hue2rgb(p, q, hn - 1 / 3) * 255),
+  ];
+}
+
+function rgbToHex(r, g, b) {
+  return (
+    '#' +
+    [r, g, b]
+      .map((n) => clampNumber(Math.round(n), 0, 255).toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function isColorFallbackRGB(rgb) {
+  if (!Array.isArray(rgb) || rgb.length !== 3) return true;
+  return (
+    (rgb[0] === 250 && rgb[1] === 36 && rgb[2] === 60) ||
+    (rgb[0] === 29 && rgb[1] === 185 && rgb[2] === 84)
+  );
+}
+
+function normalizeAccent(raw) {
+  return Object.prototype.hasOwnProperty.call(ACCENT_PRESETS, raw) ? raw : 'crimson';
+}
+
+function getAccent() {
+  const raw = document.documentElement.getAttribute('data-accent') || localStorage.getItem('openmusic-accent') || 'crimson';
+  return normalizeAccent(raw);
+}
 
 function getThemeMode() {
   const raw = document.documentElement.getAttribute('data-theme-mode') || localStorage.getItem('openmusic-theme') || 'system';
@@ -1358,6 +1505,210 @@ function getThemeMode() {
 function resolveTheme(mode) {
   if (mode === 'dark' || mode === 'light') return mode;
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function getAccentDefaultRGB() {
+  const accent = getAccent();
+  const resolved = resolveTheme(getThemeMode());
+  if (accent === 'dynamic' && state.dynamicPalette?.rgb) {
+    return state.dynamicPalette.rgb;
+  }
+  const preset = ACCENT_PRESETS[accent] || ACCENT_PRESETS.crimson;
+  return (preset[resolved] || preset.dark).rgb;
+}
+
+function getActiveBrandColors() {
+  const accent = getAccent();
+  const resolved = resolveTheme(getThemeMode());
+  if (accent === 'dynamic' && state.dynamicPalette) {
+    return {
+      accent: state.dynamicPalette.accent,
+      gradStart: state.dynamicPalette.gradStart,
+      gradEnd: state.dynamicPalette.gradEnd,
+    };
+  }
+  const preset = ACCENT_PRESETS[accent] || ACCENT_PRESETS.crimson;
+  const spec = preset[resolved] || preset.dark;
+  return {
+    accent: spec.accent,
+    gradStart: spec.gradStart,
+    gradEnd: spec.gradEnd,
+  };
+}
+
+function buildBrandSvgDataUri(gradStart, gradEnd) {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">` +
+    `<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">` +
+    `<stop offset="0%" stop-color="${gradStart}"/>` +
+    `<stop offset="100%" stop-color="${gradEnd}"/>` +
+    `</linearGradient></defs>` +
+    `<rect width="512" height="512" rx="112" fill="url(#bg)"/>` +
+    `<path d="${BRAND_NOTE_SVG_PATH}" fill="#ffffff"/>` +
+    `</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function updateDynamicFavicon({ immediate = false } = {}) {
+  const applyNow = () => {
+    _faviconTimer = null;
+    const { accent, gradStart, gradEnd } = getActiveBrandColors();
+    const key = `${accent}|${gradStart}|${gradEnd}`;
+    if (key === _lastFaviconKey) return;
+    _lastFaviconKey = key;
+
+    const uri = buildBrandSvgDataUri(gradStart, gradEnd);
+    let iconLink = document.getElementById('dynamicFavicon') || document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+    if (!iconLink) {
+      iconLink = document.createElement('link');
+      iconLink.id = 'dynamicFavicon';
+      iconLink.rel = 'icon';
+      iconLink.type = 'image/svg+xml';
+      document.head.appendChild(iconLink);
+    }
+    iconLink.setAttribute('href', uri);
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', accent);
+    }
+
+    if (!player.currentTrack()) {
+      if (els.playerCover) els.playerCover.src = uri;
+      if (els.stageCover) els.stageCover.src = uri;
+    }
+  };
+
+  if (_faviconTimer) {
+    clearTimeout(_faviconTimer);
+    _faviconTimer = null;
+  }
+  if (immediate) applyNow();
+  else _faviconTimer = setTimeout(applyNow, 80);
+}
+
+function clearDynamicAccentProps() {
+  const style = document.documentElement.style;
+  for (const prop of DYNAMIC_ACCENT_PROPS) {
+    style.removeProperty(prop);
+  }
+  state.dynamicPalette = null;
+}
+
+function relativeLuminance(r, g, b) {
+  const [rn, gn, bn] = [r, g, b].map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * rn + 0.7152 * gn + 0.0722 * bn;
+}
+
+function buildDynamicAccentPalette(rgb, resolvedTheme) {
+  if (!Array.isArray(rgb) || rgb.length !== 3 || isColorFallbackRGB(rgb)) return null;
+  const { h, s, l } = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  if (!Number.isFinite(h) || s < 12) return null;
+
+  const isLight = resolvedTheme === 'light';
+
+  if (isLight) {
+    const accentS = clampNumber(s, 48, 74);
+    let accentL = clampNumber(l, 34, 44);
+    let accentRgb = hslToRgb(h, accentS, accentL);
+    // Ensure WCAG AA (>= 4.5:1) contrast against white button text & light surface
+    while (accentL > 22 && (1.05 / (relativeLuminance(...accentRgb) + 0.05)) < 4.5) {
+      accentL -= 2;
+      accentRgb = hslToRgb(h, accentS, accentL);
+    }
+    const hoverRgb = hslToRgb(h, accentS, Math.max(18, accentL - 6));
+    const gradStartRgb = hslToRgb((h + 10) % 360, clampNumber(accentS + 4, 50, 78), clampNumber(accentL + 14, 44, 58));
+    const gradEndRgb = hslToRgb((h + 352) % 360, clampNumber(accentS + 4, 48, 76), clampNumber(accentL - 4, 24, 42));
+    const accentHex = rgbToHex(...accentRgb);
+    return {
+      rgb: accentRgb,
+      accent: accentHex,
+      hover: rgbToHex(...hoverRgb),
+      soft: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, 0.12)`,
+      glow: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, 0.22)`,
+      text: accentHex,
+      gradStart: rgbToHex(...gradStartRgb),
+      gradEnd: rgbToHex(...gradEndRgb),
+    };
+  }
+
+  const accentS = clampNumber(s, 42, 72);
+  let accentL = clampNumber(l, 44, 54);
+  let accentRgb = hslToRgb(h, accentS, accentL);
+  // Ensure crisp white button ink contrast (>= 3.6:1 even for bright yellow/green hues)
+  while (accentL > 28 && (1.05 / (relativeLuminance(...accentRgb) + 0.05)) < 3.6) {
+    accentL -= 2;
+    accentRgb = hslToRgb(h, accentS, accentL);
+  }
+  const hoverRgb = hslToRgb(h, accentS, Math.max(24, accentL - 6));
+  const textRgb = hslToRgb(h, clampNumber(accentS + 6, 48, 78), 68);
+  const gradStartRgb = hslToRgb((h + 10) % 360, clampNumber(accentS + 8, 50, 80), clampNumber(accentL + 12, 48, 66));
+  const gradEndRgb = hslToRgb((h + 352) % 360, clampNumber(accentS + 4, 46, 76), clampNumber(accentL - 6, 28, 48));
+  return {
+    rgb: accentRgb,
+    accent: rgbToHex(...accentRgb),
+    hover: rgbToHex(...hoverRgb),
+    soft: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, 0.16)`,
+    glow: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, 0.34)`,
+    text: rgbToHex(...textRgb),
+    gradStart: rgbToHex(...gradStartRgb),
+    gradEnd: rgbToHex(...gradEndRgb),
+  };
+}
+
+function applyDynamicAccentFromRgb(rgb) {
+  if (getAccent() !== 'dynamic') return;
+  const resolved = resolveTheme(getThemeMode());
+  const palette = buildDynamicAccentPalette(rgb, resolved);
+  if (!palette) {
+    clearDynamicAccentProps();
+    updateDynamicFavicon();
+    return;
+  }
+  const style = document.documentElement.style;
+  style.setProperty('--accent', palette.accent);
+  style.setProperty('--accent-hover', palette.hover);
+  style.setProperty('--accent-soft', palette.soft);
+  style.setProperty('--accent-glow', palette.glow);
+  style.setProperty('--accent-text', palette.text);
+  style.setProperty('--brand-grad-start', palette.gradStart);
+  style.setProperty('--brand-grad-end', palette.gradEnd);
+  state.dynamicPalette = palette;
+  updateDynamicFavicon();
+  if (!['album', 'artist', 'playlist', 'smart'].includes(state.view)) {
+    applyAmbientColor(palette.rgb);
+  }
+}
+
+async function syncDynamicAccentFromTrack(track, overrideCoverUrl = null) {
+  const seq = ++state.dynamicSeq;
+  if (getAccent() !== 'dynamic') return;
+  if (!track) {
+    state.dynamicSourceRgb = null;
+    clearDynamicAccentProps();
+    updateDynamicFavicon();
+    return;
+  }
+  const coverUrl = overrideCoverUrl || track.cover || api.coverUrl(track.id);
+  if (!coverUrl || coverUrl.endsWith('.svg') || coverUrl.startsWith('data:')) {
+    state.dynamicSourceRgb = null;
+    clearDynamicAccentProps();
+    updateDynamicFavicon();
+    return;
+  }
+  const rgb = await extractCoverColor(coverUrl);
+  if (state.dynamicSeq !== seq || getAccent() !== 'dynamic') return;
+  if (isColorFallbackRGB(rgb)) {
+    state.dynamicSourceRgb = null;
+    clearDynamicAccentProps();
+    updateDynamicFavicon();
+    return;
+  }
+  state.dynamicSourceRgb = rgb;
+  applyDynamicAccentFromRgb(rgb);
 }
 
 function initTheme() {
@@ -1387,15 +1738,25 @@ function applyTheme(mode, { animate = false } = {}) {
   root.setAttribute('data-theme', resolved);
   root.style.colorScheme = resolved;
   localStorage.setItem('openmusic-theme', normalized);
-  if (els.themeLabel) {
+  if (els.menuThemeCurrentName) {
     const suffix = normalized === 'system' ? `（${resolved === 'dark' ? '深色' : '浅色'}）` : '';
-    els.themeLabel.textContent = `外观：${THEME_MODE_LABELS[normalized]}${suffix}`;
+    els.menuThemeCurrentName.textContent = `${THEME_MODE_LABELS[normalized]}${suffix}`;
   }
   document.querySelectorAll('[data-theme-mode]').forEach((btn) => {
     const active = btn.dataset.themeMode === normalized;
     btn.classList.toggle('active', active);
     if (btn.getAttribute('role') === 'radio') btn.setAttribute('aria-checked', String(active));
   });
+  if (getAccent() === 'dynamic') {
+    if (state.dynamicSourceRgb && player.currentTrack()) {
+      applyDynamicAccentFromRgb(state.dynamicSourceRgb);
+    } else {
+      clearDynamicAccentProps();
+      updateDynamicFavicon();
+    }
+  } else {
+    updateDynamicFavicon();
+  }
 }
 
 function toggleTheme() {
@@ -1410,33 +1771,63 @@ function toggleTheme() {
 
 function initAccent() {
   const saved = localStorage.getItem('openmusic-accent') || 'crimson';
-  applyAccent(saved);
+  applyAccent(saved, { immediateFavicon: true });
 }
 
-function applyAccent(accent) {
-  const normalized = accent === 'emerald' ? 'emerald' : 'crimson';
+function applyAccent(accent, { toast = false, immediateFavicon = false } = {}) {
+  const normalized = normalizeAccent(accent);
+  const preset = ACCENT_PRESETS[normalized] || ACCENT_PRESETS.crimson;
+  state.dynamicSeq += 1;
+
+  if (normalized !== 'dynamic') {
+    state.dynamicSourceRgb = null;
+    clearDynamicAccentProps();
+  }
+
   document.documentElement.setAttribute('data-accent', normalized);
   localStorage.setItem('openmusic-accent', normalized);
-  if (els.accentLabel) els.accentLabel.textContent = normalized === 'emerald' ? '切换至绯红' : '切换至翡翠绿';
-  const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) {
-    metaTheme.setAttribute('content', normalized === 'emerald' ? '#1db954' : '#fa243c');
+
+  if (els.menuAccentCurrentName) {
+    els.menuAccentCurrentName.textContent = preset.label;
   }
   document.querySelectorAll('[data-accent-pick]').forEach((btn) => {
     const active = btn.dataset.accentPick === normalized;
     btn.classList.toggle('active', active);
     if (btn.getAttribute('role') === 'radio') btn.setAttribute('aria-checked', String(active));
   });
+
   const cur = player.currentTrack();
-  if (cur) applyAmbientFromCover(cur.cover || api.coverUrl(cur.id));
-  else applyAmbientColor(defaultAccentRGB());
+  if (normalized === 'dynamic') {
+    if (cur) {
+      syncDynamicAccentFromTrack(cur);
+    } else {
+      state.dynamicSourceRgb = null;
+      clearDynamicAccentProps();
+      updateDynamicFavicon({ immediate: immediateFavicon });
+      applyAmbientColor(getAccentDefaultRGB());
+    }
+  } else {
+    updateDynamicFavicon({ immediate: true });
+    if ((state.view === 'home' || state.stageOpen) && cur) {
+      applyAmbientFromCover(cur.cover || api.coverUrl(cur.id));
+    } else {
+      applyAmbientColor(getAccentDefaultRGB());
+    }
+  }
+
+  if (toast) {
+    const msg = normalized === 'dynamic'
+      ? (cur ? '主题色已切换为：跟随封面' : '已开启跟随封面（播放曲目后自动取色）')
+      : `主题色已切换为：${preset.label}`;
+    showToast(msg, 'success');
+  }
 }
 
 function toggleAccent() {
-  const cur = document.documentElement.getAttribute('data-accent');
-  const next = cur === 'emerald' ? 'crimson' : 'emerald';
-  applyAccent(next);
-  showToast(next === 'emerald' ? '已切换至翡翠绿' : '已切换至绯红', 'success');
+  const cur = getAccent();
+  const idx = ACCENT_ORDER.indexOf(cur);
+  const next = ACCENT_ORDER[(idx + 1) % ACCENT_ORDER.length];
+  applyAccent(next, { toast: true });
 }
 
 function closeUserMenu() {
@@ -1482,6 +1873,12 @@ function syncPlayerIdleState() {
   const hasTrack = Boolean(player.currentTrack());
   els.playerBar?.classList.toggle('is-idle', !hasTrack);
   document.body.classList.toggle('player-idle', !hasTrack);
+  if (!hasTrack) {
+    const { gradStart, gradEnd } = getActiveBrandColors();
+    const uri = buildBrandSvgDataUri(gradStart, gradEnd);
+    if (els.playerCover) els.playerCover.src = uri;
+    if (els.stageCover) els.stageCover.src = uri;
+  }
 }
 
 function syncPlayerStarBtn() {
@@ -2365,7 +2762,7 @@ function renderNowPlaying() {
     });
     els.drawerNow.innerHTML = `
       <div class="now-cover-wrap" id="nowCoverOpenShow" title="查看播客节目">
-        <img class="now-cover" src="${escapeHtml(cur.cover || '/icons/icon.svg')}" alt="" />
+        <img class="now-cover" src="${escapeHtml(cur.cover || COVER_FALLBACK_URI)}" alt="" />
       </div>
       <div class="now-header-row">
         <div style="min-width:0">
@@ -3688,14 +4085,14 @@ async function renderCmdPalette(rawQuery) {
     ...primaryActions,
     ...navActions,
     ...(isAdminUser() ? [{ kind: 'action', title: '扫描更新曲库', sub: '增量扫描索引新增音乐文件', run: () => triggerScan() }] : []),
-    { kind: 'action', title: '切换主题强调色', sub: '绯红 / 翡翠绿', run: () => toggleAccent() },
+    { kind: 'action', title: '切换主题强调色', sub: '绯红 / 松石绿 / 靛蓝 / 琥珀金 / 跟随封面', run: () => toggleAccent() },
     { kind: 'action', title: '切换外观模式', sub: '跟随系统 / 深色 / 浅色', run: () => toggleTheme() },
   ];
 
   const items = [];
   if (!q) {
     for (const pl of state.playlists.slice(0, 5)) {
-      items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg', data: pl });
+      items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI, data: pl });
     }
     primaryActions.forEach((a) => items.push(a));
   } else {
@@ -3711,7 +4108,7 @@ async function renderCmdPalette(rawQuery) {
       items.push({ kind: 'album', title: al.name, sub: `专辑 · ${al.artist}`, cover: api.coverUrl(al.coverId || al.id), data: al });
     }
     for (const pl of (res.playlists || []).slice(0, 3)) {
-      items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg', data: pl });
+      items.push({ kind: 'playlist', title: pl.name, sub: `播放列表 · ${pl.trackCount} 首`, cover: pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI, data: pl });
     }
     const lower = q.toLowerCase();
     for (const a of quickActions) {
@@ -3820,7 +4217,7 @@ function renderSidebarPlaylistsDOM() {
       (pl) => `
       <div class="pl-nav-item ${activePlId === pl.id ? 'active' : ''}" data-playlist-id="${escapeHtml(pl.id)}" role="button" tabindex="0" title="${escapeHtml(pl.name)} (${pl.trackCount} 首)">
         <div class="pl-nav-thumb-wrap">
-          <img class="pl-nav-thumb" src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" />
+          <img class="pl-nav-thumb" src="${pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI}" alt="" loading="lazy" />
           <button class="pl-nav-quick-play" data-pl-quick-play="${escapeHtml(pl.id)}" title="立即播放" type="button">▶</button>
         </div>
         <div class="pl-nav-meta">
@@ -4240,7 +4637,7 @@ function updateStickyTopbar(scrollTop = 0) {
 
 async function renderOfflineLibrary(opts = {}) {
   setViewTitle('离线曲库');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   const cached = offline.listCached();
   const tracks = cached.map((item) => offline.toTrack(item)).filter(Boolean);
   const quotaBytes = Math.max(1, offline.getQuotaMB() * 1024 * 1024);
@@ -4350,7 +4747,7 @@ async function renderHome() {
   // Build 2x3 Quick-Access Grid items (Smart Playlists + Recent Albums)
   const quickItems = [];
   for (const sp of state.smartPlaylists) {
-    const cover = sp.tracks?.[0] ? api.coverUrl(sp.tracks[0].id) : '/icons/icon.svg';
+    const cover = sp.tracks?.[0] ? api.coverUrl(sp.tracks[0].id) : COVER_FALLBACK_URI;
     quickItems.push({
       kind: 'smart',
       id: sp.id,
@@ -4377,7 +4774,7 @@ async function renderHome() {
   } else if (quickItems[0]) {
     applyAmbientFromCover(quickItems[0].cover);
   } else {
-    applyAmbientColor(defaultAccentRGB());
+    applyAmbientColor(getAccentDefaultRGB());
   }
 
   const heroPool = albums.slice(0, 5);
@@ -4746,7 +5143,7 @@ async function renderSmartPlaylistDetail(id) {
   const sp = state.smartPlaylists.find((p) => p.id === id);
   if (!sp) return navigate('home');
   const tracks = sp.tracks || [];
-  const cover = tracks[0] ? api.coverUrl(tracks[0].id) : '/icons/icon.svg';
+  const cover = tracks[0] ? api.coverUrl(tracks[0].id) : COVER_FALLBACK_URI;
   applyAmbientFromCover(cover);
   setViewTitle(sp.name);
   els.viewContainer.innerHTML = `
@@ -4772,7 +5169,7 @@ async function renderSmartPlaylistDetail(id) {
 async function renderLibraryHub() {
   const seq = state.navSeq;
   setViewTitle('资料库');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   const plRes = await api.playlists().catch(() => ({ playlists: [] }));
   if (state.navSeq !== seq) return;
   const playlists = plRes.playlists || [];
@@ -4802,7 +5199,7 @@ async function renderLibraryHub() {
       </div>
       ${playlists.length ? `<div class="album-grid">${playlists.map((pl) => `
         <div class="album-card" data-lib-pl="${escapeHtml(pl.id)}">
-          <div class="album-cover-wrap"><img src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" /></div>
+          <div class="album-cover-wrap"><img src="${pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI}" alt="" loading="lazy" /></div>
           <div class="album-title">${escapeHtml(pl.name)}</div>
           <div class="album-sub">${pl.trackCount || 0} 首曲目</div>
         </div>`).join('')}</div>` : '<div class="empty-state"><p style="margin:0">还没有播放列表</p></div>'}
@@ -4820,7 +5217,7 @@ async function renderLibraryHub() {
 async function renderAlbums() {
   const seq = state.navSeq;
   setViewTitle('专辑');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   const res = await api.albums({ sort: 'name' });
   if (state.navSeq !== seq) return;
   const albums = res.albums || [];
@@ -4991,7 +5388,7 @@ async function renderAlbumDetail(id) {
 async function renderArtists() {
   const seq = state.navSeq;
   setViewTitle('艺人');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   const res = await api.artists();
   if (state.navSeq !== seq) return;
   const artists = res.artists || [];
@@ -5116,7 +5513,7 @@ let tracksScrollObserver = null;
 async function renderTracks(append = false) {
   const seq = state.navSeq;
   setViewTitle('歌曲');
-  if (!append) applyAmbientColor(defaultAccentRGB());
+  if (!append) applyAmbientColor(getAccentDefaultRGB());
   if (tracksScrollObserver) {
     tracksScrollObserver.disconnect();
     tracksScrollObserver = null;
@@ -5368,7 +5765,7 @@ async function renderStats(rangeOverride = null) {
   if (rangeOverride) state.statsRange = rangeOverride;
   const range = state.statsRange || '30d';
   setViewTitle('听歌统计');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   const data = await api.stats(range);
   if (state.navSeq !== seq) return;
 
@@ -5426,7 +5823,7 @@ async function renderStats(rangeOverride = null) {
           ${topArtists.slice(0, 8).map((ar) => `
             <div class="artist-card" data-stats-artist="${escapeHtml(ar.artistId || '')}">
               <div class="artist-avatar-wrap">
-                <img src="${ar.coverId ? api.coverUrl(ar.coverId) : '/icons/icon.svg'}" alt="" class="artist-avatar" loading="lazy" />
+                <img src="${ar.coverId ? api.coverUrl(ar.coverId) : COVER_FALLBACK_URI}" alt="" class="artist-avatar" loading="lazy" />
               </div>
               <div class="album-title">${escapeHtml(ar.name)}</div>
               <div class="album-sub">${ar.playCount} 次播放${ar.totalDuration ? ` · ${formatTotalDuration(ar.totalDuration)}` : ''}</div>
@@ -5440,7 +5837,7 @@ async function renderStats(rangeOverride = null) {
           ${topAlbums.slice(0, 8).map((al) => `
             <div class="album-card" data-stats-album="${escapeHtml(al.albumId || '')}">
               <div class="album-cover-wrap">
-                <img src="${al.coverId ? api.coverUrl(al.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" />
+                <img src="${al.coverId ? api.coverUrl(al.coverId) : COVER_FALLBACK_URI}" alt="" loading="lazy" />
               </div>
               <div class="album-title">${escapeHtml(al.name)}</div>
               <div class="album-sub">${escapeHtml(al.artist || '')} · ${al.playCount} 次播放</div>
@@ -5475,7 +5872,7 @@ async function renderStats(rangeOverride = null) {
 async function renderPlaylistsView() {
   const seq = state.navSeq;
   setViewTitle('播放列表');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   await refreshSidebarPlaylists();
   if (state.navSeq !== seq) return;
   els.viewContainer.innerHTML = `
@@ -5491,7 +5888,7 @@ async function renderPlaylistsView() {
                 (pl) => `
               <div class="album-card" data-pl-id="${escapeHtml(pl.id)}">
                 <div class="album-cover-wrap">
-                  <img src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" />
+                  <img src="${pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI}" alt="" loading="lazy" />
                   <button class="card-play-overlay" data-play-pl="${escapeHtml(pl.id)}" title="立即播放歌单" type="button">
                     <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
                   </button>
@@ -5545,7 +5942,7 @@ async function renderPlaylistDetail(id, opts = {}) {
   const showBackfillBar = missingTracks.length > 0 || (isAdmin && upgradeableTracks.length > 0);
   const primaryActionLabel = missingTracks.length > 0 ? '一键补齐' : '升级无损';
 
-  const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : '/icons/icon.svg';
+  const cover = playlist.coverId ? api.coverUrl(playlist.coverId) : COVER_FALLBACK_URI;
   applyAmbientFromCover(cover);
   setViewTitle(playlist.name, { hideLarge: true });
   const totalSec = tracks.reduce((s, t) => s + (Number(t.duration) || 0), 0);
@@ -5740,7 +6137,7 @@ async function renderSearch(q, opts = {}) {
   if (els.globalSearch && els.globalSearch.value !== query) els.globalSearch.value = query;
   if (els.mobileSearchInput && els.mobileSearchInput.value !== query) els.mobileSearchInput.value = query;
   setViewTitle(query ? `搜索：${query}` : genre ? `浏览：${genre}` : lossless ? '无损精选' : '搜索与浏览');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
 
   let data;
   let controller = null;
@@ -6053,7 +6450,7 @@ async function renderSearch(q, opts = {}) {
       const pl = topResult.playlist;
       topCardHtml = `
         <div class="top-result-card" id="topResultCard" data-top-type="playlist">
-          <img class="top-result-cover" src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" />
+          <img class="top-result-cover" src="${pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI}" alt="" />
           <h3 class="top-result-title">${highlightQuery(pl.name, query)}</h3>
           <div class="top-result-sub">
             <span class="badge badge-accent">最佳匹配 · 歌单</span>
@@ -6137,7 +6534,7 @@ async function renderSearch(q, opts = {}) {
 
   const playlistsHtml = playlists.length
     ? `<div class="section-block"><h2 class="section-title" style="margin-bottom:14px">歌单 (${playlists.length})</h2>
-        <div class="album-grid">${playlists.map((pl) => `<div class="album-card" data-search-playlist="${escapeHtml(pl.id)}"><div class="album-cover-wrap"><img src="${pl.coverId ? api.coverUrl(pl.coverId) : '/icons/icon.svg'}" alt="" loading="lazy" /></div><div class="album-title">${highlightQuery(pl.name, query)}</div><div class="album-sub">${pl.trackCount} 首曲目</div></div>`).join('')}</div></div>`
+        <div class="album-grid">${playlists.map((pl) => `<div class="album-card" data-search-playlist="${escapeHtml(pl.id)}"><div class="album-cover-wrap"><img src="${pl.coverId ? api.coverUrl(pl.coverId) : COVER_FALLBACK_URI}" alt="" loading="lazy" /></div><div class="album-title">${highlightQuery(pl.name, query)}</div><div class="album-sub">${pl.trackCount} 首曲目</div></div>`).join('')}</div></div>`
     : (tab === 'playlists' ? '<div class="empty-state"><p style="margin:0">没有找到匹配的歌单</p></div>' : '');
 
   const lyricsHtml = lyricMatches.length
@@ -6478,7 +6875,7 @@ async function renderSettings(opts = {}) {
   const seq = state.navSeq;
   const isAdmin = isAdminUser();
   setViewTitle(isAdmin ? '媒体库与设置' : '偏好设置');
-  applyAmbientColor(defaultAccentRGB());
+  applyAmbientColor(getAccentDefaultRGB());
   const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes, netSettings, extSourcesRes, ytCookiesRes] = await Promise.all([
     isAdmin ? api.sources().catch(() => ({ sources: [] })) : Promise.resolve({ sources: [] }),
     api.subsonicInfo(),
@@ -6689,8 +7086,8 @@ async function renderSettings(opts = {}) {
       `)}</div>
       ` : ''}
       <div class="panel-card" data-settings-cat="playback">
-        <h3>外观与歌词展示</h3>
-        <p class="panel-desc">支持跟随系统自动切换深浅外观，并自由选择主题强调色。</p>
+        <h3>外观与主题</h3>
+        <p class="panel-desc">统一磨砂玻璃视觉语言，支持深浅模式、四套精致主题色，以及随专辑封面实时取色的动态模式。</p>
         <div class="appearance-controls">
           <div class="appearance-block">
             <label class="appearance-label">外观模式</label>
@@ -6701,16 +7098,19 @@ async function renderSettings(opts = {}) {
             </div>
           </div>
           <div class="appearance-block">
-            <label class="appearance-label">主题强调色</label>
-            <div class="accent-pick-grid" role="radiogroup" aria-label="主题强调色">
-              <button type="button" role="radio" aria-checked="${curAccent === 'crimson'}" class="accent-pick-card ${curAccent === 'crimson' ? 'active' : ''}" data-accent-pick="crimson">
-                <span class="accent-swatch" style="background:#fa243c"></span>
-                <span class="accent-pick-text"><strong>绯红</strong><small>经典暖调</small></span>
-              </button>
-              <button type="button" role="radio" aria-checked="${curAccent === 'emerald'}" class="accent-pick-card ${curAccent === 'emerald' ? 'active' : ''}" data-accent-pick="emerald">
-                <span class="accent-swatch" style="background:#1db954"></span>
-                <span class="accent-pick-text"><strong>翡翠绿</strong><small>清透冷调</small></span>
-              </button>
+            <label class="appearance-label">主题色</label>
+            <div class="accent-pick-grid" role="radiogroup" aria-label="主题色">
+              ${ACCENT_ORDER.map((id) => {
+                const preset = ACCENT_PRESETS[id];
+                const isDynamic = id === 'dynamic';
+                const swatchInner = isDynamic
+                  ? '<svg class="swatch-sparkle" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>'
+                  : '';
+                return `<button type="button" role="radio" aria-checked="${curAccent === id}" class="accent-pick-card ${curAccent === id ? 'active' : ''}" data-accent-pick="${id}">
+                <span class="accent-swatch ${preset.swatchClass}">${swatchInner}</span>
+                <span class="accent-pick-text"><strong>${preset.label}</strong><small>${preset.desc}</small></span>
+              </button>`;
+              }).join('')}
             </div>
           </div>
         </div>
@@ -7296,8 +7696,7 @@ async function renderSettings(opts = {}) {
   els.viewContainer.querySelectorAll('[data-accent-pick]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const accent = btn.dataset.accentPick;
-      applyAccent(accent);
-      showToast(accent === 'emerald' ? '已切换至翡翠绿' : '已切换至绯红', 'success');
+      applyAccent(accent, { toast: true });
     });
   });
   $('settingLyricsFont')?.addEventListener('change', (e) => {
@@ -7922,7 +8321,7 @@ function buildTrackTableHTML(tracks, opts = {}) {
           const unavailable = Boolean(tr.unavailable);
           const lossless = !unavailable && isLosslessSuffix(tr.suffix);
           const isCached = !unavailable && offline.isCached(tr.id);
-          const coverSrc = tr.cover || (unavailable ? '/icons/icon.svg' : api.coverUrl(tr.id));
+          const coverSrc = tr.cover || (unavailable ? COVER_FALLBACK_URI : api.coverUrl(tr.id));
           const artistHtml = !unavailable && tr.artistId
             ? `<button class="meta-link" data-jump-artist="${escapeHtml(tr.artistId)}" type="button">${escapeHtml(tr.artist)}</button>`
             : escapeHtml(tr.artist);
@@ -10027,9 +10426,9 @@ function openWelcomeGuide(step = 0) {
     {
       eyebrow: 'MAKE IT YOURS',
       title: '选择你的视觉风味。',
-      body: 'Auralis 支持深色与浅色主题，以及两种强调色。封面颜色会动态融入主界面环境光。',
+      body: 'Auralis 支持深色与浅色外观，提供四套主题色与「跟随封面」动态取色，让音乐氛围自然融入界面。',
       art: '◐',
-      hints: ['深色', '浅色', '绯红 / 翡翠绿'],
+      hints: ['绯红 / 松石绿 / 靛蓝 / 琥珀金', '跟随封面动态取色'],
     },
     {
       eyebrow: 'YOU ARE READY',
@@ -10060,7 +10459,16 @@ function openWelcomeGuide(step = 0) {
             <button type="button" role="radio" aria-checked="${getThemeMode() === 'dark'}" class="appearance-seg-btn ${getThemeMode() === 'dark' ? 'active' : ''}" data-theme-mode="dark">深色</button>
             <button type="button" role="radio" aria-checked="${getThemeMode() === 'light'}" class="appearance-seg-btn ${getThemeMode() === 'light' ? 'active' : ''}" data-theme-mode="light">浅色</button>
           </div>
-          <button class="btn btn-secondary btn-sm" id="welcomeAccentBtn" type="button">切换强调色</button>
+          <div class="menu-accent-strip" role="radiogroup" aria-label="主题色">
+            ${ACCENT_ORDER.map((id) => {
+              const p = ACCENT_PRESETS[id];
+              const isCur = getAccent() === id;
+              const inner = id === 'dynamic'
+                ? '<svg class="swatch-sparkle" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>'
+                : '<svg class="swatch-check" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>';
+              return `<button type="button" role="radio" aria-checked="${isCur}" class="menu-accent-swatch ${p.swatchClass} ${isCur ? 'active' : ''}" data-accent-pick="${id}" title="${p.label}" aria-label="${p.label}">${inner}</button>`;
+            }).join('')}
+          </div>
         </div>` : ''}
       <div class="welcome-foot">
         <span class="welcome-dots">${dots}</span>
@@ -10089,7 +10497,9 @@ function openWelcomeGuide(step = 0) {
   els.modalCard?.querySelectorAll('[data-theme-mode]').forEach((btn) => {
     btn.addEventListener('click', () => applyTheme(btn.dataset.themeMode, { animate: true }));
   });
-  $('welcomeAccentBtn')?.addEventListener('click', () => toggleAccent());
+  els.modalCard?.querySelectorAll('[data-accent-pick]').forEach((btn) => {
+    btn.addEventListener('click', () => applyAccent(btn.dataset.accentPick, { toast: true }));
+  });
 }
 
 function bindEvents() {
@@ -10118,13 +10528,21 @@ function bindEvents() {
     closeUserMenu();
     triggerScan();
   });
-  els.menuAccentBtn?.addEventListener('click', () => {
-    closeUserMenu();
-    toggleAccent();
+  els.userMenuPopover?.querySelectorAll('[data-accent-pick]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      applyAccent(btn.dataset.accentPick, { toast: true });
+    });
   });
-  els.menuThemeBtn?.addEventListener('click', () => {
-    closeUserMenu();
-    toggleTheme();
+  els.userMenuPopover?.querySelectorAll('[data-theme-mode]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mode = btn.dataset.themeMode;
+      applyTheme(mode, { animate: true });
+      const resolved = resolveTheme(mode);
+      const extra = mode === 'system' ? `（当前${resolved === 'dark' ? '深色' : '浅色'}）` : '';
+      showToast(`外观已设为：${THEME_MODE_LABELS[mode]}${extra}`, 'success');
+    });
   });
   els.menuShortcutsBtn?.addEventListener('click', () => {
     closeUserMenu();
