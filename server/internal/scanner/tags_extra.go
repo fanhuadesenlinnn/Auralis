@@ -818,18 +818,80 @@ func parseOggFromBytes(data []byte, totalSize int64) (AudioMeta, bool) {
 	if len(info.commentBuf) > 0 {
 		parseVorbisComments(info.commentBuf, &out)
 	}
-	lastGranule := findLastOggGranule(data, info.serial)
-	if dur := computeOggDuration(info, lastGranule); dur > 0 {
-		out.Duration = dur
-		sz := totalSize
-		if sz <= 0 {
-			sz = int64(len(data))
-		}
-		if sz > 0 {
-			out.BitRate = int((sz * 8) / int64(dur) / 1000)
+	// Do NOT compute duration from a partial prefix buffer — granule positions
+	// inside the first 256 KiB only reflect the start of the stream and yield
+	// bogus short durations & huge bitrates. Only compute when the full file is
+	// present; callers with partial buffers should invoke ParseOggDurationFromTail.
+	if totalSize <= 0 || int64(len(data)) >= totalSize {
+		lastGranule := findLastOggGranule(data, info.serial)
+		if dur := computeOggDuration(info, lastGranule); dur > 0 {
+			out.Duration = dur
+			sz := totalSize
+			if sz <= 0 {
+				sz = int64(len(data))
+			}
+			if sz > 0 {
+				out.BitRate = int((sz * 8) / int64(dur) / 1000)
+			}
 		}
 	}
 	return out, true
+}
+
+// ParseOggDurationFromTail computes true Ogg Vorbis / Opus duration and average
+// bitrate using header bytes from the start of the file and tail bytes from the
+// end of the file (e.g. an HTTP Range request for the final 64 KiB on WebDAV).
+func ParseOggDurationFromTail(headBytes, tailBytes []byte, totalSize int64) (duration int, bitRate int, ok bool) {
+	if len(headBytes) < 27 || len(tailBytes) < 27 {
+		return 0, 0, false
+	}
+	info, valid := parseOggHeaders(headBytes)
+	if !valid {
+		return 0, 0, false
+	}
+	lastGranule := findLastOggGranule(tailBytes, info.serial)
+	dur := computeOggDuration(info, lastGranule)
+	if dur <= 0 {
+		return 0, 0, false
+	}
+	br := 0
+	if totalSize > 0 {
+		br = int((totalSize * 8) / int64(dur) / 1000)
+	}
+	return dur, br, true
+}
+
+// ParseMP4MetaFromTail scans a tail byte slice (e.g. final 256 KiB of a
+// non-faststart M4A/MP4 file) for a trailing "moov" box and extracts duration,
+// bitrate, and embedded metadata tags.
+func ParseMP4MetaFromTail(tailBytes []byte, totalSize int64) (AudioMeta, bool) {
+	if len(tailBytes) < 16 {
+		return AudioMeta{}, false
+	}
+	searchFrom := 4
+	for searchFrom < len(tailBytes) {
+		rel := bytes.Index(tailBytes[searchFrom:], []byte("moov"))
+		if rel < 0 {
+			break
+		}
+		pos := searchFrom + rel - 4
+		size := int64(binary.BigEndian.Uint32(tailBytes[pos : pos+4]))
+		boxEnd := int64(pos) + size
+		if size == 0 {
+			boxEnd = int64(len(tailBytes))
+		}
+		if size >= 8 && boxEnd <= int64(len(tailBytes)) {
+			var out AudioMeta
+			if parseMP4ContainerAt(bytes.NewReader(tailBytes), int64(pos), boxEnd, &out, nil, nil) {
+				if out.Duration > 0 && totalSize > 0 {
+					out.BitRate = int((totalSize * 8) / int64(out.Duration) / 1000)
+				}
+				return out, true
+			}
+		}
+		searchFrom = pos + 8
+	}
+	return AudioMeta{}, false
 }
 
 func extractOggLyrics(path string) (string, bool) {

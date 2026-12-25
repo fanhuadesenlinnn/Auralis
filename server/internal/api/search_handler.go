@@ -12,6 +12,7 @@ import (
 
 	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
 )
 
@@ -33,8 +34,10 @@ type LyricSearchHit struct {
 
 // SearchFacetCount summarizes a genre or year facet in the library/result set.
 type SearchFacetCount struct {
-	Value string `json:"value"`
-	Count int    `json:"count"`
+	Value    string   `json:"value"`
+	Count    int      `json:"count"`
+	CoverIDs []string `json:"coverIds,omitempty"`
+	SubLabel string   `json:"subLabel,omitempty"`
 }
 
 // SearchFacets exposes quick filter pills and zero-state browse categories.
@@ -60,6 +63,119 @@ type UnifiedSearchResponse struct {
 }
 
 var lrcTimePrefixRe = regexp.MustCompile(`\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]`)
+
+func buildSearchFacets(src []model.Track) SearchFacets {
+	type genreBucket struct {
+		count      int
+		coverCands []model.Track
+	}
+	gBuckets := make(map[string]*genreBucket)
+	yCounts := make(map[int]int)
+	losslessCount := 0
+	for _, tr := range src {
+		if store.IsLosslessTrack(tr) {
+			losslessCount++
+		}
+		if g := scanner.NormalizeGenre(tr.Genre); g != "" {
+			b, ok := gBuckets[g]
+			if !ok {
+				b = &genreBucket{}
+				gBuckets[g] = b
+			}
+			b.count++
+			if tr.HasCover {
+				b.coverCands = append(b.coverCands, tr)
+			}
+		}
+		if tr.Year > 1900 && tr.Year <= 2100 {
+			yCounts[tr.Year]++
+		}
+	}
+	genres := make([]SearchFacetCount, 0, len(gBuckets))
+	for k, b := range gBuckets {
+		var coverIDs []string
+		if len(b.coverCands) > 0 {
+			cands := b.coverCands
+			sort.SliceStable(cands, func(i, j int) bool {
+				if cands[i].Starred != cands[j].Starred {
+					return cands[i].Starred
+				}
+				if cands[i].PlayCount != cands[j].PlayCount {
+					return cands[i].PlayCount > cands[j].PlayCount
+				}
+				return cands[i].ID < cands[j].ID
+			})
+			seenAlbum := make(map[string]struct{}, 4)
+			for _, tr := range cands {
+				albKey := strings.TrimSpace(tr.AlbumID)
+				if albKey == "" {
+					albKey = tr.ID
+				}
+				if _, dup := seenAlbum[albKey]; dup {
+					continue
+				}
+				seenAlbum[albKey] = struct{}{}
+				coverIDs = append(coverIDs, tr.ID)
+				if len(coverIDs) >= 4 {
+					break
+				}
+			}
+		}
+		genres = append(genres, SearchFacetCount{
+			Value:    k,
+			Count:    b.count,
+			CoverIDs: coverIDs,
+			SubLabel: scanner.GenreSubLabel(k),
+		})
+	}
+	sort.Slice(genres, func(i, j int) bool {
+		if genres[i].Count != genres[j].Count {
+			return genres[i].Count > genres[j].Count
+		}
+		return strings.ToLower(genres[i].Value) < strings.ToLower(genres[j].Value)
+	})
+	if len(genres) > 20 {
+		genres = genres[:20]
+	}
+	years := make([]SearchFacetCount, 0, len(yCounts))
+	for k, v := range yCounts {
+		years = append(years, SearchFacetCount{Value: strconv.Itoa(k), Count: v})
+	}
+	sort.Slice(years, func(i, j int) bool { return years[i].Value > years[j].Value })
+	if len(years) > 10 {
+		years = years[:10]
+	}
+	return SearchFacets{Genres: genres, Years: years, LosslessCount: losslessCount}
+}
+
+func genreMatchesFilter(rawGenre, rawFilter, normFilter string) bool {
+	if rawFilter == "" {
+		return true
+	}
+	if normFilter != "" && strings.EqualFold(scanner.NormalizeGenre(rawGenre), normFilter) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(rawGenre), rawFilter)
+}
+
+func (s *Server) handleSearchFacets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	user := s.currentUsername(r)
+	allTracks := s.annotateStarred(user, s.Store.ListTracks(model.TrackQuery{}))
+	playCountByID := make(map[string]int)
+	for _, tr := range s.Store.ListFrequentTracks(user, 500) {
+		playCountByID[tr.ID] = tr.PlayCount
+	}
+	for i := range allTracks {
+		if c, ok := playCountByID[allTracks[i].ID]; ok {
+			allTracks[i].PlayCount = c
+		}
+	}
+	writeJSON(w, http.StatusOK, buildSearchFacets(allTracks))
+}
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -100,46 +216,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build library facets (when q is empty, reflects entire library for Browse view).
-	buildFacets := func(src []model.Track) SearchFacets {
-		gCounts := make(map[string]int)
-		yCounts := make(map[int]int)
-		losslessCount := 0
-		for _, tr := range src {
-			if store.IsLosslessTrack(tr) {
-				losslessCount++
-			}
-			if g := strings.TrimSpace(tr.Genre); g != "" {
-				gCounts[g]++
-			}
-			if tr.Year > 1900 && tr.Year <= 2100 {
-				yCounts[tr.Year]++
-			}
-		}
-		genres := make([]SearchFacetCount, 0, len(gCounts))
-		for k, v := range gCounts {
-			genres = append(genres, SearchFacetCount{Value: k, Count: v})
-		}
-		sort.Slice(genres, func(i, j int) bool {
-			if genres[i].Count != genres[j].Count {
-				return genres[i].Count > genres[j].Count
-			}
-			return strings.ToLower(genres[i].Value) < strings.ToLower(genres[j].Value)
-		})
-		if len(genres) > 12 {
-			genres = genres[:12]
-		}
-		years := make([]SearchFacetCount, 0, len(yCounts))
-		for k, v := range yCounts {
-			years = append(years, SearchFacetCount{Value: strconv.Itoa(k), Count: v})
-		}
-		sort.Slice(years, func(i, j int) bool { return years[i].Value > years[j].Value })
-		if len(years) > 10 {
-			years = years[:10]
-		}
-		return SearchFacets{Genres: genres, Years: years, LosslessCount: losslessCount}
-	}
-
 	// Zero-query Browse mode (no query and no active facet filters).
 	if rawQuery == "" && genreFilter == "" && yearFilter == 0 && !losslessOnly {
 		trCount, alCount, arCount, _ := s.Store.Counts()
@@ -151,7 +227,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			Artists:      []model.Artist{},
 			Playlists:    []model.Playlist{},
 			LyricMatches: []LyricSearchHit{},
-			Facets:       buildFacets(allTracks),
+			Facets:       buildSearchFacets(allTracks),
 			Totals: map[string]int{
 				"tracks":    trCount,
 				"albums":    alCount,
@@ -163,6 +239,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	normGenreFilter := scanner.NormalizeGenre(genreFilter)
 	normQuery := store.NormalizeSearchText(rawQuery)
 	tokens := store.TokenizeQuery(rawQuery)
 
@@ -192,7 +269,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		facetPool = append(facetPool, tr)
-		if genreFilter != "" && !strings.EqualFold(strings.TrimSpace(tr.Genre), genreFilter) {
+		if !genreMatchesFilter(tr.Genre, genreFilter, normGenreFilter) {
 			continue
 		}
 		if yearFilter > 0 && tr.Year != yearFilter {
@@ -225,7 +302,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		if len(tokens) > 0 && !store.MatchesAllTokens(tokens, al.Name, al.Artist, al.Genre) {
 			continue
 		}
-		if genreFilter != "" && !strings.EqualFold(strings.TrimSpace(al.Genre), genreFilter) {
+		if !genreMatchesFilter(al.Genre, genreFilter, normGenreFilter) {
 			continue
 		}
 		if yearFilter > 0 && al.Year != yearFilter {
@@ -434,7 +511,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Artists:      outArtists,
 		Playlists:    outPlaylists,
 		LyricMatches: lyricMatches,
-		Facets:       buildFacets(facetPool),
+		Facets:       buildSearchFacets(facetPool),
 		Suggestion:   suggestion,
 		Totals: map[string]int{
 			"tracks":    totalTracks,

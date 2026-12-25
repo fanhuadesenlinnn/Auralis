@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"openmusic/server/internal/auth"
 	"openmusic/server/internal/config"
@@ -438,6 +439,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/enrich-missing", s.requireAdmin(s.handleEnrichMissing))
 	mux.HandleFunc("/api/library/enrich-covers", s.requireAdmin(s.handleEnrichMissingCovers))
 	mux.HandleFunc("/api/library/enrich-lyrics", s.requireAdmin(s.handleEnrichMissingLyrics))
+	mux.HandleFunc("/api/library/enrich-all", s.requireAdmin(s.handleEnrichAll))
+	mux.HandleFunc("/api/library/cleanup-genres", s.requireAdmin(s.handleCleanupGenres))
 	mux.HandleFunc("/api/library/upgrade-lossless", s.requireAdmin(s.handleLibraryUpgradeLossless))
 	mux.HandleFunc("/api/library/audit", s.requireAdmin(s.handleLibraryAudit))
 	mux.HandleFunc("/api/library/audit/repair", s.requireAdmin(s.handleLibraryAuditRepair))
@@ -454,6 +457,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
 	mux.HandleFunc("/api/backup/export", s.requireAdmin(s.handleBackupExport))
 	mux.HandleFunc("/api/search", s.protect(s.handleSearch))
+	mux.HandleFunc("/api/search/facets", s.protect(s.handleSearchFacets))
 	mux.HandleFunc("/api/tracks", s.protect(s.handleTracks))
 	mux.HandleFunc("/api/tracks/batch", s.protect(s.handleTracksBatch))
 	mux.HandleFunc("/api/tracks/", s.protect(s.handleTrackByID))
@@ -1557,6 +1561,142 @@ func (s *Server) ServeCover(w http.ResponseWriter, r *http.Request, id string) {
 	s.writePlaceholderCover(w, candidates[0].Album, candidates[0].Artist)
 }
 
+var (
+	neteaseLyricsHTTPClient = &http.Client{Timeout: 6 * time.Second}
+	neteaseLyricsFetcher    = lyrics.FetchNetEaseLyrics
+)
+
+// lyricsCacheKeyForTrack derives a stable cache filename key. For ephemeral online
+// lx: tokens, it hashes the canonical "artist|title" key so repeated searches do
+// not create duplicate cache files.
+func lyricsCacheKeyForTrack(tr model.Track) string {
+	id := strings.TrimSpace(tr.ID)
+	if strings.HasPrefix(id, "lx:") || tr.SourceType == model.SourceOnline {
+		ck := store.CanonicalTrackKey(tr.Artist, tr.Title)
+		if ck != "" {
+			sum := sha256.Sum256([]byte(ck))
+			return "online-" + hex.EncodeToString(sum[:12])
+		}
+	}
+	return id
+}
+
+func isChineseTrackMeta(title, artist string) bool {
+	hasHan := false
+	for _, r := range title + " " + artist {
+		if (r >= 0x3040 && r <= 0x30ff) || unicode.Is(unicode.Hangul, r) {
+			return false
+		}
+		if unicode.Is(unicode.Han, r) {
+			hasHan = true
+		}
+	}
+	return hasHan
+}
+
+// fetchOnlineLyrics queries NetEase (lv=1&tv=1) and LrcLib with language-aware priority:
+// - Chinese/CJK tracks: NetEase Simplified first, falling back to LrcLib.
+// - Foreign tracks (EN/JP/KR): NetEase bilingual (lv=1&tv=1) or LrcLib fallback.
+func (s *Server) fetchOnlineLyrics(ctx context.Context, tr model.Track) (string, string) {
+	if strings.TrimSpace(tr.Title) == "" {
+		return "", ""
+	}
+	tryNetEase := func() (string, bool) {
+		if neteaseLyricsFetcher == nil {
+			return "", false
+		}
+		nctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		raw, err := neteaseLyricsFetcher(nctx, neteaseLyricsHTTPClient, tr.Title, tr.Artist, tr.Album, tr.Duration)
+		if err == nil && strings.TrimSpace(raw) != "" {
+			return raw, true
+		}
+		return "", false
+	}
+	tryScraper := func() (string, string, bool) {
+		if s.Scraper == nil {
+			return "", "", false
+		}
+		fetched, srcName, err := s.Scraper.Fetch(ctx, tr)
+		if err == nil && strings.TrimSpace(fetched) != "" {
+			if srcName == "" {
+				srcName = "lrclib"
+			}
+			return fetched, srcName, true
+		}
+		return "", "", false
+	}
+
+	if isChineseTrackMeta(tr.Title, tr.Artist) {
+		if raw, ok := tryNetEase(); ok {
+			return raw, "netease"
+		}
+		if raw, src, ok := tryScraper(); ok {
+			return raw, src
+		}
+		return "", ""
+	}
+
+	// Foreign / JP / KR tracks: prefer NetEase bilingual synced lyrics when available,
+	// falling back to LrcLib.
+	neRaw, neOK := tryNetEase()
+	if neOK {
+		neParsed := scanner.ParseLRC(neRaw)
+		if neParsed.Synced && len(neParsed.Lines) >= 2 {
+			return neRaw, "netease"
+		}
+	}
+	if raw, src, ok := tryScraper(); ok {
+		return raw, src
+	}
+	if neOK {
+		return neRaw, "netease"
+	}
+	return "", ""
+}
+
+func applyLyricsScript(res model.LyricsResponse, script string) model.LyricsResponse {
+	if strings.EqualFold(strings.TrimSpace(script), "orig") || strings.TrimSpace(res.Raw) == "" {
+		return res
+	}
+	converted := store.ConvertLyricsToSimplified(res.Raw)
+	if converted == res.Raw {
+		return res
+	}
+	parsed := scanner.ParseLRC(converted)
+	parsed.TrackID = res.TrackID
+	parsed.Source = res.Source
+	if parsed.Lines == nil {
+		parsed.Lines = []model.LyricLine{}
+	}
+	return parsed
+}
+
+func previewLyricSnippet(raw string) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	parts := make([]string, 0, 3)
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		clean := strings.TrimSpace(lrcTimePrefixRe.ReplaceAllString(ln, ""))
+		if clean == "" || strings.HasPrefix(clean, "[") {
+			continue
+		}
+		parts = append(parts, clean)
+		if len(parts) >= 3 {
+			break
+		}
+	}
+	joined := strings.Join(parts, " / ")
+	runes := []rune(joined)
+	if len(runes) > 120 {
+		return string(runes[:120]) + "…"
+	}
+	return joined
+}
+
 // ResolveLyrics resolves lyrics for a track from sidecar file -> embedded audio tags -> local cache/custom -> optional online scraper.
 func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape bool) model.LyricsResponse {
 	var raw, source string
@@ -1593,20 +1733,28 @@ func (s *Server) ResolveLyrics(ctx context.Context, tr model.Track, allowScrape 
 		}
 	}
 
-	// 3. Cached/custom .lrc in DATA_DIR/lyrics_cache
+	// 3. Cached/custom .lrc in DATA_DIR/lyrics_cache (canonical key for online lx: tracks)
+	cacheKey := lyricsCacheKeyForTrack(tr)
 	if raw == "" {
-		if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok {
+		if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, cacheKey); ok {
 			raw = cached
 			source = "cache"
+		} else if cacheKey != tr.ID {
+			if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, tr.ID); ok {
+				raw = cached
+				source = "cache"
+			}
 		}
 	}
 
-	// 4. Optional online LrcLib scraper with local cache writeback
-	if raw == "" && allowScrape && s.Scraper != nil {
-		if fetched, srcName, err := s.Scraper.Fetch(ctx, tr); err == nil && strings.TrimSpace(fetched) != "" {
+	// 4. Optional online NetEase + LrcLib scraper with non-destructive original cache writeback
+	if raw == "" && allowScrape {
+		if fetched, srcName := s.fetchOnlineLyrics(ctx, tr); strings.TrimSpace(fetched) != "" {
 			raw = fetched
 			source = srcName
-			_ = lyrics.WriteCache(s.Cfg.DataDir, tr, fetched)
+			cacheTr := tr
+			cacheTr.ID = cacheKey
+			_ = lyrics.WriteCache(s.Cfg.DataDir, cacheTr, fetched)
 		}
 	}
 
@@ -3538,11 +3686,16 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 			Artist   string `json:"artist"`
 			Album    string `json:"album"`
 			Duration int    `json:"duration"`
+			Script   string `json:"script"`
 		}
 		if r.Body != nil {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 		}
 		force := body.Force || r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+		scriptParam := strings.TrimSpace(r.URL.Query().Get("script"))
+		if scriptParam == "" {
+			scriptParam = strings.TrimSpace(body.Script)
+		}
 
 		tr, err := s.Store.GetTrack(id)
 		if err != nil {
@@ -3560,26 +3713,28 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if force && s.Scraper != nil {
-			if fetched, srcName, err := s.Scraper.Fetch(r.Context(), tr); err == nil && strings.TrimSpace(fetched) != "" {
-				_ = lyrics.WriteCache(s.Cfg.DataDir, tr, fetched)
+		if force {
+			if fetched, srcName := s.fetchOnlineLyrics(r.Context(), tr); strings.TrimSpace(fetched) != "" {
+				cacheTr := tr
+				cacheTr.ID = lyricsCacheKeyForTrack(tr)
+				_ = lyrics.WriteCache(s.Cfg.DataDir, cacheTr, fetched)
 				parsed := scanner.ParseLRC(fetched)
 				parsed.TrackID = tr.ID
 				parsed.Source = srcName
 				if parsed.Lines == nil {
 					parsed.Lines = []model.LyricLine{}
 				}
-				writeJSON(w, http.StatusOK, parsed)
+				writeJSON(w, http.StatusOK, applyLyricsScript(parsed, scriptParam))
 				return
 			}
 		}
 
 		res := s.ResolveLyrics(r.Context(), tr, true)
-		writeJSON(w, http.StatusOK, res)
+		writeJSON(w, http.StatusOK, applyLyricsScript(res, scriptParam))
 		return
 	}
 
-	// GET /api/lyrics/{id}/search searches candidate lyrics from LrcLib for manual picking
+	// GET /api/lyrics/{id}/search searches candidate lyrics from NetEase + LrcLib for manual picking
 	if len(parts) == 2 && parts[1] == "search" {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3588,6 +3743,8 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		title := strings.TrimSpace(r.URL.Query().Get("title"))
 		artist := strings.TrimSpace(r.URL.Query().Get("artist"))
+		album := strings.TrimSpace(r.URL.Query().Get("album"))
+		duration, _ := strconv.Atoi(r.URL.Query().Get("duration"))
 		if q != "" && title == "" {
 			title = q
 		}
@@ -3595,6 +3752,12 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 			if tr, err := s.Store.GetTrack(id); err == nil {
 				title = tr.Title
 				artist = tr.Artist
+				if album == "" {
+					album = tr.Album
+				}
+				if duration == 0 {
+					duration = tr.Duration
+				}
 			}
 		}
 		if title == "" && artist == "" {
@@ -3604,18 +3767,54 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 		type lyricsCandidateSearcher interface {
 			SearchCandidates(ctx context.Context, title, artist string) ([]lyrics.Candidate, error)
 		}
-		searcher, ok := s.Scraper.(lyricsCandidateSearcher)
-		if !ok || searcher == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"candidates": []lyrics.Candidate{}})
-			return
+
+		var (
+			wg       sync.WaitGroup
+			lrcCands []lyrics.Candidate
+			lrcErr   error
+			neCand   *lyrics.Candidate
+		)
+
+		if searcher, ok := s.Scraper.(lyricsCandidateSearcher); ok && searcher != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lrcCands, lrcErr = searcher.SearchCandidates(r.Context(), title, artist)
+			}()
 		}
-		cands, err := searcher.SearchCandidates(r.Context(), title, artist)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
+
+		if neteaseLyricsFetcher != nil && title != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				nctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+				defer cancel()
+				if raw, err := neteaseLyricsFetcher(nctx, neteaseLyricsHTTPClient, title, artist, album, duration); err == nil && strings.TrimSpace(raw) != "" {
+					parsed := scanner.ParseLRC(raw)
+					neCand = &lyrics.Candidate{
+						Title:    title,
+						Artist:   artist,
+						Album:    album,
+						Duration: duration,
+						Synced:   parsed.Synced,
+						Preview:  previewLyricSnippet(raw),
+						Raw:      raw,
+						Source:   "netease",
+					}
+				}
+			}()
 		}
-		if cands == nil {
-			cands = []lyrics.Candidate{}
+
+		wg.Wait()
+
+		cands := make([]lyrics.Candidate, 0, len(lrcCands)+1)
+		if neCand != nil {
+			cands = append(cands, *neCand)
+		}
+		cands = append(cands, lrcCands...)
+		if len(cands) == 0 && lrcErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": lrcErr.Error()})
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"candidates": cands})
 		return
@@ -3628,13 +3827,29 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPut {
 		var body struct {
-			Raw string `json:"raw"`
+			Raw    string `json:"raw"`
+			Title  string `json:"title"`
+			Artist string `json:"artist"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 			return
 		}
-		if err := lyrics.SaveCustom(s.Cfg.DataDir, id, body.Raw); err != nil {
+		cacheKey := id
+		if strings.HasPrefix(id, "lx:") {
+			qTitle := strings.TrimSpace(body.Title)
+			if qTitle == "" {
+				qTitle = strings.TrimSpace(r.URL.Query().Get("title"))
+			}
+			qArtist := strings.TrimSpace(body.Artist)
+			if qArtist == "" {
+				qArtist = strings.TrimSpace(r.URL.Query().Get("artist"))
+			}
+			if qTitle != "" {
+				cacheKey = lyricsCacheKeyForTrack(model.Track{ID: id, Title: qTitle, Artist: qArtist, SourceType: model.SourceOnline})
+			}
+		}
+		if err := lyrics.SaveCustom(s.Cfg.DataDir, cacheKey, body.Raw); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -3675,7 +3890,7 @@ func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 
 	allowScrape := r.URL.Query().Get("scrape") == "true" || r.URL.Query().Get("scrape") == "1"
 	res := s.ResolveLyrics(r.Context(), tr, allowScrape)
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, applyLyricsScript(res, r.URL.Query().Get("script")))
 }
 
 func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {

@@ -4,9 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,17 +15,20 @@ import (
 	"openmusic/server/internal/fingerprint"
 	"openmusic/server/internal/lyrics"
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
 )
 
 type maintenanceTaskState struct {
-	Running bool      `json:"running"`
-	Kind    string    `json:"kind,omitempty"` // covers | albums | lyrics
-	Checked int       `json:"checked"`
-	Total   int       `json:"total"`
-	Updated int       `json:"updated"`
-	Message string    `json:"message,omitempty"`
-	DoneAt  time.Time `json:"doneAt,omitempty"`
+	Running    bool      `json:"running"`
+	Kind       string    `json:"kind,omitempty"`       // covers | albums | lyrics | duplicates | enrich_all
+	Phase      string    `json:"phase,omitempty"`      // albums | covers | lyrics | orphans | duplicates
+	PhaseLabel string    `json:"phaseLabel,omitempty"` // e.g. "第 1/3 步 · 补全专辑与流派"
+	Checked    int       `json:"checked"`
+	Total      int       `json:"total"`
+	Updated    int       `json:"updated"`
+	Message    string    `json:"message,omitempty"`
+	DoneAt     time.Time `json:"doneAt,omitempty"`
 }
 
 type maintenanceRunner struct {
@@ -80,12 +82,45 @@ func (r *maintenanceRunner) advance(updatedDelta int) {
 	r.mu.Unlock()
 }
 
+func (r *maintenanceRunner) setTotal(total int) {
+	r.mu.Lock()
+	r.state.Total = total
+	r.mu.Unlock()
+}
+
+func (r *maintenanceRunner) setPhase(phase, phaseLabel, msg string, checked, total int) {
+	r.mu.Lock()
+	r.state.Phase = phase
+	r.state.PhaseLabel = phaseLabel
+	r.state.Message = msg
+	r.state.Checked = checked
+	r.state.Total = total
+	r.mu.Unlock()
+}
+
 func (r *maintenanceRunner) finish(msg string) {
 	r.mu.Lock()
 	r.state.Running = false
 	r.state.Message = msg
 	r.state.DoneAt = time.Now()
 	r.mu.Unlock()
+}
+
+func dirSizeBytes(dir string) int64 {
+	if strings.TrimSpace(dir) == "" {
+		return 0
+	}
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func (s *Server) countOrphanCovers() (count int, orphanPaths []string) {
@@ -141,6 +176,7 @@ func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request
 	}
 	tracks := s.Store.ListTracks(model.TrackQuery{})
 	missingCovers, missingAlbums, missingLyrics, nonLossless, abnormal := 0, 0, 0, 0, 0
+	dirtyGenres, missingGenres, replayGainCount := 0, 0, 0
 	byCanon := make(map[string]int, len(tracks))
 	for _, tr := range tracks {
 		if tr.Unavailable {
@@ -154,6 +190,15 @@ func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request
 		}
 		if !tr.HasLyrics {
 			missingLyrics++
+		}
+		rawGenre := strings.TrimSpace(tr.Genre)
+		if rawGenre == "" {
+			missingGenres++
+		} else if scanner.IsDirtyGenre(rawGenre) {
+			dirtyGenres++
+		}
+		if tr.ReplayGainTrack != 0 || tr.ReplayGainAlbum != 0 {
+			replayGainCount++
 		}
 		if !store.IsLosslessTrack(tr) {
 			nonLossless++
@@ -172,15 +217,25 @@ func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request
 		}
 	}
 	orphanCovers, _ := s.countOrphanCovers()
+	storage := map[string]int64{
+		"customCoversBytes":   dirSizeBytes(filepath.Join(s.Cfg.DataDir, "custom_covers")),
+		"coverCacheBytes":     dirSizeBytes(filepath.Join(s.Cfg.DataDir, "cover_cache")),
+		"transcodeCacheBytes": dirSizeBytes(filepath.Join(s.Cfg.DataDir, "transcode_cache")),
+		"ytdlpCacheBytes":     dirSizeBytes(filepath.Join(s.Cfg.DataDir, "ytdlp_cache")),
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"totalTracks":     len(tracks),
 		"missingCovers":   missingCovers,
 		"missingAlbums":   missingAlbums,
 		"missingLyrics":   missingLyrics,
+		"dirtyGenres":     dirtyGenres,
+		"missingGenres":   missingGenres,
+		"replayGainCount": replayGainCount,
 		"nonLossless":     nonLossless,
 		"abnormalTracks":  abnormal,
 		"duplicateGroups": dupGroups,
 		"orphanCovers":    orphanCovers,
+		"storage":         storage,
 		"task":            s.getMaintRunner().snapshot(),
 	})
 }
@@ -261,6 +316,14 @@ func (s *Server) cleanConfirmedDuplicates(deleteFiles bool) {
 		}
 		groups[ck] = append(groups[ck], tr)
 	}
+
+	dupGroupCount := 0
+	for _, group := range groups {
+		if len(group) >= 2 {
+			dupGroupCount++
+		}
+	}
+	runner.setPhase("duplicates", "核对重复录音", fmt.Sprintf("正在用音频指纹核对 %d 组重复录音…", dupGroupCount), 0, dupGroupCount)
 
 	groupsCleaned := 0
 	tracksRemoved := 0
@@ -367,105 +430,322 @@ func (s *Server) deleteTrackFile(ctx context.Context, tr model.Track) error {
 	return nil
 }
 
-// fetchNetEasePublicLyrics queries NetEase Cloud Music's public search & lyric
-// endpoints as a high-coverage Chinese lyrics fallback when LrcLib has no match.
-func fetchNetEasePublicLyrics(ctx context.Context, title, artist string) string {
-	core := splitTitleAndIntent(title).CoreTitle
-	if core == "" {
-		core = strings.TrimSpace(title)
-	}
-	if core == "" {
-		return ""
-	}
-	q := core
-	if a := strings.TrimSpace(artist); a != "" && !strings.EqualFold(a, "unknown artist") {
-		q = core + " " + a
-	}
-	client := &http.Client{Timeout: 6 * time.Second}
-	searchURL := "https://music.163.com/api/search/get/web?type=1&limit=5&s=" + url.QueryEscape(q)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
-	if err != nil {
-		return ""
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
-	req.Header.Set("Referer", "https://music.163.com/")
-	resp, err := client.Do(req)
-	if err != nil {
-		return ""
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	_ = resp.Body.Close()
-
-	var sr struct {
-		Result struct {
-			Songs []struct {
-				ID      int64  `json:"id"`
-				Name    string `json:"name"`
-				Artists []struct {
-					Name string `json:"name"`
-				} `json:"artists"`
-			} `json:"songs"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(body, &sr) != nil || len(sr.Result.Songs) == 0 {
-		return ""
-	}
-	var bestID int64
-	bestScore := 0.0
-	for _, sg := range sr.Result.Songs {
-		tSim := lxTextSim(core, splitTitleAndIntent(sg.Name).CoreTitle)
-		if tSim < 0.65 {
+// cleanupGenresInternal sanitizes dirty genres (e.g. "kuwo") and normalizes
+// non-canonical English/numeric genres across library tracks/overrides.
+func (s *Server) cleanupGenresInternal() (cleaned, normalized int) {
+	tracks := s.Store.ListTracks(model.TrackQuery{})
+	for _, tr := range tracks {
+		if tr.Unavailable {
 			continue
 		}
-		var names []string
-		for _, a := range sg.Artists {
-			if strings.TrimSpace(a.Name) != "" {
-				names = append(names, a.Name)
+		raw := strings.TrimSpace(tr.Genre)
+		if raw == "" {
+			continue
+		}
+		norm := scanner.NormalizeGenre(raw)
+		if norm == "" {
+			empty := ""
+			if _, err := s.Store.SaveTrackOverride(model.TrackOverride{
+				TrackID: tr.ID,
+				Genre:   &empty,
+			}); err == nil {
+				cleaned++
+			}
+			continue
+		}
+		if norm != tr.Genre {
+			v := norm
+			if _, err := s.Store.SaveTrackOverride(model.TrackOverride{
+				TrackID: tr.ID,
+				Genre:   &v,
+			}); err == nil {
+				normalized++
 			}
 		}
-		aSim := 0.8
-		if strings.TrimSpace(artist) != "" && len(names) > 0 {
-			aSim = artistListSimV2(artist, strings.Join(names, " / "))
-		}
-		if aSim < 0.45 {
+	}
+	return cleaned, normalized
+}
+
+// POST /api/library/cleanup-genres (admin only)
+func (s *Server) handleCleanupGenres(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+	cleaned, normalized := s.cleanupGenresInternal()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"cleaned":    cleaned,
+		"normalized": normalized,
+	})
+}
+
+// POST /api/library/enrich-all (admin only)
+// Runs selected maintenance steps sequentially inside ONE maintRunner task:
+// albums/genres -> covers -> lyrics -> cleanOrphans.
+func (s *Server) handleEnrichAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+	var body struct {
+		Albums       *bool `json:"albums"`
+		Covers       *bool `json:"covers"`
+		Lyrics       *bool `json:"lyrics"`
+		Genres       *bool `json:"genres"`
+		CleanOrphans *bool `json:"cleanOrphans"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	wantAlbums := body.Albums == nil || *body.Albums
+	wantCovers := body.Covers == nil || *body.Covers
+	wantLyrics := body.Lyrics == nil || *body.Lyrics
+	wantGenres := body.Genres == nil || *body.Genres
+	wantOrphans := body.CleanOrphans == nil || *body.CleanOrphans
+
+	if !wantAlbums && !wantCovers && !wantLyrics && !wantGenres && !wantOrphans {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请至少选择一项要补全的曲库资料"})
+		return
+	}
+
+	allTracks := s.Store.ListTracks(model.TrackQuery{})
+	var metaTargets, coverTargets, lyricTargets []model.Track
+	hasDirtyOrRawGenres := false
+	for _, tr := range allTracks {
+		if tr.Unavailable || strings.TrimSpace(tr.Title) == "" {
 			continue
 		}
-		sc := tSim*0.6 + aSim*0.4
-		if sc > bestScore {
-			bestScore = sc
-			bestID = sg.ID
+		if wantGenres {
+			rawG := strings.TrimSpace(tr.Genre)
+			if rawG != "" && scanner.NormalizeGenre(rawG) != tr.Genre {
+				hasDirtyOrRawGenres = true
+			}
+		}
+		needAlbum := wantAlbums && strings.TrimSpace(tr.Album) == ""
+		needGenre := wantGenres && scanner.NormalizeGenre(tr.Genre) == ""
+		if needAlbum || needGenre {
+			metaTargets = append(metaTargets, tr)
+		}
+		if wantCovers && !tr.HasCover {
+			coverTargets = append(coverTargets, tr)
+		}
+		if wantLyrics && !tr.HasLyrics {
+			lyricTargets = append(lyricTargets, tr)
 		}
 	}
-	if bestID == 0 {
-		return ""
+	orphanCount := 0
+	if wantOrphans {
+		orphanCount, _ = s.countOrphanCovers()
 	}
-	lrcURL := fmt.Sprintf("https://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1", bestID)
-	lreq, err := http.NewRequestWithContext(ctx, http.MethodGet, lrcURL, nil)
-	if err != nil {
-		return ""
-	}
-	lreq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
-	lreq.Header.Set("Referer", "https://music.163.com/")
-	lresp, err := client.Do(lreq)
-	if err != nil {
-		return ""
-	}
-	lbody, _ := io.ReadAll(io.LimitReader(lresp.Body, 512*1024))
-	_ = lresp.Body.Close()
 
-	var lr struct {
-		Lrc struct {
-			Lyric string `json:"lyric"`
-		} `json:"lrc"`
+	type phaseSpec struct {
+		key   string
+		title string
 	}
-	if json.Unmarshal(lbody, &lr) != nil {
-		return ""
+	var phases []phaseSpec
+	if len(metaTargets) > 0 || hasDirtyOrRawGenres {
+		title := "补全专辑与流派"
+		if wantAlbums && !wantGenres {
+			title = "补全专辑元数据"
+		} else if !wantAlbums && wantGenres {
+			title = "补全流派标签"
+		}
+		phases = append(phases, phaseSpec{key: "albums", title: title})
 	}
-	lrc := strings.TrimSpace(lr.Lrc.Lyric)
-	if len(lrc) < 20 {
-		return ""
+	if len(coverTargets) > 0 {
+		phases = append(phases, phaseSpec{key: "covers", title: "补全高清封面"})
 	}
-	return lrc
+	if len(lyricTargets) > 0 {
+		phases = append(phases, phaseSpec{key: "lyrics", title: "补全缺失歌词"})
+	}
+	if wantOrphans && orphanCount > 0 {
+		phases = append(phases, phaseSpec{key: "orphans", title: "清理孤立封面"})
+	}
+
+	if len(phases) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"started": false,
+			"message": "曲库资料已完整，无需补全",
+			"task":    s.getMaintRunner().snapshot(),
+		})
+		return
+	}
+
+	runner := s.getMaintRunner()
+	firstLabel := fmt.Sprintf("第 1/%d 步 · %s", len(phases), phases[0].title)
+	if !runner.tryStart("enrich_all", 0, firstLabel) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "已有后台曲库整理任务正在运行", "task": runner.snapshot()})
+		return
+	}
+	runner.setPhase(phases[0].key, firstLabel, firstLabel, 0, 0)
+
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				runner.finish(fmt.Sprintf("曲库资料补全异常中断：%v", rec))
+			}
+		}()
+
+		var summaryParts []string
+		totalSteps := len(phases)
+
+		for idx, ph := range phases {
+			stepLabel := fmt.Sprintf("第 %d/%d 步 · %s", idx+1, totalSteps, ph.title)
+			switch ph.key {
+			case "albums":
+				genresCleaned, genresNormalized := 0, 0
+				if wantGenres && hasDirtyOrRawGenres {
+					genresCleaned, genresNormalized = s.cleanupGenresInternal()
+				}
+				runner.setPhase("albums", stepLabel, fmt.Sprintf("%s（共 %d 首）…", stepLabel, len(metaTargets)), 0, len(metaTargets))
+				enricher := s.getEnricher()
+				metaUpdated := 0
+				for i, tr := range metaTargets {
+					if i > 0 {
+						time.Sleep(150 * time.Millisecond)
+					}
+					if fresh, err := s.Store.GetTrack(tr.ID); err == nil {
+						tr = fresh
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					matches, err := enricher.Lookup(ctx, tr.Title, tr.Artist)
+					cancel()
+					if err == nil && len(matches) > 0 && matches[0].Confidence >= 0.72 {
+						if ov, hasChanges := buildEnrichOverrideScoped(tr, matches[0], false, wantAlbums, wantGenres); hasChanges {
+							if _, err := s.Store.SaveTrackOverride(ov); err == nil {
+								metaUpdated++
+								runner.advance(1)
+								continue
+							}
+						}
+					}
+					runner.advance(0)
+				}
+				if metaUpdated > 0 {
+					summaryParts = append(summaryParts, fmt.Sprintf("补全元数据 %d 首", metaUpdated))
+				}
+				if genresCleaned > 0 || genresNormalized > 0 {
+					summaryParts = append(summaryParts, fmt.Sprintf("规范流派 %d 首", genresCleaned+genresNormalized))
+				}
+
+			case "covers":
+				// Re-check tracks in case previous phase or concurrent actions populated covers.
+				var pendingCovers []model.Track
+				for _, tr := range coverTargets {
+					if fresh, err := s.Store.GetTrack(tr.ID); err == nil {
+						if fresh.Unavailable || fresh.HasCover {
+							continue
+						}
+						tr = fresh
+					}
+					pendingCovers = append(pendingCovers, tr)
+				}
+				runner.setPhase("covers", stepLabel, fmt.Sprintf("%s（共 %d 首）…", stepLabel, len(pendingCovers)), 0, len(pendingCovers))
+				const workers = 4
+				sem := make(chan struct{}, workers)
+				var wg sync.WaitGroup
+				var cMu sync.Mutex
+				coversUpdated := 0
+				for _, tr := range pendingCovers {
+					wg.Add(1)
+					go func(target model.Track) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						if s.tryAutoFetchBestCover(ctx, target) {
+							cMu.Lock()
+							coversUpdated++
+							cMu.Unlock()
+							runner.advance(1)
+						} else {
+							runner.advance(0)
+						}
+					}(tr)
+				}
+				wg.Wait()
+				summaryParts = append(summaryParts, fmt.Sprintf("补全封面 %d / %d 首", coversUpdated, len(pendingCovers)))
+
+			case "lyrics":
+				var pendingLyrics []model.Track
+				for _, tr := range lyricTargets {
+					if fresh, err := s.Store.GetTrack(tr.ID); err == nil {
+						if fresh.Unavailable || fresh.HasLyrics {
+							continue
+						}
+						tr = fresh
+					}
+					pendingLyrics = append(pendingLyrics, tr)
+				}
+				runner.setPhase("lyrics", stepLabel, fmt.Sprintf("%s（共 %d 首）…", stepLabel, len(pendingLyrics)), 0, len(pendingLyrics))
+				const workers = 4
+				sem := make(chan struct{}, workers)
+				var wg sync.WaitGroup
+				var lMu sync.Mutex
+				lyricsUpdated := 0
+				for _, tr := range pendingLyrics {
+					wg.Add(1)
+					go func(target model.Track) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+
+						lrcRaw := ""
+						if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, lyricsCacheKeyForTrack(target)); ok && strings.TrimSpace(cached) != "" {
+							lrcRaw = cached
+						}
+						if lrcRaw == "" {
+							lrcRaw, _ = s.fetchOnlineLyrics(ctx, target)
+						}
+						if strings.TrimSpace(lrcRaw) != "" {
+							cacheTarget := target
+							cacheTarget.ID = lyricsCacheKeyForTrack(target)
+							_ = lyrics.WriteCache(s.Cfg.DataDir, cacheTarget, lrcRaw)
+							target.HasLyrics = true
+							_ = s.Store.UpsertTrack(target)
+							lMu.Lock()
+							lyricsUpdated++
+							lMu.Unlock()
+							runner.advance(1)
+							return
+						}
+						runner.advance(0)
+					}(tr)
+				}
+				wg.Wait()
+				summaryParts = append(summaryParts, fmt.Sprintf("补全歌词 %d / %d 首", lyricsUpdated, len(pendingLyrics)))
+
+			case "orphans":
+				runner.setPhase("orphans", stepLabel, stepLabel+"…", 0, 1)
+				removed := s.cleanOrphanCovers()
+				runner.advance(removed)
+				if removed > 0 {
+					summaryParts = append(summaryParts, fmt.Sprintf("清理孤立封面 %d 个", removed))
+				}
+			}
+		}
+
+		msg := "曲库资料补全完成"
+		if len(summaryParts) > 0 {
+			msg += "：" + strings.Join(summaryParts, "，")
+		}
+		runner.finish(msg)
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"started": true,
+		"task":    runner.snapshot(),
+	})
 }
 
 func (s *Server) handleEnrichMissingLyrics(w http.ResponseWriter, r *http.Request) {
@@ -493,6 +773,11 @@ func (s *Server) handleEnrichMissingLyrics(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	go func(targets []model.Track) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				runner.finish(fmt.Sprintf("歌词补全异常中断：%v", rec))
+			}
+		}()
 		const workers = 4
 		sem := make(chan struct{}, workers)
 		var wg sync.WaitGroup
@@ -506,19 +791,16 @@ func (s *Server) handleEnrichMissingLyrics(w http.ResponseWriter, r *http.Reques
 				defer cancel()
 
 				lrcRaw := ""
-				if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, target.ID); ok && strings.TrimSpace(cached) != "" {
+				if cached, ok := lyrics.ReadCached(s.Cfg.DataDir, lyricsCacheKeyForTrack(target)); ok && strings.TrimSpace(cached) != "" {
 					lrcRaw = cached
 				}
-				if lrcRaw == "" && s.Scraper != nil {
-					if fetched, _, err := s.Scraper.Fetch(ctx, target); err == nil && strings.TrimSpace(fetched) != "" {
-						lrcRaw = fetched
-					}
-				}
 				if lrcRaw == "" {
-					lrcRaw = fetchNetEasePublicLyrics(ctx, target.Title, target.Artist)
+					lrcRaw, _ = s.fetchOnlineLyrics(ctx, target)
 				}
 				if strings.TrimSpace(lrcRaw) != "" {
-					_ = lyrics.WriteCache(s.Cfg.DataDir, target, lrcRaw)
+					cacheTarget := target
+					cacheTarget.ID = lyricsCacheKeyForTrack(target)
+					_ = lyrics.WriteCache(s.Cfg.DataDir, cacheTarget, lrcRaw)
 					target.HasLyrics = true
 					_ = s.Store.UpsertTrack(target)
 					runner.advance(1)

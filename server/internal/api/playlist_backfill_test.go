@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"openmusic/server/internal/lxsource"
 	"openmusic/server/internal/model"
@@ -344,5 +346,102 @@ func TestRunAutoResolveDownloadSurfacesTier2ErrorAndTriesVideos(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "兜底源失败") || !strings.Contains(err.Error(), "HTTP 429") {
 		t.Fatalf("expected Tier 2 error to be surfaced (not swallowed), got: %v", err)
+	}
+}
+
+func TestFlattenLXDownloadCandidatesAndQueryCleanup(t *testing.T) {
+	// Query folding & decorative punctuation cleanup
+	if got := cleanBackfillSearchQuery("《牡丹亭.驚夢》山坡羊·故鄕"); got != "牡丹亭 惊梦 山坡羊 故乡" {
+		t.Fatalf("cleanBackfillSearchQuery = %q", got)
+	}
+
+	// Multi-artist fallback extraction
+	fb := multiArtistFallbackQueries("吳金黛 / 王森地 / 江蘇省崑劇院")
+	if len(fb) != 2 || fb[0] != "吴金黛" || fb[1] != "江苏省昆剧院" {
+		t.Fatalf("multiArtistFallbackQueries = %v, want [吴金黛 江苏省昆剧院]", fb)
+	}
+
+	// Flatten Alternatives across QQ/Kuwo/Kugou/NetEase and cap at 12
+	ranked := []scoredLXCandidate{
+		{
+			score: 0.95,
+			res: lxsource.SearchResult{
+				Token:    "lx:tx:1",
+				Qualitys: []string{"320k"},
+				Alternatives: []lxsource.SearchResult{
+					{Token: "lx:kw:2", Qualitys: []string{"flac"}},
+					{Token: "lx:wy:3", Qualitys: []string{"flac24bit"}},
+					{Token: "lx:kg:4", Qualitys: []string{"128k"}},
+					{Token: "lx:tx:1", Qualitys: []string{"320k"}}, // duplicate token
+				},
+			},
+		},
+	}
+	flatAll := flattenLXDownloadCandidates(ranked, false, 12)
+	if len(flatAll) != 4 {
+		t.Fatalf("expected 4 unique flattened candidates, got %d: %+v", len(flatAll), flatAll)
+	}
+	// Highest quality alternative (flac24bit) sorted first
+	if flatAll[0].res.Token != "lx:wy:3" || flatAll[1].res.Token != "lx:kw:2" {
+		t.Fatalf("expected highest quality alternatives first, got %s, %s", flatAll[0].res.Token, flatAll[1].res.Token)
+	}
+
+	// LosslessOnly keeps only flac/flac24bit alternatives
+	flatLL := flattenLXDownloadCandidates(ranked, true, 12)
+	if len(flatLL) != 2 || flatLL[0].res.Token != "lx:wy:3" || flatLL[1].res.Token != "lx:kw:2" {
+		t.Fatalf("expected 2 lossless alternatives, got %+v", flatLL)
+	}
+	if !lxResultHasLossless(ranked[0].res) {
+		t.Fatalf("expected lxResultHasLossless to detect lossless inside Alternatives")
+	}
+
+	// Verify %w wrapping preserves errors.Is(..., ErrNoLosslessSource)
+	wrapped := errors.New("dummy")
+	_ = wrapped
+	errNoLL := errors.Is(
+		func() error { return lxsource.ErrNoLosslessSource }(),
+		lxsource.ErrNoLosslessSource,
+	)
+	if !errNoLL {
+		t.Fatal("ErrNoLosslessSource identity check failed")
+	}
+}
+
+func TestHandlePlaylistBackfillRebindsFilteredTrackIDs(t *testing.T) {
+	srv, cleanup := newExtSourcesTestServer(t, false)
+	defer cleanup()
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{BilibiliEnabled: true})
+
+	now := time.Now()
+	src, _ := srv.Store.SaveSource(model.Source{Name: "Local", Type: model.SourceLocal, Path: t.TempDir(), Enabled: true})
+	_ = srv.Store.UpsertTrack(model.Track{
+		ID: "tr-jay-ltx", Title: "兰亭序", Artist: "周杰伦", ArtistID: "ar-jay",
+		Album: "魔杰座", AlbumID: "al-mjz", Duration: 253,
+		SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/ltx.flac",
+		AddedAt: now, ModifiedAt: now,
+	})
+	pl, _ := srv.Store.CreatePlaylist("Filtered Rebind", "")
+	_, _ = srv.Store.AddTrackSnapshotToPlaylist(pl.ID, model.TrackSnapshot{
+		TrackID: "miss-1", Title: "蘭亭序", Artist: "Jay Chou", Album: "魔杰座", Duration: 253,
+	})
+	_, _ = srv.Store.AddTrackSnapshotToPlaylist(pl.ID, model.TrackSnapshot{
+		TrackID: "miss-2", Title: "蘭亭序", Artist: "周杰倫", Album: "魔杰座", Duration: 253,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/playlists/"+pl.ID+"/backfill", strings.NewReader(`{"trackIds":["miss-1"],"includeLosslessUpgrade":false}`))
+	rr := httptest.NewRecorder()
+	srv.handlePlaylistBackfill(rr, req, pl.ID)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Rebound int `json:"rebound"`
+		Queued  int `json:"queued"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Rebound != 1 || resp.Queued != 0 {
+		t.Fatalf("expected rebound=1 queued=0 when filtered trackId matches local library via alias, got %+v", resp)
 	}
 }

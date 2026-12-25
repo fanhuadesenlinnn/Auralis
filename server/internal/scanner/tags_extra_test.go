@@ -317,3 +317,51 @@ func TestScanLocalDirIncrementalAndAlbumArtistGrouping(t *testing.T) {
 		}
 	}
 }
+
+func TestOggPartialPrefixAndTailDurationAndMP4Tail(t *testing.T) {
+	// Build synthetic Ogg Vorbis head (granule=44100*8 = 8s in prefix) + tail (granule=44100*240 = 240s)
+	vorbisIdent := make([]byte, 30)
+	copy(vorbisIdent[0:7], "\x01vorbis")
+	binary.LittleEndian.PutUint32(vorbisIdent[12:16], 44100)
+	vc := buildVorbisComment("vorbis-test", []string{"TITLE=Tail Ogg", "ARTIST=Ogg Singer"})
+	vorbisCommentPkt := append([]byte("\x03vorbis"), vc...)
+
+	var head []byte
+	head = append(head, buildOggPage(0, 777, 0, vorbisIdent)...)
+	head = append(head, buildOggPage(0, 777, 1, vorbisCommentPkt)...)
+	head = append(head, buildOggPage(44100*8, 777, 2, []byte("early-audio"))...)
+
+	const totalSize int64 = 5 * 1024 * 1024 // 5 MiB file; head is tiny partial prefix
+
+	// Partial prefix MUST NOT report bogus 8s duration / 5000 kbps bitrate!
+	meta, ok := ParseAudioMetaFromBytes(".ogg", head, totalSize)
+	if !ok || meta.Title != "Tail Ogg" {
+		t.Fatalf("expected tags parsed from OGG prefix, got %+v ok=%v", meta, ok)
+	}
+	if meta.Duration != 0 || meta.BitRate != 0 {
+		t.Fatalf("expected partial OGG prefix to omit duration/bitrate, got dur=%d br=%d", meta.Duration, meta.BitRate)
+	}
+
+	// Tail bytes with true granule position 44100*240 -> 240s
+	tail := append([]byte("mid-stream-garbage"), buildOggPage(44100*240, 777, 99, []byte("end-audio"))...)
+	dur, br, ok := ParseOggDurationFromTail(head, tail, totalSize)
+	if !ok || dur != 240 || br < 150 || br > 200 {
+		t.Fatalf("ParseOggDurationFromTail = dur:%d br:%d ok:%v, want 240/~174/true", dur, br, ok)
+	}
+
+	// Non-faststart MP4 trailing moov box (preceded by mdat bytes)
+	mvhdPayload := make([]byte, 100)
+	mvhdPayload[0] = 0 // version 0
+	binary.BigEndian.PutUint32(mvhdPayload[12:16], 1000)   // timescale = 1000
+	binary.BigEndian.PutUint32(mvhdPayload[16:20], 185000) // duration = 185s
+	mvhd := buildMP4Atom("mvhd", mvhdPayload)
+	ilst := buildMP4Atom("ilst", buildMP4Atom("\xa9nam", buildMP4Data(1, []byte("Trailing Moov"))))
+	udta := buildMP4Atom("udta", buildMP4Atom("meta", append([]byte{0, 0, 0, 0}, ilst...)))
+	moov := buildMP4Atom("moov", append(mvhd, udta...))
+	mp4Tail := append([]byte("mdat-trailing-audio-payload-bytes"), moov...)
+
+	mp4Meta, ok := ParseMP4MetaFromTail(mp4Tail, 4*1024*1024)
+	if !ok || mp4Meta.Duration != 185 || mp4Meta.Title != "Trailing Moov" || mp4Meta.BitRate == 0 {
+		t.Fatalf("ParseMP4MetaFromTail = %+v ok=%v, want dur=185 title='Trailing Moov'", mp4Meta, ok)
+	}
+}

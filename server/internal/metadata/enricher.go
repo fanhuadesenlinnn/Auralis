@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"openmusic/server/internal/scanner"
 )
 
 // Match represents a candidate metadata record retrieved from an online catalog.
@@ -230,7 +232,7 @@ func scoreResult(r itunesResult, wantTitle, wantArtist string) (Match, bool) {
 		Artist:      strings.TrimSpace(r.ArtistName),
 		Album:       album,
 		AlbumArtist: albumArtist,
-		Genre:       strings.TrimSpace(r.PrimaryGenreName),
+		Genre:       scanner.NormalizeGenre(r.PrimaryGenreName),
 		Year:        year,
 		TrackNumber: r.TrackNumber,
 		DiscNumber:  r.DiscNumber,

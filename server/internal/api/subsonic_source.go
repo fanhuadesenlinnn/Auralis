@@ -409,7 +409,7 @@ func syncSubsonicSource(ctx context.Context, src model.Source) ([]model.Track, e
 						AlbumArtist:  albumArtist,
 						Album:        trAlbum,
 						AlbumID:      albumID,
-						Genre:        strings.TrimSpace(song.Genre),
+						Genre:        scanner.NormalizeGenre(song.Genre),
 						Year:         year,
 						TrackNumber:  song.Track,
 						DiscNumber:   song.DiscNumber,

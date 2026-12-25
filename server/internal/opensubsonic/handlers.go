@@ -16,6 +16,7 @@ import (
 	"openmusic/server/internal/auth"
 	"openmusic/server/internal/config"
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
 )
 
@@ -402,9 +403,11 @@ func (h *Handler) handleGetAlbumList(w http.ResponseWriter, r *http.Request, for
 	} else if listType == "byGenre" {
 		genre := strings.TrimSpace(r.FormValue("genre"))
 		if genre != "" {
+			wantNorm := scanner.NormalizeGenre(genre)
 			filtered := make([]model.Album, 0, len(albums))
 			for _, al := range albums {
-				if strings.EqualFold(strings.TrimSpace(al.Genre), genre) {
+				if (wantNorm != "" && strings.EqualFold(scanner.NormalizeGenre(al.Genre), wantNorm)) ||
+					strings.EqualFold(strings.TrimSpace(al.Genre), genre) {
 					filtered = append(filtered, al)
 				}
 			}
@@ -1563,7 +1566,7 @@ func (h *Handler) handleGetGenres(w http.ResponseWriter, format string) {
 	}
 	byKey := make(map[string]*genreAgg)
 	for _, tr := range tracks {
-		g := strings.TrimSpace(tr.Genre)
+		g := scanner.NormalizeGenre(tr.Genre)
 		if g == "" {
 			continue
 		}
@@ -1641,10 +1644,12 @@ func (h *Handler) handleGetSongsByGenre(w http.ResponseWriter, r *http.Request, 
 	count := parseCount(r.FormValue("count"), 10)
 	offset := parseOffset(r.FormValue("offset"))
 
+	wantNorm := scanner.NormalizeGenre(genre)
 	all := h.Store.ListTracks(model.TrackQuery{})
 	matched := make([]model.Track, 0)
 	for _, tr := range all {
-		if strings.EqualFold(strings.TrimSpace(tr.Genre), genre) {
+		if (wantNorm != "" && strings.EqualFold(scanner.NormalizeGenre(tr.Genre), wantNorm)) ||
+			strings.EqualFold(strings.TrimSpace(tr.Genre), genre) {
 			matched = append(matched, tr)
 		}
 	}
@@ -1665,10 +1670,13 @@ func (h *Handler) handleGetRandomSongs(w http.ResponseWriter, r *http.Request, f
 	fromYear, _ := strconv.Atoi(r.FormValue("fromYear"))
 	toYear, _ := strconv.Atoi(r.FormValue("toYear"))
 
+	wantNorm := scanner.NormalizeGenre(genre)
 	all := h.Store.ListTracks(model.TrackQuery{})
 	filtered := make([]model.Track, 0, len(all))
 	for _, tr := range all {
-		if genre != "" && !strings.EqualFold(strings.TrimSpace(tr.Genre), genre) {
+		if genre != "" &&
+			!(wantNorm != "" && strings.EqualFold(scanner.NormalizeGenre(tr.Genre), wantNorm)) &&
+			!strings.EqualFold(strings.TrimSpace(tr.Genre), genre) {
 			continue
 		}
 		if fromYear > 0 && tr.Year < fromYear {

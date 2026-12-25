@@ -200,3 +200,53 @@ func TestRebindMissingAndDownloadQueue_SQLiteStore(t *testing.T) {
 	defer st.Close()
 	runRebindMissingAndDownloadQueueTests(t, st)
 }
+
+func TestTraditionalToSimplifiedKangxiAndPhrases(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"故鄕", "故乡"},
+		{"烱烱有神", "炯炯有神"},
+		{"一絲不茍", "一丝不苟"},
+		{"山峯與麪條", "山峰与面条"},
+		{"姫與敎敍衞黒", "姬与教叙卫黑"},
+		{"爲眞啓羣裏綫衆喫牀説閱黃", "为真启群里线众吃床说阅黄"},
+		{"這裏以後乾杯頭發怎麽樣", "这里以后干杯头发怎么样"},
+		{"皇后大道東", "皇后大道东"},
+		{"乾坤一擲", "乾坤一掷"},
+		{"乾隆皇帝", "乾隆皇帝"},
+		{"Pure ASCII 123", "Pure ASCII 123"},
+	}
+	for _, tc := range cases {
+		if got := TraditionalToSimplified(tc.in); got != tc.want {
+			t.Errorf("TraditionalToSimplified(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if got := NormalizeSearchText("故鄕"); got != "故乡" {
+		t.Fatalf("NormalizeSearchText('故鄕') = %q, want '故乡'", got)
+	}
+}
+
+func TestConvertLyricsToSimplifiedPreservesTimestampsHeadersAndJapanese(t *testing.T) {
+	raw := "[ti:故鄕]\n[ar:張學友]\n[offset:+500]\n" +
+		"[00:05.00]這裏是故鄕的雲\n" +
+		"[00:10.50]<00:10.50>乾<00:10.90>杯<00:11.20>以後\n" +
+		"[00:15.00]乾坤未定 皇后大道東\n" +
+		"[00:20.00]君の知らない物語\n" +
+		"[00:20.00]你不知道的故事 濫俗的歌\n" +
+		"[00:25.00]カタカナと漢字の國\n"
+
+	got := ConvertLyricsToSimplified(raw)
+	want := "[ti:故鄕]\n[ar:張學友]\n[offset:+500]\n" +
+		"[00:05.00]这里是故乡的云\n" +
+		"[00:10.50]<00:10.50>干<00:10.90>杯<00:11.20>以后\n" +
+		"[00:15.00]乾坤未定 皇后大道东\n" +
+		"[00:20.00]君の知らない物語\n" +
+		"[00:20.00]你不知道的故事 滥俗的歌\n" +
+		"[00:25.00]カタカナと漢字の國\n"
+
+	if got != want {
+		t.Fatalf("ConvertLyricsToSimplified mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}

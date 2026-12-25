@@ -89,6 +89,9 @@ func ReadAudioMetadata(path string) (AudioMeta, bool) {
 				if meta.Album == "" {
 					meta.Album = mm.Album
 				}
+				if meta.Genre == "" {
+					meta.Genre = mm.Genre
+				}
 				if meta.Year == 0 {
 					meta.Year = mm.Year
 				}
@@ -407,7 +410,12 @@ func parseID3v2Frames(buf []byte, ver byte) AudioMeta {
 		case "TALB":
 			out.Album = decodeID3Text(payload)
 		case "TCON":
-			out.Genre = decodeID3Text(payload)
+			rawGenre := decodeID3Text(payload)
+			if decoded, ok := DecodeID3v1Genre(rawGenre); ok {
+				out.Genre = decoded
+			} else {
+				out.Genre = rawGenre
+			}
 		case "TYER", "TDRC":
 			if y := parseYear(decodeID3Text(payload)); y > 0 {
 				out.Year = y

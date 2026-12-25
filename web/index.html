@@ -7,8 +7,8 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Auralis</title>
   <link rel="manifest" href="/manifest.json" />
-  <link id="dynamicFavicon" rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link id="dynamicFavicon" rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <script>
     (function () {
       try {
@@ -46,7 +46,7 @@
       <div class="brand">
         <div class="brand-left">
           <svg class="brand-icon" viewBox="0 0 512 512" role="img" aria-label="Auralis">
-            <path d="M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z" fill="#ffffff"/>
+            <path d="M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z" transform="translate(31, 0)" fill="#ffffff"/>
           </svg>
           <span class="brand-name">Auralis</span>
         </div>
@@ -375,7 +375,8 @@
     <button class="mobile-nav-item" data-view="search"><svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg><span>搜索</span></button>
   </nav>
 
-  <!-- Floating Context Menu -->
+  <!-- Floating Context Menu / Mobile Bottom Action Sheet -->
+  <div id="contextSheetBackdrop" class="context-sheet-backdrop hidden" aria-hidden="true"></div>
   <div id="contextMenu" class="context-menu hidden" role="menu" aria-label="曲目快捷操作"></div>
 
   <!-- Command Palette Overlay (⌘K / Ctrl+K) -->
@@ -396,11 +397,17 @@
   </div>
 
   <!-- Full-Screen Fluid Lyrics Stage -->
-  <div id="stageOverlay" class="stage-overlay hidden" role="dialog" aria-modal="true" aria-label="沉浸式全屏播放舞台">
+  <div id="stageOverlay" class="stage-overlay hidden" data-mobile-tab="cover" role="dialog" aria-modal="true" aria-label="沉浸式全屏播放舞台">
     <div class="stage-fluid-bg" id="stageFluidBg" aria-hidden="true">
       <div class="stage-bg-art stage-bg-layer-a" id="stageBgLayerA"></div>
       <div class="stage-bg-art stage-bg-layer-b" id="stageBgLayerB"></div>
       <div class="stage-bg-scrim"></div>
+    </div>
+    <div id="stageDragHandle" class="stage-drag-handle" aria-hidden="true"></div>
+    <div class="stage-mobile-tabs" role="tablist" aria-label="移动端舞台视图">
+      <button type="button" role="tab" class="stage-mobile-tab active" data-stage-mobile-tab="cover" aria-selected="true">封面</button>
+      <button type="button" role="tab" class="stage-mobile-tab" data-stage-mobile-tab="lyrics" aria-selected="false">歌词</button>
+      <button type="button" role="tab" class="stage-mobile-tab" data-stage-mobile-tab="queue" aria-selected="false">队列</button>
     </div>
     <button id="stageCloseBtn" class="stage-close-btn" type="button" title="退出全屏舞台 (Esc / F)" aria-label="关闭全屏舞台">✕</button>
     <div class="stage-grid">
@@ -452,6 +459,11 @@
             <button id="stageQueueTabBtn" class="stage-pane-tab" type="button" role="tab">待播队列</button>
           </div>
         </div>
+        <div class="stage-mobile-tools" aria-label="更多播放工具">
+          <button id="stageSpeedBtn" class="stage-mobile-tool-btn" type="button" title="倍速与均衡器" aria-haspopup="dialog">倍速 / EQ</button>
+          <button id="stageSleepBtn" class="stage-mobile-tool-btn" type="button" title="睡眠定时" aria-haspopup="dialog">睡眠定时</button>
+          <button id="stageConnectBtn" class="stage-mobile-tool-btn" type="button" title="连接到设备" aria-haspopup="dialog">设备投送</button>
+        </div>
       </div>
       <div class="stage-right">
         <div id="stageLyricsWrap" class="stage-lyrics-wrap">
@@ -463,6 +475,7 @@
             </div>
             <div class="stage-toolbar-group">
               <button id="stageFontSizeBtn" class="stage-tool-btn" type="button" title="切换歌词字号">字号 中</button>
+              <button id="stageSimpToggleBtn" class="stage-tool-btn active" type="button" title="当前：简体（点击切回原文）">简</button>
               <button id="stageTransToggleBtn" class="stage-tool-btn hidden" type="button" title="显示 / 隐藏双语翻译">译</button>
               <button id="stageFocusToggleBtn" class="stage-tool-btn" type="button" title="纯歌词专注模式">专注</button>
               <button id="stageEditLyricsBtn" class="stage-tool-btn" type="button" title="搜索或手动编辑歌词">编辑</button>
@@ -488,7 +501,7 @@
       <div class="auth-brand">
         <div class="auth-logo" aria-hidden="true">
           <svg class="brand-icon auth-brand-icon" viewBox="0 0 512 512">
-            <path d="M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z" fill="#ffffff"/>
+            <path d="M352 132v188.5c0 30.1-24.4 54.5-54.5 54.5S243 350.6 243 320.5s24.4-54.5 54.5-54.5c8.9 0 17.3 2.1 24.7 5.9V188l-116 25.5v132c0 30.1-24.4 54.5-54.5 54.5S97.2 375.6 97.2 345.5 121.6 291 151.7 291c8.9 0 17.3 2.1 24.7 5.9V174.3c0-13.9 9.7-25.9 23.3-28.9l126-27.7c14.9-3.3 26.3 8 26.3 14.3z" transform="translate(31, 0)" fill="#ffffff"/>
           </svg>
         </div>
         <div>

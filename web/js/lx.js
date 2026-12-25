@@ -279,7 +279,10 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     : (hasLxSources
       ? '当前没有启用支持播放的 LX 源，请在「媒体库与设置」中启用或导入音源'
       : '内置在线音源 · 跟随全局统一音质偏好');
-  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源</h2><span class="lx-results-sub">${subHint}</span></div><button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button></div><div class="lx-results-body"><div class="lx-loading">正在查询在线音源…</div></div>`;
+  const qualityBtnHtml = opts.replaceMode
+    ? ''
+    : `<button type="button" class="lx-unified-q-btn" id="lxUnifiedQualityBtn" title="点击调整全局音质偏好">播放 ${esc(shortUnifiedQuality(playUnifiedQ()))} · 下载 ${esc(shortUnifiedQuality(dlUnifiedQ()))} ▾</button>`;
+  sec.innerHTML = `<div class="lx-results-head"><div><h2 class="section-title">在线音源</h2><span class="lx-results-sub">${subHint}</span></div>${qualityBtnHtml}</div><div class="lx-results-body"><div class="lx-loading">正在查询在线音源…</div></div>`;
   const ensureSection = () => { if (!sec.isConnected) container.appendChild(sec); };
   if (hasLxSources) ensureSection();
   const body = sec.querySelector('.lx-results-body');
@@ -381,11 +384,25 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   const batchDownloadBtn = body.querySelector('#lxBatchDownloadBtn');
   const batchClearBtn = body.querySelector('#lxBatchClearBtn');
   const selectedTokens = new Set();
+  const loadingBySource = {};
   let replaceInFlight = false;
+
+  const syncSourceTabCounts = () => {
+    body.querySelectorAll('[data-lx-source]').forEach((tab) => {
+      const id = tab.dataset.lxSource;
+      if (!id || id === 'all') return;
+      const baseLabel = SOURCE_LABEL[id] || sourceNames[id] || id;
+      const n = counts[id] || 0;
+      tab.innerHTML = `${esc(baseLabel)}${n > 0 ? ` <span>${n}</span>` : ''}`;
+    });
+  };
 
   const syncMoreBtn = () => {
     if (!moreBtn) return;
-    if (exhaustedBySource[activeSource]) {
+    if (loadingBySource[activeSource]) {
+      moreBtn.disabled = true;
+      moreBtn.textContent = '加载中…';
+    } else if (exhaustedBySource[activeSource]) {
       moreBtn.disabled = true;
       moreBtn.textContent = '没有更多了';
     } else {
@@ -423,15 +440,19 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       const checked = selectedTokens.has(h.token);
       const durText = (!h.interval || h.interval === '--/--') ? '—' : h.interval;
       const qualBadge = highestLxQualityBadge(h.qualitys);
+      const inLib = typeof opts.getInLibraryBadge === 'function' ? opts.getInLibraryBadge(h) : null;
+      const inLibHtml = inLib && inLib.label
+        ? `<span class="lx-inlib-badge${inLib.tier ? ` is-${esc(inLib.tier)}` : ''}"${inLib.title ? ` title="${esc(inLib.title)}"` : ''}>${esc(inLib.label)}</span>`
+        : '';
       const alts = !isAlt && Array.isArray(h.alternatives) ? h.alternatives : [];
       const isExp = expandedAlts.has(h.token);
       const srcBadgeHtml = alts.length > 0
         ? `<button type="button" class="lx-src-badge" data-lx-toggle-alts="${esc(h.token)}" style="cursor:pointer;border:1px solid var(--border-subtle,rgba(255,255,255,0.14))" title="展开切换其他 ${alts.length} 个平台源">${esc(h.sourceName)} · +${alts.length}源 ${isExp ? '▴' : '▾'}</button>`
         : `<span class="lx-src-badge">${esc(h.sourceName)}</span>`;
-      const rowHtml = `<div class="lx-result-row ${checked ? 'is-selected' : ''} ${isAlt ? 'is-alt-row' : ''}" data-lx-token="${esc(h.token)}"${isAlt ? ' style="margin-left:24px;opacity:0.92;border-left:2px solid var(--accent)"' : ''}>
+      const rowHtml = `<div class="lx-result-row ${checked ? 'is-selected' : ''} ${isAlt ? 'is-alt-row' : ''}" data-lx-token="${esc(h.token)}">
         ${!isAlt && opts.onBatchDownload ? `<label class="lx-row-check" title="选择用于批量下载"><input type="checkbox" data-lx-select="${esc(h.token)}" ${checked ? 'checked' : ''} /></label>` : ''}
         <div class="lx-result-cover">${h.cover ? `<img src="${esc(h.cover)}" alt="" loading="lazy" />` : SVG_NOTE}</div>
-        <div class="lx-result-main"><div class="lx-result-name"><span class="lx-result-title-text">${esc(h.name)}</span>${qualBadge ? `<span class="lx-qual-badge is-${qualBadge.tier}" title="${esc(qualBadge.title)}">${esc(qualBadge.label)}</span>` : ''}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
+        <div class="lx-result-main"><div class="lx-result-name"><span class="lx-result-title-text">${esc(h.name)}</span>${inLibHtml}${qualBadge ? `<span class="lx-qual-badge is-${qualBadge.tier}" title="${esc(qualBadge.title)}">${esc(qualBadge.label)}</span>` : ''}</div><div class="lx-result-sub">${esc(h.singer)} · ${esc(h.albumName || '未知专辑')}</div></div>
         ${srcBadgeHtml}<span class="lx-result-dur">${esc(durText)}</span>
         <div class="lx-result-actions"><button type="button" class="btn ${opts.replaceMode ? 'btn-secondary' : 'btn-primary'} btn-sm" data-lx-play="${esc(h.token)}">播放</button><button type="button" class="btn ${opts.replaceMode ? 'btn-primary' : 'btn-secondary'} btn-sm" data-lx-download="${esc(h.token)}" title="${esc(dlTooltip)}"${opts.replaceMode && replaceInFlight ? ' disabled' : ''}>${esc(opts.downloadLabel || '下载')}</button><button type="button" class="btn btn-secondary btn-sm lx-more-btn" data-lx-more="${esc(h.token)}" title="更多操作" aria-label="更多操作">${SVG_MORE}</button></div>
       </div>`;
@@ -447,15 +468,6 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     const visible = getVisible();
     if (selectAllCheck.checked) visible.forEach((h) => selectedTokens.add(h.token));
     else visible.forEach((h) => selectedTokens.delete(h.token));
-    listEl.querySelectorAll('[data-lx-toggle-alts]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const tok = btn.dataset.lxToggleAlts;
-        if (expandedAlts.has(tok)) expandedAlts.delete(tok);
-        else expandedAlts.add(tok);
-        paint();
-      });
-    });
     listEl.querySelectorAll('[data-lx-select]').forEach((cb) => {
       const on = selectedTokens.has(cb.dataset.lxSelect);
       cb.checked = on;
@@ -465,15 +477,6 @@ export async function mountLxSearch(query, isStale, opts = {}) {
   });
   batchClearBtn?.addEventListener('click', () => {
     selectedTokens.clear();
-    listEl.querySelectorAll('[data-lx-toggle-alts]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const tok = btn.dataset.lxToggleAlts;
-        if (expandedAlts.has(tok)) expandedAlts.delete(tok);
-        else expandedAlts.add(tok);
-        paint();
-      });
-    });
     listEl.querySelectorAll('[data-lx-select]').forEach((cb) => {
       cb.checked = false;
       cb.closest('.lx-result-row')?.classList.remove('is-selected');
@@ -490,16 +493,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     try {
       await opts.onBatchDownload(hits, toLxQuality(dlUnifiedQ()));
       selectedTokens.clear();
-      listEl.querySelectorAll('[data-lx-toggle-alts]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const tok = btn.dataset.lxToggleAlts;
-        if (expandedAlts.has(tok)) expandedAlts.delete(tok);
-        else expandedAlts.add(tok);
-        paint();
-      });
-    });
-    listEl.querySelectorAll('[data-lx-select]').forEach((cb) => {
+      listEl.querySelectorAll('[data-lx-select]').forEach((cb) => {
         cb.checked = false;
         cb.closest('.lx-result-row')?.classList.remove('is-selected');
       });
@@ -520,17 +514,67 @@ export async function mountLxSearch(query, isStale, opts = {}) {
     albumEl.querySelectorAll('[data-lx-album]').forEach((chip) => chip.addEventListener('click', () => { activeAlbum = chip.dataset.lxAlbum; paint(); }));
     bindRows();
   }
-  body.querySelectorAll('[data-lx-source]').forEach((tab) => tab.addEventListener('click', () => {
-    activeSource = tab.dataset.lxSource; activeAlbum = '*';
+  body.querySelectorAll('[data-lx-source]').forEach((tab) => tab.addEventListener('click', async () => {
+    activeSource = tab.dataset.lxSource;
+    activeAlbum = '*';
     body.querySelectorAll('[data-lx-source]').forEach((t) => t.classList.toggle('active', t === tab));
     syncMoreBtn();
     paint();
+
+    const tabKey = activeSource;
+    const existingForTab = allRows.filter((h) => h.source === tabKey).length;
+    if (
+      (tabKey === 'ytm' || tabKey === 'bili') &&
+      !pageBySource[tabKey] &&
+      !exhaustedBySource[tabKey] &&
+      !loadingBySource[tabKey] &&
+      existingForTab <= 15
+    ) {
+      loadingBySource[tabKey] = true;
+      syncMoreBtn();
+      if (existingForTab === 0 && activeSource === tabKey) {
+        listEl.innerHTML = `<div class="lx-loading">正在加载 ${esc(SOURCE_LABEL[tabKey] || tabKey)} 搜索结果…</div>`;
+      }
+      try {
+        const r = await api.lxSearch(q, { limit: 30, page: 1, source: tabKey }, opts.signal);
+        if (isStale && isStale()) return;
+        const got = r.results || [];
+        const seen = new Set(allRows.map((h) => h.token));
+        got.forEach((h) => {
+          if (!seen.has(h.token)) {
+            seen.add(h.token);
+            allRows.push(h);
+            counts[h.source] = (counts[h.source] || 0) + 1;
+          }
+        });
+        pageBySource[tabKey] = 1;
+        if (!got.length) {
+          exhaustedBySource[tabKey] = true;
+        }
+        setCachedLxSearch(cacheKey, { res, allRows, pageBySource, exhaustedBySource });
+        syncSourceTabCounts();
+        if (activeSource === tabKey) {
+          paint();
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        opts.toast?.(`加载 ${SOURCE_LABEL[tabKey] || tabKey} 结果失败：${err.message}`, 'error');
+        if (activeSource === tabKey) {
+          paint();
+        }
+      } finally {
+        loadingBySource[tabKey] = false;
+        if (activeSource === tabKey) syncMoreBtn();
+      }
+    }
   }));
   moreBtn.addEventListener('click', async () => {
     const sourceKey = activeSource;
+    if (loadingBySource[sourceKey]) return;
     const basePage = pageBySource[sourceKey] ?? (sourceKey === 'all' || counts[sourceKey] ? 1 : 0);
     const next = basePage + 1;
-    moreBtn.disabled = true; moreBtn.textContent = '加载中…';
+    loadingBySource[sourceKey] = true;
+    syncMoreBtn();
     try {
       const r = await api.lxSearch(q, { limit: 30, page: next, ...(sourceKey === 'all' ? {} : { source: sourceKey }) }, opts.signal);
       if (isStale && isStale()) return;
@@ -538,23 +582,25 @@ export async function mountLxSearch(query, isStale, opts = {}) {
       if (!got.length) {
         exhaustedBySource[sourceKey] = true;
         setCachedLxSearch(cacheKey, { res, allRows, pageBySource, exhaustedBySource });
-        syncMoreBtn();
         return;
       }
       const seen = new Set(allRows.map((h) => h.token));
       got.forEach((h) => {
         if (!seen.has(h.token)) {
+          seen.add(h.token);
           allRows.push(h);
           counts[h.source] = (counts[h.source] || 0) + 1;
         }
       });
       pageBySource[sourceKey] = next;
       setCachedLxSearch(cacheKey, { res, allRows, pageBySource, exhaustedBySource });
-      syncMoreBtn();
-      paint();
+      syncSourceTabCounts();
+      if (activeSource === sourceKey) paint();
     } catch (err) {
       if (err?.name === 'AbortError') return;
       opts.toast?.(`LX 源接口加载更多失败：${err.message}`, 'error');
+    } finally {
+      loadingBySource[sourceKey] = false;
       syncMoreBtn();
     }
   });
@@ -610,7 +656,16 @@ export async function mountLxSearch(query, isStale, opts = {}) {
         syncBatchBar();
       });
     });
+    const isTouchTap = () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 720px), (hover: none)').matches;
     listEl.querySelectorAll('.lx-result-row').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if (!isTouchTap()) return;
+        if (e.target.closest('button, a, input, label')) return;
+        row.querySelector('[data-lx-play]')?.click();
+      });
       row.addEventListener('dblclick', (e) => {
         if (e.target.closest('button, a, input, label')) return;
         window.getSelection?.()?.removeAllRanges?.();

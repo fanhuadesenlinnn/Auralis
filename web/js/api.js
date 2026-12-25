@@ -124,6 +124,10 @@ export const api = {
     request('/api/library/enrich-covers', { method: 'POST', body: JSON.stringify(payload) }),
   enrichMissingLyrics: () =>
     request('/api/library/enrich-lyrics', { method: 'POST', body: '{}' }),
+  enrichAllLibrary: (payload = {}) =>
+    request('/api/library/enrich-all', { method: 'POST', body: JSON.stringify(payload) }),
+  cleanupGenres: () =>
+    request('/api/library/cleanup-genres', { method: 'POST', body: '{}' }),
   upgradeLibraryLossless: (payload = {}) =>
     request('/api/library/upgrade-lossless', { method: 'POST', body: JSON.stringify(payload) }),
   libraryAudit: () => request('/api/library/audit'),
@@ -307,15 +311,22 @@ export const api = {
       if (opts.artist) qs.set('artist', opts.artist);
       if (opts.album) qs.set('album', opts.album);
       if (opts.duration) qs.set('duration', String(Math.round(opts.duration)));
+      if (opts.script === 'zh-hans' || opts.script === 'orig') qs.set('script', opts.script);
     }
     const qStr = qs.toString();
     return request(`/api/lyrics/${encodeURIComponent(id)}${qStr ? `?${qStr}` : ''}`);
   },
-  fetchLyrics: (id, payload = null) =>
-    request(`/api/lyrics/${encodeURIComponent(id)}/fetch`, {
+  fetchLyrics: (id, opts = null) => {
+    const qs = new URLSearchParams();
+    if (opts && typeof opts === 'object' && (opts.script === 'zh-hans' || opts.script === 'orig')) {
+      qs.set('script', opts.script);
+    }
+    const qStr = qs.toString();
+    return request(`/api/lyrics/${encodeURIComponent(id)}/fetch${qStr ? `?${qStr}` : ''}`, {
       method: 'POST',
-      ...(payload ? { body: JSON.stringify(payload) } : {}),
-    }),
+      ...(opts ? { body: JSON.stringify(opts) } : {}),
+    });
+  },
   searchLyrics: (id, q = '') => {
     const qs = new URLSearchParams();
     if (typeof q === 'string') {
@@ -337,7 +348,14 @@ export const api = {
     }),
   connectDevices: () => request('/api/connect/devices'),
   subsonicInfo: () => request('/api/subsonic/info'),
-  coverUrl: (id) => `/api/cover/${encodeURIComponent(id || '')}`,
+  coverUrl: (id, size) => {
+    const base = `/api/cover/${encodeURIComponent(id || '')}`;
+    const n = Number(size);
+    if (Number.isFinite(n) && n > 0) {
+      return `${base}?size=${Math.round(n)}`;
+    }
+    return base;
+  },
   coverProxyUrl: (rawUrl) => `/api/cover/proxy?url=${encodeURIComponent(String(rawUrl || '').trim())}`,
   streamUrl: (id, quality = 'original') => {
     const base = `/api/stream/${encodeURIComponent(id)}`;
@@ -370,7 +388,15 @@ export const api = {
   lxTestSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
   lxToggleSource: (id, enabled) => request(`/api/lx/sources/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
   lxSearch: (q, params = {}, signal) => {
-    const qs = new URLSearchParams({ q, ...params }).toString();
+    const clean = { q: String(q ?? '') };
+    if (params && typeof params === 'object') {
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') {
+          clean[k] = String(v);
+        }
+      });
+    }
+    const qs = new URLSearchParams(clean).toString();
     return request(`/api/lx/search?${qs}`, signal ? { signal } : {});
   },
   lxResolve: (token, quality) => request('/api/lx/resolve', { method: 'POST', body: JSON.stringify({ token, quality }) }),

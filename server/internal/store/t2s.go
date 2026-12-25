@@ -1,5 +1,10 @@
 package store
 
+import (
+	"regexp"
+	"strings"
+)
+
 // Code generated from ICU Traditional-Simplified transform over CJK Unified Ideographs.
 // Covers 2834 single-character Traditional -> Simplified mappings with zero external dependencies.
 var tradToSimp = map[rune]rune{
@@ -357,7 +362,20 @@ var tradToSimp = map[rune]rune{
 	'齎': '赍', '齏': '齑', '齒': '齿', '齔': '龀', '齕': '龁', '齗': '龂', '齙': '龅', '齜': '龇', 
 	'齟': '龃', '齠': '龆', '齡': '龄', '齣': '出', '齦': '龈', '齧': '啮', '齩': '咬', '齪': '龊', 
 	'齬': '龉', '齲': '龋', '齶': '腭', '齷': '龌', '龍': '龙', '龎': '厐', '龐': '庞', '龔': '龚', 
-	'龕': '龛', '龜': '龟', 
+	'龕': '龛', '龜': '龟',
+	// Kangxi / Traditional / CJK variant characters
+	'鄕': '乡', '烱': '炯', '茍': '苟', '峯': '峰', '麪': '面', '姫': '姬', '敎': '教', '敍': '叙',
+	'衞': '卫', '黒': '黑', '髙': '高', '舘': '馆', '閙': '闹', '隂': '阴', '戸': '户', '歩': '步',
+	'涙': '泪', '渇': '渴', '満': '满', '渋': '涩', '渓': '溪', '瀬': '濑', '焔': '焰', '黙': '默',
+	'値': '值', '冨': '富', '劒': '剑', '劔': '剑', '宻': '密', '慙': '惭', '擕': '携', '槩': '概',
+	'濶': '阔', '甞': '尝', '畱': '留', '畧': '略', '緖': '绪', '縁': '缘', '聼': '听', '胷': '胸',
+	'膓': '肠', '蔕': '蒂', '蘓': '苏', '覔': '觅', '覩': '睹', '觧': '解', '謌': '歌', '郞': '郎',
+	'鈡': '钟', '銕': '铁', '鍳': '鉴', '靣': '面', '飃': '飘', '驩': '欢', '鬂': '鬓', '鷰': '燕',
+	'彂': '发', '珎': '珍', '軆': '体', '輙': '辄', '逈': '迥', '叅': '参', '唘': '启', '夣': '梦',
+	'峩': '峨', '帋': '纸', '廏': '厩', '廐': '厩', '恠': '怪', '憸': '险', '懽': '欢', '揷': '插',
+	'朶': '朵', '棊': '棋', '榦': '干', '氊': '毡', '渕': '渊', '熈': '熙', '爇': '热', '眎': '视',
+	'笇': '算', '紥': '扎', '葢': '盖', '蓺': '艺', '詧': '察', '踈': '疏', '蹔': '暂', '辝': '辞',
+	'酧': '酬', '靁': '雷',
 }
 
 func foldTraditionalChinese(r rune) rune {
@@ -365,4 +383,158 @@ func foldTraditionalChinese(r rune) rune {
 		return s
 	}
 	return r
+}
+
+type t2sPhraseRule struct {
+	from []rune
+	to   string
+}
+
+var t2sPhraseRules = map[rune][]t2sPhraseRule{
+	'乾': {
+		{from: []rune("乾坤"), to: "乾坤"},
+		{from: []rune("乾隆"), to: "乾隆"},
+		{from: []rune("乾卦"), to: "乾卦"},
+		{from: []rune("乾清"), to: "乾清"},
+		{from: []rune("乾道"), to: "乾道"},
+		{from: []rune("乾元"), to: "乾元"},
+		{from: []rune("乾杯"), to: "干杯"},
+		{from: []rune("乾脆"), to: "干脆"},
+		{from: []rune("乾淨"), to: "干净"},
+		{from: []rune("乾燥"), to: "干燥"},
+	},
+	'皇': {
+		{from: []rune("皇太后"), to: "皇太后"},
+		{from: []rune("皇后"), to: "皇后"},
+	},
+	'這': {
+		{from: []rune("這裏"), to: "这里"},
+		{from: []rune("這裡"), to: "这里"},
+	},
+	'以': {
+		{from: []rune("以後"), to: "以后"},
+	},
+	'頭': {
+		{from: []rune("頭發"), to: "头发"},
+		{from: []rune("頭髮"), to: "头发"},
+	},
+	'甚': {
+		{from: []rune("甚麼"), to: "什么"},
+		{from: []rune("甚麽"), to: "什么"},
+	},
+	'著': {
+		{from: []rune("著名"), to: "著名"},
+		{from: []rune("著作"), to: "著作"},
+	},
+}
+
+// TraditionalToSimplified converts Traditional Chinese text to Simplified Chinese,
+// applying high-frequency phrase corrections and preserving protected phrases
+// (e.g. 皇后, 乾坤, 乾隆).
+func TraditionalToSimplified(s string) string {
+	if s == "" {
+		return ""
+	}
+	hasNonASCII := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return s
+	}
+
+	runes := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if rules, ok := t2sPhraseRules[r]; ok {
+			matched := false
+			for _, rule := range rules {
+				n := len(rule.from)
+				if i+n <= len(runes) {
+					eq := true
+					for k := 1; k < n; k++ {
+						if runes[i+k] != rule.from[k] {
+							eq = false
+							break
+						}
+					}
+					if eq {
+						b.WriteString(rule.to)
+						if string(rule.from) != rule.to {
+							changed = true
+						}
+						i += n
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		nr := foldTraditionalChinese(r)
+		if nr != r {
+			changed = true
+		}
+		b.WriteRune(nr)
+		i++
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+var lrcHeaderLineRe = regexp.MustCompile(`(?i)^\[(ti|ar|al|au|by|length|offset|re|ve|tool|id):[^\]]*\]$`)
+
+func hasJapaneseKana(s string) bool {
+	for _, r := range s {
+		if r >= 0x3040 && r <= 0x30FF {
+			return true
+		}
+	}
+	return false
+}
+
+// ConvertLyricsToSimplified converts Chinese LRC/plain lyrics lines to Simplified Chinese
+// non-destructively, preserving [mm:ss.xx] / <mm:ss.xx> timestamps and LRC metadata headers,
+// and skipping any line containing Hiragana/Katakana so Japanese lyrics remain untouched.
+func ConvertLyricsToSimplified(lrc string) string {
+	if lrc == "" {
+		return ""
+	}
+	lines := strings.Split(lrc, "\n")
+	changed := false
+	for i, line := range lines {
+		hasCR := strings.HasSuffix(line, "\r")
+		body := line
+		if hasCR {
+			body = strings.TrimSuffix(line, "\r")
+		}
+		trimmed := strings.TrimSpace(body)
+		if trimmed == "" || lrcHeaderLineRe.MatchString(trimmed) || hasJapaneseKana(body) {
+			continue
+		}
+		converted := TraditionalToSimplified(body)
+		if converted != body {
+			if hasCR {
+				lines[i] = converted + "\r"
+			} else {
+				lines[i] = converted
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return lrc
+	}
+	return strings.Join(lines, "\n")
 }

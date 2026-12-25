@@ -2,12 +2,16 @@ package webdav
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"openmusic/server/internal/model"
 )
@@ -479,5 +483,165 @@ func TestWebDAVScanRangeTitleArtistAndFolderMode(t *testing.T) {
 		default:
 			t.Errorf("unexpected track title/artist: %q / %q", tr.Title, tr.Artist)
 		}
+	}
+}
+
+func testBuildOggPage(granule int64, serial, seq uint32, packet []byte) []byte {
+	var segs []byte
+	rem := len(packet)
+	for rem >= 255 {
+		segs = append(segs, 255)
+		rem -= 255
+	}
+	segs = append(segs, byte(rem))
+	hdr := make([]byte, 27+len(segs))
+	copy(hdr[0:4], "OggS")
+	binary.LittleEndian.PutUint64(hdr[6:14], uint64(granule))
+	binary.LittleEndian.PutUint32(hdr[14:18], serial)
+	binary.LittleEndian.PutUint32(hdr[18:22], seq)
+	hdr[26] = byte(len(segs))
+	copy(hdr[27:], segs)
+	return append(hdr, packet...)
+}
+
+func testBuildVorbisComment(vendor string, comments []string) []byte {
+	var b []byte
+	var u4 [4]byte
+	binary.LittleEndian.PutUint32(u4[:], uint32(len(vendor)))
+	b = append(b, u4[:]...)
+	b = append(b, vendor...)
+	binary.LittleEndian.PutUint32(u4[:], uint32(len(comments)))
+	b = append(b, u4[:]...)
+	for _, c := range comments {
+		binary.LittleEndian.PutUint32(u4[:], uint32(len(c)))
+		b = append(b, u4[:]...)
+		b = append(b, c...)
+	}
+	return b
+}
+
+func testBuildMP4Atom(atomType string, payload []byte) []byte {
+	buf := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(buf)))
+	copy(buf[4:8], atomType)
+	copy(buf[8:], payload)
+	return buf
+}
+
+func testBuildMP4Data(dataType uint32, payload []byte) []byte {
+	inner := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(inner[0:4], dataType)
+	copy(inner[8:], payload)
+	return testBuildMP4Atom("data", inner)
+}
+
+func TestFetchHeadMetaOggAndM4ATailDurationAndGenreNormalization(t *testing.T) {
+	// 1. Build a 600 KiB Ogg Vorbis file: head has 8s granule + dirty GENRE=kuwo, tail has 240s granule.
+	vorbisIdent := make([]byte, 30)
+	copy(vorbisIdent[0:7], "\x01vorbis")
+	binary.LittleEndian.PutUint32(vorbisIdent[12:16], 44100)
+	vc := testBuildVorbisComment("test", []string{"TITLE=WebDAV Ogg", "ARTIST=Singer", "GENRE=kuwo"})
+	var oggHead []byte
+	oggHead = append(oggHead, testBuildOggPage(0, 42, 0, vorbisIdent)...)
+	oggHead = append(oggHead, testBuildOggPage(0, 42, 1, append([]byte("\x03vorbis"), vc...))...)
+	oggHead = append(oggHead, testBuildOggPage(44100*8, 42, 2, []byte("early"))...)
+
+	oggTailPage := testBuildOggPage(44100*240, 42, 99, []byte("final"))
+	const oggTotalSize = 600 * 1024
+	oggFile := make([]byte, oggTotalSize)
+	copy(oggFile, oggHead)
+	copy(oggFile[oggTotalSize-len(oggTailPage):], oggTailPage)
+
+	// 2. Build a 600 KiB non-faststart M4A file: ftyp + mdat at head, moov (195s + GENRE=Rock) at tail.
+	ftyp := testBuildMP4Atom("ftyp", []byte("M4A \x00\x00\x00\x00M4A "))
+	mvhdPayload := make([]byte, 100)
+	binary.BigEndian.PutUint32(mvhdPayload[12:16], 1000)
+	binary.BigEndian.PutUint32(mvhdPayload[16:20], 195000)
+	var ilstPayload []byte
+	ilstPayload = append(ilstPayload, testBuildMP4Atom("\xa9nam", testBuildMP4Data(1, []byte("Trailing M4A")))...)
+	ilstPayload = append(ilstPayload, testBuildMP4Atom("\xa9gen", testBuildMP4Data(1, []byte("Rock")))...)
+	udta := testBuildMP4Atom("udta", testBuildMP4Atom("meta", append([]byte{0, 0, 0, 0}, testBuildMP4Atom("ilst", ilstPayload)...)))
+	moov := testBuildMP4Atom("moov", append(testBuildMP4Atom("mvhd", mvhdPayload), udta...))
+	const m4aTotalSize = 600 * 1024
+	m4aFile := make([]byte, m4aTotalSize)
+	copy(m4aFile, ftyp)
+	mdatSize := uint32(m4aTotalSize - len(ftyp) - len(moov))
+	binary.BigEndian.PutUint32(m4aFile[len(ftyp):len(ftyp)+4], mdatSize)
+	copy(m4aFile[len(ftyp)+4:len(ftyp)+8], "mdat")
+	copy(m4aFile[m4aTotalSize-len(moov):], moov)
+
+	var oggRanges, m4aRanges atomic.Int32
+	serveRange := func(w http.ResponseWriter, r *http.Request, data []byte) {
+		rng := strings.TrimPrefix(r.Header.Get("Range"), "bytes=")
+		parts := strings.Split(rng, "-")
+		start, _ := strconv.Atoi(parts[0])
+		end, _ := strconv.Atoi(parts[1])
+		if end >= len(data) {
+			end = len(data) - 1
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[start : end+1])
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dav/track.ogg":
+			oggRanges.Add(1)
+			serveRange(w, r, oggFile)
+		case "/dav/track.m4a":
+			m4aRanges.Add(1)
+			serveRange(w, r, m4aFile)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient()
+	src := model.Source{ID: "s1", Type: model.SourceWebDAV, URL: srv.URL + "/dav"}
+
+	oggMeta, ok := cli.FetchHeadMeta(context.Background(), srv.URL+"/dav/track.ogg", src, ".ogg", oggTotalSize)
+	if !ok || oggMeta.Title != "WebDAV Ogg" || oggMeta.Duration != 240 {
+		t.Fatalf("WebDAV OGG tail meta = %+v ok=%v, want dur=240", oggMeta, ok)
+	}
+	if oggMeta.Genre != "" {
+		t.Fatalf("expected dirty OGG genre 'kuwo' normalized to '', got %q", oggMeta.Genre)
+	}
+	if oggRanges.Load() != 2 {
+		t.Fatalf("expected 2 Range fetches (head + tail) for OGG, got %d", oggRanges.Load())
+	}
+
+	m4aMeta, ok := cli.FetchHeadMeta(context.Background(), srv.URL+"/dav/track.m4a", src, ".m4a", m4aTotalSize)
+	if !ok || m4aMeta.Title != "Trailing M4A" || m4aMeta.Duration != 195 {
+		t.Fatalf("WebDAV M4A tail meta = %+v ok=%v, want dur=195", m4aMeta, ok)
+	}
+	if m4aMeta.Genre == "Rock" || m4aMeta.Genre == "" {
+		t.Fatalf("expected M4A genre 'Rock' normalized to standard Chinese genre, got %q", m4aMeta.Genre)
+	}
+	if m4aRanges.Load() != 2 {
+		t.Fatalf("expected 2 Range fetches (head + tail) for non-faststart M4A, got %d", m4aRanges.Load())
+	}
+
+	// Verify webdavEntryUnchanged invalidation rules
+	mod := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	entry := Entry{URL: "http://dav/a.ogg", Size: 500000, LastModified: mod}
+	basePrev := model.Track{Location: entry.URL, Size: entry.Size, ModifiedAt: mod, Suffix: "ogg", Duration: 240, BitRate: 192, Genre: "摇滚"}
+	if !webdavEntryUnchanged(entry, basePrev) {
+		t.Fatal("expected clean OGG track to be unchanged")
+	}
+	badDur := basePrev
+	badDur.Duration = 0
+	if webdavEntryUnchanged(entry, badDur) {
+		t.Fatal("expected Duration==0 to force re-scan")
+	}
+	badBR := basePrev
+	badBR.BitRate = 3200
+	if webdavEntryUnchanged(entry, badBR) {
+		t.Fatal("expected OGG BitRate>1000 to force re-scan")
+	}
+	badGenre := basePrev
+	badGenre.Genre = "kuwo"
+	if webdavEntryUnchanged(entry, badGenre) {
+		t.Fatal("expected dirty genre 'kuwo' to force re-scan")
 	}
 }

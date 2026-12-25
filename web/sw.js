@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v38';
+const SHELL_CACHE = 'auralis-shell-v39';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 const AUTO_MEDIA_CACHE = 'auralis-media-cache-v1';
 const COVER_CACHE = 'auralis-cover-cache-v1';
@@ -133,7 +133,10 @@ async function handleStreamRequest(request) {
 }
 
 async function handleCoverRequest(request, url) {
-  const canonicalUrl = `${url.origin}${url.pathname}`;
+  const basePathUrl = `${url.origin}${url.pathname}`;
+  const rawSize = (url.searchParams.get('size') || '').trim();
+  const sizeKey = /^\d+$/.test(rawSize) && Number(rawSize) > 0 ? String(Number(rawSize)) : 'full';
+  const sizedCacheUrl = `${basePathUrl}?size=${sizeKey}`;
   const isBust = url.searchParams.has('t');
 
   const [offlineCache, coverCache] = await Promise.all([
@@ -143,11 +146,14 @@ async function handleCoverRequest(request, url) {
 
   if (!isBust) {
     const offlineHit =
-      (await offlineCache.match(request)) ||
-      (await offlineCache.match(canonicalUrl, { ignoreSearch: true }));
+      (await offlineCache.match(sizedCacheUrl)) ||
+      (await offlineCache.match(basePathUrl, { ignoreSearch: true }));
     if (isRealCoverImage(offlineHit)) return offlineHit;
 
-    const coverHit = await coverCache.match(canonicalUrl, { ignoreSearch: true });
+    let coverHit = await coverCache.match(sizedCacheUrl);
+    if (!coverHit && sizeKey === 'full') {
+      coverHit = await coverCache.match(basePathUrl);
+    }
     if (isRealCoverImage(coverHit)) {
       notifyClients({ type: 'CACHE_COVER_TOUCH', key: url.pathname });
       return coverHit;
@@ -159,49 +165,67 @@ async function handleCoverRequest(request, url) {
     if (isRealCoverImage(res)) {
       const cloneForCover = res.clone();
       const clHeader = Number(res.headers.get('content-length') || 0);
-      coverCache.put(canonicalUrl, cloneForCover).then(async () => {
+      (async () => {
+        if (isBust) {
+          // Cache-buster indicates a newly updated cover: clear older cached sizes for this track first
+          await coverCache.delete(basePathUrl, { ignoreSearch: true }).catch(() => {});
+        }
+        await coverCache.put(sizedCacheUrl, cloneForCover);
         let size = clHeader;
         if (!size) {
           try {
-            const stored = await coverCache.match(canonicalUrl);
+            const stored = await coverCache.match(sizedCacheUrl);
             if (stored) size = (await stored.blob()).size;
           } catch {}
         }
         notifyClients({ type: 'CACHE_COVER_PUT', key: url.pathname, size });
-      }).catch(() => {});
+      })().catch(() => {});
 
       if (isBust) {
-        offlineCache.match(canonicalUrl, { ignoreSearch: true }).then((existing) => {
-          if (existing) offlineCache.put(canonicalUrl, res.clone()).catch(() => {});
+        offlineCache.match(basePathUrl, { ignoreSearch: true }).then((existing) => {
+          if (existing) offlineCache.put(basePathUrl, res.clone()).catch(() => {});
         }).catch(() => {});
       }
     }
     return res;
   } catch {
+    // Offline fallback: prefer exact requested size, then any cached size of the same pathname
     const fallback =
-      (await offlineCache.match(canonicalUrl, { ignoreSearch: true })) ||
-      (await coverCache.match(canonicalUrl, { ignoreSearch: true }));
+      (await coverCache.match(sizedCacheUrl)) ||
+      (await offlineCache.match(basePathUrl, { ignoreSearch: true })) ||
+      (await coverCache.match(basePathUrl, { ignoreSearch: true }));
     return fallback || new Response('', { status: 503 });
   }
 }
 
 async function handleLyricsRequest(request, url) {
-  const canonicalUrl = `${url.origin}${url.pathname}`;
+  const basePathUrl = `${url.origin}${url.pathname}`;
+  const scriptParam = (url.searchParams.get('script') || 'zh-hans').trim();
+  const scriptKey = scriptParam === 'orig' ? 'orig' : 'zh-hans';
+  const scriptCacheUrl = `${basePathUrl}?script=${scriptKey}`;
+  const isScrape = url.searchParams.get('scrape') === 'true';
+
   const [offlineCache, autoCache] = await Promise.all([
     caches.open(OFFLINE_CACHE),
     caches.open(AUTO_MEDIA_CACHE),
   ]);
 
-  const cached =
-    (await offlineCache.match(request)) ||
-    (await offlineCache.match(canonicalUrl, { ignoreSearch: true })) ||
-    (await autoCache.match(request)) ||
-    (await autoCache.match(canonicalUrl, { ignoreSearch: true }));
+  let cached = null;
+  if (!isScrape) {
+    cached =
+      (await autoCache.match(scriptCacheUrl)) ||
+      (await offlineCache.match(scriptCacheUrl));
+    if (!cached && scriptKey === 'zh-hans') {
+      cached =
+        (await offlineCache.match(basePathUrl)) ||
+        (await autoCache.match(basePathUrl));
+    }
+  }
 
   const networkPromise = fetch(request)
     .then((res) => {
       if (res.ok) {
-        autoCache.put(canonicalUrl, res.clone()).catch(() => {});
+        autoCache.put(scriptCacheUrl, res.clone()).catch(() => {});
       }
       return res;
     })
@@ -214,7 +238,12 @@ async function handleLyricsRequest(request, url) {
   }
 
   const fresh = await networkPromise;
-  return fresh || new Response('', { status: 503 });
+  if (fresh) return fresh;
+
+  const fallback =
+    (await offlineCache.match(basePathUrl, { ignoreSearch: true })) ||
+    (await autoCache.match(basePathUrl, { ignoreSearch: true }));
+  return fallback || new Response('', { status: 503 });
 }
 
 self.addEventListener('fetch', (event) => {
@@ -226,12 +255,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (url.pathname === '/api/cover/proxy') {
+    return;
+  }
+
   if (url.pathname.startsWith('/api/cover/')) {
     event.respondWith(handleCoverRequest(event.request, url));
     return;
   }
 
-  if (url.pathname.startsWith('/api/lyrics/')) {
+  if (url.pathname.startsWith('/api/lyrics/') && !url.pathname.endsWith('/search')) {
     event.respondWith(handleLyricsRequest(event.request, url));
     return;
   }

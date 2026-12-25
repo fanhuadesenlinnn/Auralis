@@ -1049,7 +1049,8 @@ export class Player {
   }
 
   async preloadNext() {
-    if (!this.gapless && (this.isMobile || this.crossfadeSec <= 0)) return;
+    if (this.isMobile) return;
+    if (!this.gapless && this.crossfadeSec <= 0) return;
     const nextIdx = this.peekNextIndex();
     if (nextIdx < 0 || nextIdx === this.currentIndex) return;
     const nextTrack = this.queue[nextIdx];
@@ -1084,7 +1085,15 @@ export class Player {
       this._deckResolvedAt[standbyIdx] > 0 &&
       Date.now() - this._deckResolvedAt[standbyIdx] > LX_TICKET_MAX_AGE_MS;
 
-    if (usePreloadedStandby && this.preloadedTrackId === track.id && !standbyExpiredLx) {
+    // On mobile (especially iOS Safari), never switch to standby decks[1]: only decks[0]
+    // is user-gesture unlocked, so playing decks[1] on auto-next triggers NotAllowedError.
+    const canUseStandby =
+      !this.isMobile &&
+      usePreloadedStandby &&
+      this.preloadedTrackId === track.id &&
+      !standbyExpiredLx;
+
+    if (canUseStandby) {
       const oldIdx = this.activeDeckIdx;
       const oldAudio = this.audio;
       this.activeDeckIdx = standbyIdx;
@@ -1101,9 +1110,16 @@ export class Player {
         this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
       });
     } else {
-      const standby = this.decks[standbyIdx];
+      if (this.isMobile && this.activeDeckIdx !== 0) {
+        this.audio.pause();
+        this.clearDeckUrl(this.activeDeckIdx);
+        this.activeDeckIdx = 0;
+        this.audio = this.decks[0];
+      }
+      const idleIdx = 1 - this.activeDeckIdx;
+      const standby = this.decks[idleIdx];
       standby.pause();
-      this.clearDeckUrl(standbyIdx);
+      this.clearDeckUrl(idleIdx);
       this.preloadedTrackId = null;
 
       const url = await this.resolveUrl(track);
@@ -1174,8 +1190,8 @@ export class Player {
 
     this.updatePositionState(el, false);
 
-    // Eagerly preload next track 30s before end (or at 50% for short tracks)
-    if (Number.isFinite(dur) && dur > 5 && (dur - cur <= 30 || cur >= dur * 0.5)) {
+    // Eagerly preload next track 30s before end (desktop only; mobile uses single deck)
+    if (!this.isMobile && Number.isFinite(dur) && dur > 5 && (dur - cur <= 30 || cur >= dur * 0.5)) {
       this.preloadNext();
     }
 
@@ -1549,7 +1565,7 @@ export class Player {
       this.audio.play().catch(() => {});
       return;
     }
-    this.next(this.gapless);
+    this.next(!this.isMobile && this.gapless);
   }
 
   // ── OS Media Session API ───────────────────────────────────────────────────

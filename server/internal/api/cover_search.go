@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"net"
 	"net/http"
@@ -152,7 +156,72 @@ func sanitizeCustomCoverID(id string) string {
 	return safeID
 }
 
+const (
+	maxCustomCoverDim   = 1000
+	maxCustomCoverBytes = 350 * 1024
+	customCoverJPEGQual = 88
+)
+
+// normalizeCoverForSave downscales oversized custom covers (>1000px) and/or
+// re-encodes bloated files (>350KB, e.g. multi-MB PNGs) as high-quality JPEG
+// while leaving small valid images untouched.
+func normalizeCoverForSave(imgData []byte, ext string) ([]byte, string) {
+	if len(imgData) == 0 {
+		return imgData, ext
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imgData))
+	if err != nil {
+		// Keep WebP or undecodable images intact.
+		return imgData, ext
+	}
+	oversizedDim := cfg.Width > maxCustomCoverDim || cfg.Height > maxCustomCoverDim
+	oversizedBytes := len(imgData) > maxCustomCoverBytes
+	if !oversizedDim && !oversizedBytes {
+		return imgData, ext
+	}
+	img, _, err := image.Decode(bytes.NewReader(imgData))
+	if err != nil {
+		return imgData, ext
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return imgData, ext
+	}
+	var target image.Image = img
+	if w > maxCustomCoverDim || h > maxCustomCoverDim {
+		var dstW, dstH int
+		if w >= h {
+			dstW = maxCustomCoverDim
+			dstH = int(float64(h) * float64(maxCustomCoverDim) / float64(w))
+		} else {
+			dstH = maxCustomCoverDim
+			dstW = int(float64(w) * float64(maxCustomCoverDim) / float64(h))
+		}
+		if dstW < 1 {
+			dstW = 1
+		}
+		if dstH < 1 {
+			dstH = 1
+		}
+		target = resizeBilinear(img, dstW, dstH)
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, target, &jpeg.Options{Quality: customCoverJPEGQual}); err != nil {
+		return imgData, ext
+	}
+	encoded := out.Bytes()
+	if len(encoded) == 0 {
+		return imgData, ext
+	}
+	if oversizedDim || len(encoded) < len(imgData) {
+		return encoded, ".jpg"
+	}
+	return imgData, ext
+}
+
 func (s *Server) saveCustomCoverFile(trackID string, imgData []byte, ext string) (string, error) {
+	imgData, ext = normalizeCoverForSave(imgData, ext)
 	coverDir := filepath.Join(s.Cfg.DataDir, "custom_covers")
 	if err := os.MkdirAll(coverDir, 0o755); err != nil {
 		return "", fmt.Errorf("failed to create custom covers directory: %w", err)

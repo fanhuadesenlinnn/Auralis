@@ -23,13 +23,16 @@ import (
 )
 
 const (
-	extSourcesMetaKey = "ext_sources_v1"
-	extChromeUA       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-	bilibiliReferer   = "https://www.bilibili.com/"
+	extSourcesMetaKey     = "ext_sources_v1"
+	extChromeUA           = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+	bilibiliReferer       = "https://www.bilibili.com/"
+	bilibiliSearchReferer = "https://search.bilibili.com/"
+	bilibiliSearchOrigin  = "https://search.bilibili.com"
 )
 
 var (
 	bilibiliAPIBase = "https://api.bilibili.com"
+	bilibiliWebBase = "https://www.bilibili.com"
 	ytmAPIBase      = "https://music.youtube.com"
 
 	reExtHTMLTag      = regexp.MustCompile(`<[^>]*>`)
@@ -226,7 +229,197 @@ func upgradeYTMCoverURL(rawURL string) string {
 	return reGoogleCoverSize.ReplaceAllString(u, "=w600-h600-l90-rj")
 }
 
-// --- Bilibili pure-Go search & DASH audio stream resolver ---
+// --- Bilibili pure-Go session, search & DASH audio stream resolver ---
+
+type biliSession struct {
+	mu              sync.Mutex
+	client          *http.Client
+	buvid3          string
+	buvid4          string
+	bNut            string
+	fetchedAt       time.Time
+	lastRefreshAt   time.Time
+	ttl             time.Duration
+	refreshCooldown time.Duration
+}
+
+func newBiliSession() *biliSession {
+	return &biliSession{
+		client: &http.Client{
+			Timeout: 12 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
+		ttl:             12 * time.Hour,
+		refreshCooldown: 30 * time.Second,
+	}
+}
+
+var defaultBiliSession = newBiliSession()
+
+func (s *biliSession) reset() {
+	s.mu.Lock()
+	s.buvid3 = ""
+	s.buvid4 = ""
+	s.bNut = ""
+	s.fetchedAt = time.Time{}
+	s.lastRefreshAt = time.Time{}
+	s.mu.Unlock()
+}
+
+func (s *biliSession) cookieHeaderLocked() string {
+	var parts []string
+	if s.buvid3 != "" {
+		parts = append(parts, "buvid3="+s.buvid3)
+	}
+	if s.buvid4 != "" {
+		parts = append(parts, "buvid4="+s.buvid4)
+	}
+	if s.bNut != "" {
+		parts = append(parts, "b_nut="+s.bNut)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (s *biliSession) ensureCookie(ctx context.Context, forceRefresh bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if !forceRefresh && s.buvid3 != "" && now.Sub(s.fetchedAt) < s.ttl {
+		return s.cookieHeaderLocked()
+	}
+	if forceRefresh && !s.lastRefreshAt.IsZero() && now.Sub(s.lastRefreshAt) < s.refreshCooldown && s.buvid3 != "" {
+		return s.cookieHeaderLocked()
+	}
+
+	b3, b4, bNut := s.bootstrapCookies(ctx)
+	if b3 != "" {
+		s.buvid3 = b3
+	}
+	if b4 != "" {
+		s.buvid4 = b4
+	}
+	if bNut != "" {
+		s.bNut = bNut
+	}
+	s.fetchedAt = time.Now()
+	if forceRefresh {
+		s.lastRefreshAt = s.fetchedAt
+	}
+	return s.cookieHeaderLocked()
+}
+
+func (s *biliSession) bootstrapCookies(ctx context.Context) (buvid3, buvid4, bNut string) {
+	bCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	// 1. Fetch buvid3 / buvid4 from finger/spi
+	spiURL := strings.TrimRight(bilibiliAPIBase, "/") + "/x/frontend/finger/spi"
+	if req, err := http.NewRequestWithContext(bCtx, http.MethodGet, spiURL, nil); err == nil {
+		req.Header.Set("User-Agent", extChromeUA)
+		req.Header.Set("Referer", bilibiliReferer)
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+		if resp, err := s.client.Do(req); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				var spi struct {
+					Code int `json:"code"`
+					Data struct {
+						B3 string `json:"b_3"`
+						B4 string `json:"b_4"`
+					} `json:"data"`
+				}
+				if json.Unmarshal(body, &spi) == nil && spi.Code == 0 {
+					buvid3 = strings.TrimSpace(spi.Data.B3)
+					buvid4 = strings.TrimSpace(spi.Data.B4)
+				}
+			}
+		}
+	}
+
+	// 2. Visit www.bilibili.com homepage to harvest Set-Cookie (b_nut / buvid3 / buvid4)
+	webURL := strings.TrimRight(bilibiliWebBase, "/") + "/"
+	if req, err := http.NewRequestWithContext(bCtx, http.MethodGet, webURL, nil); err == nil {
+		req.Header.Set("User-Agent", extChromeUA)
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+		if resp, err := s.client.Do(req); err == nil {
+			for _, ck := range resp.Cookies() {
+				switch ck.Name {
+				case "buvid3":
+					if buvid3 == "" && strings.TrimSpace(ck.Value) != "" {
+						buvid3 = strings.TrimSpace(ck.Value)
+					}
+				case "buvid4":
+					if buvid4 == "" && strings.TrimSpace(ck.Value) != "" {
+						buvid4 = strings.TrimSpace(ck.Value)
+					}
+				case "b_nut":
+					if strings.TrimSpace(ck.Value) != "" {
+						bNut = strings.TrimSpace(ck.Value)
+					}
+				}
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			_ = resp.Body.Close()
+		}
+	}
+	return buvid3, buvid4, bNut
+}
+
+func (s *biliSession) doGETWith412Retry(ctx context.Context, endpoint string) (int, []byte, error) {
+	doOnce := func(cookie string) (int, []byte, error) {
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("User-Agent", extChromeUA)
+		req.Header.Set("Referer", bilibiliSearchReferer)
+		req.Header.Set("Origin", bilibiliSearchOrigin)
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+		req.Header.Set("Accept", "application/json")
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		data, rErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		_ = resp.Body.Close()
+		if rErr != nil {
+			return resp.StatusCode, nil, rErr
+		}
+		return resp.StatusCode, data, nil
+	}
+
+	cookie := s.ensureCookie(ctx, false)
+	status, data, err := doOnce(cookie)
+	if err != nil {
+		return status, data, err
+	}
+
+	needRetry := status == http.StatusPreconditionFailed
+	if !needRetry && status >= 200 && status < 300 {
+		var codePeek struct {
+			Code int `json:"code"`
+		}
+		if json.Unmarshal(data, &codePeek) == nil && codePeek.Code == -412 {
+			needRetry = true
+		}
+	}
+	if needRetry {
+		freshCookie := s.ensureCookie(ctx, true)
+		status, data, err = doOnce(freshCookie)
+	}
+	return status, data, err
+}
 
 type biliSearchResponse struct {
 	Code    int    `json:"code"`
@@ -242,42 +435,29 @@ type biliSearchResponse struct {
 	} `json:"data"`
 }
 
-func searchBilibiliAudio(ctx context.Context, query string, limit int) ([]extAudioHit, error) {
+func searchBilibiliAudio(ctx context.Context, query string, page, limit int) ([]extAudioHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
 	}
+	if page <= 0 {
+		page = 1
+	}
 	if limit <= 0 {
 		limit = 10
 	}
-	if limit > 20 {
-		limit = 20
+	if limit > 50 {
+		limit = 50
 	}
-	endpoint := fmt.Sprintf("%s/x/web-interface/search/type?search_type=video&keyword=%s&page=1&page_size=%d",
-		strings.TrimRight(bilibiliAPIBase, "/"), url.QueryEscape(query), limit)
+	endpoint := fmt.Sprintf("%s/x/web-interface/search/type?search_type=video&keyword=%s&page=%d&page_size=%d",
+		strings.TrimRight(bilibiliAPIBase, "/"), url.QueryEscape(query), page, limit)
 
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	status, data, err := defaultBiliSession.doGETWith412Retry(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", extChromeUA)
-	req.Header.Set("Referer", bilibiliReferer)
-	req.Header.Set("Accept", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("bilibili search HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if err != nil {
-		return nil, err
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("bilibili search HTTP %d", status)
 	}
 	var parsed biliSearchResponse
 	if err := json.Unmarshal(data, &parsed); err != nil {
@@ -342,29 +522,15 @@ func resolveBilibiliAudioURL(ctx context.Context, bvid string) (string, map[stri
 		return "", nil, errors.New("bilibili bvid is required")
 	}
 	base := strings.TrimRight(bilibiliAPIBase, "/")
-	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	client := &http.Client{Timeout: 12 * time.Second}
 
 	// Step 1: fetch cid from x/web-interface/view
 	viewURL := fmt.Sprintf("%s/x/web-interface/view?bvid=%s", base, url.QueryEscape(bvid))
-	viewReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, viewURL, nil)
+	viewStatus, viewBody, err := defaultBiliSession.doGETWith412Retry(ctx, viewURL)
 	if err != nil {
 		return "", nil, err
 	}
-	viewReq.Header.Set("User-Agent", extChromeUA)
-	viewReq.Header.Set("Referer", bilibiliReferer)
-	viewResp, err := client.Do(viewReq)
-	if err != nil {
-		return "", nil, err
-	}
-	viewBody, err := io.ReadAll(io.LimitReader(viewResp.Body, 2*1024*1024))
-	_ = viewResp.Body.Close()
-	if err != nil {
-		return "", nil, err
-	}
-	if viewResp.StatusCode < 200 || viewResp.StatusCode >= 300 {
-		return "", nil, fmt.Errorf("bilibili view HTTP %d", viewResp.StatusCode)
+	if viewStatus < 200 || viewStatus >= 300 {
+		return "", nil, fmt.Errorf("bilibili view HTTP %d", viewStatus)
 	}
 	var viewParsed biliViewResponse
 	if err := json.Unmarshal(viewBody, &viewParsed); err != nil {
@@ -383,23 +549,12 @@ func resolveBilibiliAudioURL(ctx context.Context, bvid string) (string, map[stri
 
 	// Step 2: fetch DASH audio streams from x/player/playurl
 	playURL := fmt.Sprintf("%s/x/player/playurl?bvid=%s&cid=%d&fnval=16", base, url.QueryEscape(bvid), cid)
-	playReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, playURL, nil)
+	playStatus, playBody, err := defaultBiliSession.doGETWith412Retry(ctx, playURL)
 	if err != nil {
 		return "", nil, err
 	}
-	playReq.Header.Set("User-Agent", extChromeUA)
-	playReq.Header.Set("Referer", bilibiliReferer)
-	playResp, err := client.Do(playReq)
-	if err != nil {
-		return "", nil, err
-	}
-	playBody, err := io.ReadAll(io.LimitReader(playResp.Body, 2*1024*1024))
-	_ = playResp.Body.Close()
-	if err != nil {
-		return "", nil, err
-	}
-	if playResp.StatusCode < 200 || playResp.StatusCode >= 300 {
-		return "", nil, fmt.Errorf("bilibili playurl HTTP %d", playResp.StatusCode)
+	if playStatus < 200 || playStatus >= 300 {
+		return "", nil, fmt.Errorf("bilibili playurl HTTP %d", playStatus)
 	}
 	var playParsed biliPlayURLResponse
 	if err := json.Unmarshal(playBody, &playParsed); err != nil {
@@ -434,7 +589,127 @@ func resolveBilibiliAudioURL(ctx context.Context, bvid string) (string, map[stri
 	return bestURL, headers, nil
 }
 
-// --- YouTube Music search & yt-dlp stream resolver ---
+// --- YouTube Music search, continuation pagination & yt-dlp stream resolver ---
+
+type ytmContKey struct {
+	query  string
+	params string
+	page   int
+}
+
+type ytmContEntry struct {
+	token     string
+	expiresAt time.Time
+	lastUsed  time.Time
+}
+
+type ytmContCache struct {
+	mu         sync.Mutex
+	entries    map[ytmContKey]ytmContEntry
+	maxEntries int
+	ttl        time.Duration
+}
+
+func newYTMContCache() *ytmContCache {
+	return &ytmContCache{
+		entries:    make(map[ytmContKey]ytmContEntry),
+		maxEntries: 256,
+		ttl:        10 * time.Minute,
+	}
+}
+
+func (c *ytmContCache) get(query, params string, page int) (string, bool) {
+	key := ytmContKey{query: strings.ToLower(strings.TrimSpace(query)), params: params, page: page}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[key]
+	if !ok {
+		return "", false
+	}
+	now := time.Now()
+	if now.After(ent.expiresAt) {
+		delete(c.entries, key)
+		return "", false
+	}
+	ent.lastUsed = now
+	c.entries[key] = ent
+	return ent.token, true
+}
+
+func (c *ytmContCache) put(query, params string, page int, token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	key := ytmContKey{query: strings.ToLower(strings.TrimSpace(query)), params: params, page: page}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= c.maxEntries {
+		for k, v := range c.entries {
+			if now.After(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+	}
+	for len(c.entries) >= c.maxEntries {
+		var oldestKey ytmContKey
+		var oldestTime time.Time
+		first := true
+		for k, v := range c.entries {
+			if first || v.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastUsed
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(c.entries, oldestKey)
+	}
+	c.entries[key] = ytmContEntry{
+		token:     token,
+		expiresAt: now.Add(c.ttl),
+		lastUsed:  now,
+	}
+}
+
+func (c *ytmContCache) clear() {
+	c.mu.Lock()
+	c.entries = make(map[ytmContKey]ytmContEntry)
+	c.mu.Unlock()
+}
+
+var defaultYTMContCache = newYTMContCache()
+
+func extractYTMContinuationToken(node any) string {
+	switch v := node.(type) {
+	case map[string]any:
+		if ncd, ok := v["nextContinuationData"].(map[string]any); ok {
+			if tok, ok := ncd["continuation"].(string); ok && strings.TrimSpace(tok) != "" {
+				return strings.TrimSpace(tok)
+			}
+		}
+		if cc, ok := v["continuationCommand"].(map[string]any); ok {
+			if tok, ok := cc["token"].(string); ok && strings.TrimSpace(tok) != "" {
+				return strings.TrimSpace(tok)
+			}
+		}
+		for _, child := range v {
+			if tok := extractYTMContinuationToken(child); tok != "" {
+				return tok
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if tok := extractYTMContinuationToken(child); tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
 
 func ytmLocaleForQuery(query string) (hl, gl string) {
 	if hasCJKChars(query) {
@@ -443,16 +718,19 @@ func ytmLocaleForQuery(query string) (hl, gl string) {
 	return "en", "US"
 }
 
-func searchYouTubeMusicWithParams(ctx context.Context, client *http.Client, query string, limit int, params, sourceName string) ([]extAudioHit, error) {
+func searchYouTubeMusicWithParamsPage(ctx context.Context, client *http.Client, query string, page, limit int, params, sourceName string) ([]extAudioHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
 	}
+	if page <= 0 {
+		page = 1
+	}
 	if limit <= 0 {
 		limit = 10
 	}
-	if limit > 20 {
-		limit = 20
+	if limit > 50 {
+		limit = 50
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 12 * time.Second}
@@ -468,10 +746,18 @@ func searchYouTubeMusicWithParams(ctx context.Context, client *http.Client, quer
 				"gl":            gl,
 			},
 		},
-		"query": query,
 	}
-	if strings.TrimSpace(params) != "" {
-		payload["params"] = params
+	if page >= 2 {
+		contTok, ok := defaultYTMContCache.get(query, params, page)
+		if !ok || contTok == "" {
+			return nil, nil
+		}
+		payload["continuation"] = contTok
+	} else {
+		payload["query"] = query
+		if strings.TrimSpace(params) != "" {
+			payload["params"] = params
+		}
 	}
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
@@ -507,6 +793,10 @@ func searchYouTubeMusicWithParams(ctx context.Context, client *http.Client, quer
 		return nil, err
 	}
 
+	if nextTok := extractYTMContinuationToken(root); nextTok != "" {
+		defaultYTMContCache.put(query, params, page+1, nextTok)
+	}
+
 	if strings.TrimSpace(sourceName) == "" {
 		sourceName = "YouTube Music"
 	}
@@ -516,29 +806,37 @@ func searchYouTubeMusicWithParams(ctx context.Context, client *http.Client, quer
 	return hits, nil
 }
 
+func searchYouTubeMusicWithParams(ctx context.Context, client *http.Client, query string, limit int, params, sourceName string) ([]extAudioHit, error) {
+	return searchYouTubeMusicWithParamsPage(ctx, client, query, 1, limit, params, sourceName)
+}
+
 func searchYouTubeMusic(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
-	return searchYouTubeMusicWithParams(ctx, client, query, limit, ytmSearchParamsSongs, "YouTube Music")
+	return searchYouTubeMusicWithParamsPage(ctx, client, query, 1, limit, ytmSearchParamsSongs, "YouTube Music")
 }
 
 // searchYouTubeVideos queries YouTube's innertube search using the Videos filter
 // so regular YouTube music uploads (live/indie/lossless-rip videos missing from official Songs)
 // are also discoverable without spawning yt-dlp.
 func searchYouTubeVideos(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
-	return searchYouTubeMusicWithParams(ctx, client, query, limit, ytmSearchParamsVideos, "YouTube")
+	return searchYouTubeMusicWithParamsPage(ctx, client, query, 1, limit, ytmSearchParamsVideos, "YouTube")
 }
 
-// searchYouTubeCombined queries YouTube Music Official Songs first and supplements with
-// YouTube Videos, deduplicated by videoId (Songs always kept first).
-func searchYouTubeCombined(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
+// searchYouTubeCombinedPage queries YouTube Music Official Songs and YouTube Videos
+// for the requested page (using innertube continuation tokens for page >= 2),
+// deduplicated by videoId (Songs always kept first).
+func searchYouTubeCombinedPage(ctx context.Context, client *http.Client, query string, page, limit int) ([]extAudioHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
 	}
+	if page <= 0 {
+		page = 1
+	}
 	if limit <= 0 {
 		limit = 10
 	}
-	if limit > 20 {
-		limit = 20
+	if limit > 50 {
+		limit = 50
 	}
 
 	var (
@@ -551,11 +849,11 @@ func searchYouTubeCombined(ctx context.Context, client *http.Client, query strin
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		songs, songsErr = searchYouTubeMusic(ctx, client, query, limit)
+		songs, songsErr = searchYouTubeMusicWithParamsPage(ctx, client, query, page, limit, ytmSearchParamsSongs, "YouTube Music")
 	}()
 	go func() {
 		defer wg.Done()
-		videos, videosErr = searchYouTubeVideos(ctx, client, query, limit)
+		videos, videosErr = searchYouTubeMusicWithParamsPage(ctx, client, query, page, limit, ytmSearchParamsVideos, "YouTube")
 	}()
 	wg.Wait()
 
@@ -613,6 +911,12 @@ func searchYouTubeCombined(ctx context.Context, client *http.Client, query strin
 		out = append(out, h)
 	}
 	return out, nil
+}
+
+// searchYouTubeCombined queries YouTube Music Official Songs first and supplements with
+// YouTube Videos, deduplicated by videoId (Songs always kept first).
+func searchYouTubeCombined(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
+	return searchYouTubeCombinedPage(ctx, client, query, 1, limit)
 }
 
 func extractYTMHits(node any, out *[]extAudioHit, seen map[string]bool, limit int) {

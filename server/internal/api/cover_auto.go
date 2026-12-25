@@ -108,7 +108,7 @@ func validateCoverImageBytes(data []byte) bool {
 	return true
 }
 
-const maxAutoCoverBytes = 2 * 1024 * 1024
+const maxAutoCoverBytes = 6 * 1024 * 1024
 
 func (s *Server) autoCoverHTTPClient(rawURL string, timeout time.Duration) *http.Client {
 	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {

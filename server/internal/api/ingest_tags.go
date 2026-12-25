@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/webdav"
 )
 
@@ -56,7 +57,7 @@ func (s *Server) gatherIngestTags(ctx context.Context, body saveToLibraryParams,
 				opt.Album = strings.TrimSpace(m.Album)
 			}
 			opt.Year = m.Year
-			opt.Genre = strings.TrimSpace(m.Genre)
+			opt.Genre = scanner.NormalizeGenre(m.Genre)
 			if coverURL == "" {
 				coverURL = upgradeArtworkURL(m.CoverURL)
 			}
@@ -69,21 +70,15 @@ func (s *Server) gatherIngestTags(ctx context.Context, body saveToLibraryParams,
 	}
 	if saveLyrics && opt.Title != "" {
 		opt.LyricsChecked = true
-		if s.Scraper == nil {
-			opt.Misses = append(opt.Misses, "歌词源未启用")
+		lctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		fetched, _ := s.fetchOnlineLyrics(lctx, model.Track{
+			Title: opt.Title, Artist: opt.Artist, Album: opt.Album, Duration: body.Duration,
+		})
+		cancel()
+		if strings.TrimSpace(fetched) == "" {
+			opt.Misses = append(opt.Misses, "没有找到歌词")
 		} else {
-			lctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			fetched, _, err := s.Scraper.Fetch(lctx, model.Track{
-				Title: opt.Title, Artist: opt.Artist, Album: opt.Album, Duration: body.Duration,
-			})
-			cancel()
-			if err != nil {
-				opt.Misses = append(opt.Misses, "歌词下载失败："+err.Error())
-			} else if strings.TrimSpace(fetched) == "" {
-				opt.Misses = append(opt.Misses, "没有找到歌词")
-			} else {
-				opt.Lyrics = fetched
-			}
+			opt.Lyrics = fetched
 		}
 	}
 	if coverURL != "" {

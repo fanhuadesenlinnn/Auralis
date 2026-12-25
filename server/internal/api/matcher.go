@@ -23,7 +23,7 @@ type parsedTitle struct {
 }
 
 var (
-	reParenDecorative = regexp.MustCompile(`(?i)[\(（\[【][^\)）\]】]*(?:《[^》]+》|插曲|主题曲|主題曲|片尾曲|片头曲|片頭曲|宣传曲|宣傳曲|推广曲|推廣曲|原声|原聲|ost|soundtrack|from\s+["“]|motion\s+picture|remaster|mono|stereo|explicit|deluxe|bonus|single\s+version|album\s+version|radio\s+edit|feat\.?|ft\.?|with\s+|电影|電影|电视剧|電視劇|戏剧|戲劇|动画|動畫|动漫|動漫|网剧|網劇|综艺|綜藝|游戏|遊戲|第一支|第二支)[^\)）\]】]*[\)）\]】]`)
+	reParenDecorative = regexp.MustCompile(`(?i)[\(（\[【][^\)）\]】]*(?:《[^》]+》|插曲|主题曲|主題曲|片尾曲|片头曲|片頭曲|宣传曲|宣傳曲|推广曲|推廣曲|原声|原聲|ost|soundtrack|from\s+["“]|motion\s+picture|remaster|mono|stereo|explicit|deluxe|bonus|single\s+version|album\s+version|radio\s+edit|feat\.?|ft\.?|with\s+|电影|電影|电视剧|電視劇|戏剧|戲劇|动画|動畫|动漫|動漫|网剧|網劇|综艺|綜藝|游戏|遊戲)[^\)）\]】]*[\)）\]】]`)
 	reParenYearStudio = regexp.MustCompile(`(?i)[\(（\[【]\s*(?:\d{4}\s*(?:年|版|studio(?:\s+(?:version|ver\.?))?|remaster(?:ed)?|version|ver\.?|mix)?|studio(?:\s+(?:version|ver\.?))?|录音室版?|錄音室版?|无损[^\)）\]】]*|無損[^\)）\]】]*|纯享版?|純享版?|官方版?|完整版|原版|正式版|mv|official\s*(?:mv|video|audio|lyric(?:s)?\s*video)?|audio|hd|hq|4k)\s*[\)）\]】]`)
 	reDashDecorative  = regexp.MustCompile(`(?i)\s+[-—–]\s+(?:(?:电影|電影|电视剧|電視劇|戏剧|戲劇|动画|動畫|网剧|網劇)?《[^》]+》.*|from\s+["“].*|remaster.*|original\s+motion\s+picture.*|soundtrack.*|ost\b.*|mono\b.*|stereo\b.*|single\s+version.*|album\s+version.*|radio\s+edit.*|studio(?:\s+(?:version|ver\.?))?.*)$`)
 	reFeatSuffix      = regexp.MustCompile(`(?i)\s+[\(\[]?(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]?$`)
@@ -34,10 +34,10 @@ var (
 	reGroupSuffix     = regexp.MustCompile(`(?i)(?:乐队|樂隊|组合|組合|合唱团|合唱團|乐团|樂團|band|trio|quartet|orchestra)$`)
 )
 
-// foldMatchText applies search-text normalization plus Japanese "の" -> "之" folding
-// so titles like "天空の城" and "天空之城" compare equivalently across matching paths.
+// foldMatchText applies Traditional->Simplified folding, search-text normalization,
+// and Japanese "の" -> "之" folding so titles like "故鄕" / "天空の城" compare equivalently.
 func foldMatchText(s string) string {
-	return store.NormalizeSearchText(strings.ReplaceAll(s, "の", "之"))
+	return store.NormalizeSearchText(store.TraditionalToSimplified(strings.ReplaceAll(s, "の", "之")))
 }
 
 // normalizeTitleForMatch extracts the core title (stripping studio/year/OST/version
@@ -331,11 +331,15 @@ func scoreLXCandidateV2(cand lxsource.SearchResult, wantTitle, wantArtist, wantA
 		return 0, ""
 	}
 
-	// Duration guardrail
+	// Duration guardrail (ignore clearly corrupt durations < 15s, e.g. from broken OGG headers)
+	effectiveWantDuration := wantDuration
+	if effectiveWantDuration > 0 && effectiveWantDuration < 15 {
+		effectiveWantDuration = 0
+	}
 	cd := parseLXIntervalSec(cand.Interval)
 	durBonus := 0.0
-	if wantDuration > 0 && cd > 0 {
-		diff := cd - wantDuration
+	if effectiveWantDuration > 0 && cd > 0 {
+		diff := cd - effectiveWantDuration
 		if diff < 0 {
 			diff = -diff
 		}
@@ -377,7 +381,7 @@ func scoreLXCandidateV2(cand lxsource.SearchResult, wantTitle, wantArtist, wantA
 			// Require BOTH strong album match AND close duration (<= 5s when both known)
 			// so amateur covers with coincidental duration can never hijack artist_aliases.
 			if allowCrossLangAnchor && isMostlyLatin(wantArtistClean) && hasCJKChars(cand.Singer) && coreSim >= 0.92 {
-				durClose := wantDuration == 0 || cd == 0 || math.Abs(float64(cd-wantDuration)) <= 5
+				durClose := effectiveWantDuration == 0 || cd == 0 || math.Abs(float64(cd-effectiveWantDuration)) <= 5
 				albumStrong := albumSim >= 0.65
 				if albumStrong && durClose && !cpt.WantLive {
 					score = coreSim*0.72 + 0.14 + durBonus + albumBonus + 0.06

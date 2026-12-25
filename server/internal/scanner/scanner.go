@@ -132,6 +132,7 @@ func ScanLocalDirIncremental(
 				prev.LyricsPath = findSidecarLyrics(dir, stem)
 				prev.HasCover = prev.CoverPath != "" || prev.EmbeddedCover
 				prev.HasLyrics = prev.LyricsPath != ""
+				prev.Genre = NormalizeGenre(prev.Genre)
 				prev.SourceID = sourceID
 				if prev.AddedAt.IsZero() {
 					prev.AddedAt = now
@@ -264,7 +265,7 @@ func scanLocalFileWithCache(sourceID, absRoot, p string, fi os.FileInfo, coverCa
 			year = meta.Year
 		}
 		if meta.Genre != "" {
-			genre = meta.Genre
+			genre = NormalizeGenre(meta.Genre)
 		}
 		if meta.Track > 0 {
 			trackNum = meta.Track

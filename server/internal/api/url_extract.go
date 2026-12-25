@@ -1297,7 +1297,7 @@ func (s *Server) persistExtractedFileToLibrary(
 				album = strings.TrimSpace(parsedMeta.Album)
 			}
 			year = parsedMeta.Year
-			genre = parsedMeta.Genre
+			genre = scanner.NormalizeGenre(parsedMeta.Genre)
 			trackNum = parsedMeta.Track
 			discNum = parsedMeta.Disc
 			if parsedMeta.Duration > 0 {
@@ -1465,6 +1465,7 @@ func (s *Server) persistExtractedFileToLibrary(
 	if tr.Duration == 0 && body.Duration > 0 {
 		tr.Duration = body.Duration
 	}
+	tr.Genre = scanner.NormalizeGenre(tr.Genre)
 	if metaChanged {
 		tr.ArtistID = scanner.StableID("ar", strings.ToLower(tr.Artist))
 		if albumMode != model.AlbumModeFolder && tr.Album != "" {

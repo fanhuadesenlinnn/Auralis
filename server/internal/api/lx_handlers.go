@@ -211,9 +211,21 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 	wantBili := extCfg.BilibiliEnabled && (source == "bili" || (extCfg.BilibiliSearch && (source == "" || source == "all")))
 	wantYTM := extCfg.YTMEnabled && (source == "ytm" || (extCfg.YTMSearch && (source == "" || source == "all")))
 
+	reqPage := page
+	if reqPage <= 0 {
+		reqPage = 1
+	}
 	extLimit := limit
-	if extLimit <= 0 || extLimit > 10 {
-		extLimit = 10
+	if source == "ytm" || source == "bili" {
+		if extLimit <= 0 {
+			extLimit = 30
+		} else if extLimit > 50 {
+			extLimit = 50
+		}
+	} else {
+		if extLimit <= 0 || extLimit > 15 {
+			extLimit = 15
+		}
 	}
 
 	var mu sync.Mutex
@@ -232,11 +244,11 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	if wantBili && q != "" && (page <= 1) {
+	if wantBili && q != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hits, err := searchBilibiliAudio(r.Context(), q, extLimit)
+			hits, err := searchBilibiliAudio(r.Context(), q, reqPage, extLimit)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -250,11 +262,11 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	if wantYTM && q != "" && (page <= 1) {
+	if wantYTM && q != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hits, err := searchYouTubeCombined(r.Context(), s.overseasHTTPClient(12*time.Second), q, extLimit)
+			hits, err := searchYouTubeCombinedPage(r.Context(), s.overseasHTTPClient(12*time.Second), q, reqPage, extLimit)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -734,7 +746,7 @@ func verifyGenuineLosslessAudio(ext string, meta scanner.AudioMeta, hasMeta bool
 // the requested track during auto-backfill to reject wrong-duration or
 // bait-and-switch candidates before writing to the library.
 func verifyDownloadedAudioForAutoBackfill(meta scanner.AudioMeta, baseName, wantTitle, wantArtist string, wantDur int) error {
-	if wantDur > 0 && meta.Duration > 0 {
+	if wantDur >= 15 && meta.Duration > 0 {
 		diff := meta.Duration - wantDur
 		if diff < 0 {
 			diff = -diff
@@ -1388,7 +1400,7 @@ func (s *Server) executeSaveFromExternalURL(
 				year = meta.Year
 			}
 			if meta.Genre != "" {
-				genre = meta.Genre
+				genre = scanner.NormalizeGenre(meta.Genre)
 			}
 			if meta.Track > 0 {
 				trackNum = meta.Track
@@ -1408,7 +1420,7 @@ func (s *Server) executeSaveFromExternalURL(
 			year = tagOpt.Year
 		}
 		if genre == "" && tagOpt.Genre != "" {
-			genre = tagOpt.Genre
+			genre = scanner.NormalizeGenre(tagOpt.Genre)
 		}
 		if album == "" && tagOpt.Album != "" && albumMode != model.AlbumModeFolder {
 			album = tagOpt.Album
@@ -1649,8 +1661,9 @@ func (s *Server) executeSaveFromExternalURL(
 	if tr.Year == 0 && tagOpt.Year > 0 {
 		tr.Year = tagOpt.Year
 	}
-	if strings.TrimSpace(tr.Genre) == "" && tagOpt.Genre != "" {
-		tr.Genre = tagOpt.Genre
+	tr.Genre = scanner.NormalizeGenre(tr.Genre)
+	if tr.Genre == "" && tagOpt.Genre != "" {
+		tr.Genre = scanner.NormalizeGenre(tagOpt.Genre)
 	}
 	if albumMode != model.AlbumModeFolder && tr.Album == "" && tagOpt.Album != "" {
 		tr.Album = tagOpt.Album

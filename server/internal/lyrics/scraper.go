@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -16,8 +17,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/store"
 )
 
 const defaultNegativeCacheTTL = 15 * time.Minute
@@ -313,16 +316,24 @@ func (l *LrcLibScraper) SearchCandidates(ctx context.Context, title, artist stri
 
 	seed := model.Track{Title: strings.TrimSpace(title), Artist: strings.TrimSpace(artist)}
 	sort.SliceStable(out, func(i, j int) bool {
-		si := scoreCandidate(seed, lrcLibResponse{
+		ri := lrcLibResponse{
 			TrackName:  out[i].Title,
 			ArtistName: out[i].Artist,
 			Duration:   float64(out[i].Duration),
-		}, out[i].Synced)
-		sj := scoreCandidate(seed, lrcLibResponse{
+		}
+		if out[i].Synced {
+			ri.SyncedLyrics = out[i].Raw
+		}
+		rj := lrcLibResponse{
 			TrackName:  out[j].Title,
 			ArtistName: out[j].Artist,
 			Duration:   float64(out[j].Duration),
-		}, out[j].Synced)
+		}
+		if out[j].Synced {
+			rj.SyncedLyrics = out[j].Raw
+		}
+		si := scoreCandidate(seed, ri, out[i].Synced)
+		sj := scoreCandidate(seed, rj, out[j].Synced)
 		return si > sj
 	})
 
@@ -339,6 +350,7 @@ var (
 )
 
 func normalizeForMatch(s string) string {
+	s = store.TraditionalToSimplified(s)
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = bracketNoiseRe.ReplaceAllString(s, " ")
 	var b strings.Builder
@@ -354,6 +366,25 @@ func normalizeForMatch(s string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func isSimplifiedChineseLyrics(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	hanCount := 0
+	for _, r := range raw {
+		if r >= 0x3040 && r <= 0x30FF {
+			return false
+		}
+		if unicode.Is(unicode.Han, r) {
+			hanCount++
+		}
+	}
+	if hanCount < 4 {
+		return false
+	}
+	return store.TraditionalToSimplified(raw) == raw
 }
 
 func tokenOverlapScore(a, b string) float64 {
@@ -425,8 +456,324 @@ func scoreCandidate(tr model.Track, item lrcLibResponse, synced bool) float64 {
 
 	if synced {
 		score += 10
+		if isSimplifiedChineseLyrics(item.SyncedLyrics) {
+			score += 8
+		}
 	}
 	return score
+}
+
+// --- NetEase Cloud Music Public Lyrics Provider (lv=1 & tv=1 bilingual merge) ---
+
+var netEaseAPIBase = "https://music.163.com"
+
+const netEaseUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
+type netEaseSearchResponse struct {
+	Code   int `json:"code"`
+	Result struct {
+		Songs []struct {
+			ID       int64  `json:"id"`
+			Name     string `json:"name"`
+			Duration int    `json:"duration"` // milliseconds
+			Artists  []struct {
+				Name string `json:"name"`
+			} `json:"artists"`
+			Album struct {
+				Name string `json:"name"`
+			} `json:"album"`
+		} `json:"songs"`
+	} `json:"result"`
+}
+
+type netEaseLyricResponse struct {
+	Code int `json:"code"`
+	Lrc  struct {
+		Lyric string `json:"lyric"`
+	} `json:"lrc"`
+	Tlyric struct {
+		Lyric string `json:"lyric"`
+	} `json:"tlyric"`
+}
+
+// FetchNetEaseLyrics queries the NetEase public search & lyric API with lv=1&tv=1,
+// merges synced tlyric translations onto matching [mm:ss.xx] timestamps for bilingual
+// display, and returns "" (with nil error) if no sufficiently matching track or lyrics exist.
+func FetchNetEaseLyrics(ctx context.Context, client *http.Client, title, artist, album string, duration int) (string, error) {
+	title = strings.TrimSpace(title)
+	artist = strings.TrimSpace(artist)
+	album = strings.TrimSpace(album)
+	if title == "" {
+		return "", nil
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+
+	queryParts := []string{store.TraditionalToSimplified(title)}
+	if artist != "" && !strings.EqualFold(artist, "Unknown Artist") {
+		queryParts = append(queryParts, store.TraditionalToSimplified(artist))
+	}
+	query := strings.TrimSpace(strings.Join(queryParts, " "))
+
+	base := strings.TrimRight(netEaseAPIBase, "/")
+	q := url.Values{}
+	q.Set("s", query)
+	q.Set("type", "1")
+	q.Set("offset", "0")
+	q.Set("total", "true")
+	q.Set("limit", "10")
+
+	searchURL := base + "/api/search/get/web?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", netEaseUA)
+	req.Header.Set("Referer", "https://music.163.com/")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return "", readErr
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", nil
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("netease search HTTP %d", resp.StatusCode)
+	}
+
+	var parsed netEaseSearchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Result.Songs) == 0 {
+		return "", nil
+	}
+
+	wantTitle := normalizeForMatch(title)
+	wantArtist := normalizeForMatch(artist)
+	wantAlbum := normalizeForMatch(album)
+	hasWantArtist := wantArtist != "" && !strings.EqualFold(artist, "Unknown Artist")
+
+	var bestID int64
+	bestScore := -1.0
+	for _, song := range parsed.Result.Songs {
+		if song.ID <= 0 {
+			continue
+		}
+		gotTitle := normalizeForMatch(song.Name)
+		titleSim := tokenOverlapScore(wantTitle, gotTitle)
+		if titleSim < 0.55 {
+			continue
+		}
+		songDurSec := song.Duration / 1000
+		if duration > 0 && songDurSec > 0 {
+			diff := math.Abs(float64(duration - songDurSec))
+			if diff > 45 {
+				continue
+			}
+		}
+
+		score := titleSim * 50
+		if hasWantArtist {
+			artistNames := make([]string, 0, len(song.Artists))
+			bestArtistSim := 0.0
+			for _, a := range song.Artists {
+				if n := strings.TrimSpace(a.Name); n != "" {
+					artistNames = append(artistNames, n)
+					if s := tokenOverlapScore(wantArtist, normalizeForMatch(n)); s > bestArtistSim {
+						bestArtistSim = s
+					}
+				}
+			}
+			if joined := strings.Join(artistNames, " "); joined != "" {
+				if s := tokenOverlapScore(wantArtist, normalizeForMatch(joined)); s > bestArtistSim {
+					bestArtistSim = s
+				}
+			}
+			if bestArtistSim < 0.30 {
+				// Allow only if title & duration are near-exact
+				durExact := duration > 0 && songDurSec > 0 && math.Abs(float64(duration-songDurSec)) <= 3
+				if !(titleSim >= 0.95 && durExact) {
+					continue
+				}
+			}
+			score += bestArtistSim * 30
+		} else {
+			score += 10
+		}
+
+		if wantAlbum != "" && strings.TrimSpace(song.Album.Name) != "" {
+			albumSim := tokenOverlapScore(wantAlbum, normalizeForMatch(song.Album.Name))
+			score += albumSim * 8
+		}
+		if duration > 0 && songDurSec > 0 {
+			diff := math.Abs(float64(duration - songDurSec))
+			switch {
+			case diff <= 3:
+				score += 20
+			case diff <= 10:
+				score += 12
+			case diff <= 20:
+				score += 4
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestID = song.ID
+		}
+	}
+	if bestID <= 0 || bestScore < 45 {
+		return "", nil
+	}
+
+	lyricURL := fmt.Sprintf("%s/api/song/lyric?id=%d&lv=1&tv=1", base, bestID)
+	lreq, err := http.NewRequestWithContext(ctx, http.MethodGet, lyricURL, nil)
+	if err != nil {
+		return "", err
+	}
+	lreq.Header.Set("User-Agent", netEaseUA)
+	lreq.Header.Set("Referer", "https://music.163.com/")
+	lreq.Header.Set("Accept", "application/json")
+
+	lresp, err := client.Do(lreq)
+	if err != nil {
+		return "", err
+	}
+	lbody, lReadErr := io.ReadAll(io.LimitReader(lresp.Body, 2*1024*1024))
+	_ = lresp.Body.Close()
+	if lReadErr != nil {
+		return "", lReadErr
+	}
+	if lresp.StatusCode == http.StatusNotFound {
+		return "", nil
+	}
+	if lresp.StatusCode >= 400 {
+		return "", fmt.Errorf("netease lyric HTTP %d", lresp.StatusCode)
+	}
+
+	var lp netEaseLyricResponse
+	if err := json.Unmarshal(lbody, &lp); err != nil {
+		return "", err
+	}
+	mainLrc := strings.TrimSpace(lp.Lrc.Lyric)
+	if mainLrc == "" {
+		return "", nil
+	}
+	transLrc := strings.TrimSpace(lp.Tlyric.Lyric)
+	if transLrc == "" {
+		return mainLrc, nil
+	}
+	return mergeNetEaseBilingualLyrics(mainLrc, transLrc), nil
+}
+
+var lrcSingleTagRe = regexp.MustCompile(`\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]`)
+
+func parseLRCTimestampMs(minStr, secStr, fracStr string) int64 {
+	m, _ := strconv.ParseInt(minStr, 10, 64)
+	s, _ := strconv.ParseInt(secStr, 10, 64)
+	var ms int64
+	if fracStr != "" {
+		f := fracStr
+		for len(f) < 3 {
+			f += "0"
+		}
+		if len(f) > 3 {
+			f = f[:3]
+		}
+		ms, _ = strconv.ParseInt(f, 10, 64)
+	}
+	return m*60*1000 + s*1000 + ms
+}
+
+type lrcTransEntry struct {
+	ms   int64
+	text string
+}
+
+func mergeNetEaseBilingualLyrics(mainLrc, transLrc string) string {
+	normMain := strings.ReplaceAll(strings.ReplaceAll(mainLrc, "\r\n", "\n"), "\r", "\n")
+	normTrans := strings.ReplaceAll(strings.ReplaceAll(transLrc, "\r\n", "\n"), "\r", "\n")
+
+	var transEntries []lrcTransEntry
+	transExact := make(map[int64]string)
+	for _, rawLine := range strings.Split(normTrans, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || lrcMetaLineRe.MatchString(line) {
+			continue
+		}
+		matches := lrcSingleTagRe.FindAllStringSubmatch(line, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		text := strings.TrimSpace(lrcSingleTagRe.ReplaceAllString(line, ""))
+		if text == "" {
+			continue
+		}
+		for _, m := range matches {
+			ms := parseLRCTimestampMs(m[1], m[2], m[3])
+			transExact[ms] = text
+			transEntries = append(transEntries, lrcTransEntry{ms: ms, text: text})
+		}
+	}
+	if len(transEntries) == 0 {
+		return mainLrc
+	}
+
+	lookupTrans := func(ms int64) (string, bool) {
+		if t, ok := transExact[ms]; ok {
+			return t, true
+		}
+		// Allow small rounding tolerance (+/- 25ms) between .xx and .xxx tags.
+		bestDiff := int64(26)
+		bestText := ""
+		for _, e := range transEntries {
+			diff := e.ms - ms
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				bestText = e.text
+			}
+		}
+		if bestText != "" {
+			return bestText, true
+		}
+		return "", false
+	}
+
+	mainLines := strings.Split(normMain, "\n")
+	out := make([]string, 0, len(mainLines)*2)
+	for _, rawLine := range mainLines {
+		trimmed := strings.TrimSpace(rawLine)
+		out = append(out, rawLine)
+		if trimmed == "" || lrcMetaLineRe.MatchString(trimmed) {
+			continue
+		}
+		matches := lrcSingleTagRe.FindAllStringSubmatch(trimmed, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		mainText := strings.TrimSpace(lrcSingleTagRe.ReplaceAllString(trimmed, ""))
+		if mainText == "" {
+			continue
+		}
+		for _, m := range matches {
+			ms := parseLRCTimestampMs(m[1], m[2], m[3])
+			if trText, ok := lookupTrans(ms); ok && trText != mainText {
+				out = append(out, m[0]+trText)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func buildLyricPreview(raw string) string {

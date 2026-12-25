@@ -83,10 +83,18 @@ func TestExtSourcesSettingsPersistenceAndAuth(t *testing.T) {
 func TestBilibiliSearchAndResolveDASH(t *testing.T) {
 	var seenReferer atomic.Bool
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Referer") == bilibiliReferer {
+		if r.Header.Get("Referer") == bilibiliSearchReferer {
 			seenReferer.Store(true)
 		}
 		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"b_3": "test-b3", "b_4": "test-b4"},
+			})
+		case "/":
+			http.SetCookie(w, &http.Cookie{Name: "b_nut", Value: "1700000000"})
+			w.WriteHeader(http.StatusOK)
 		case "/x/web-interface/search/type":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
@@ -144,15 +152,22 @@ func TestBilibiliSearchAndResolveDASH(t *testing.T) {
 	defer ts.Close()
 
 	origBase := bilibiliAPIBase
+	origWeb := bilibiliWebBase
 	bilibiliAPIBase = ts.URL
-	defer func() { bilibiliAPIBase = origBase }()
+	bilibiliWebBase = ts.URL
+	defaultBiliSession.reset()
+	defer func() {
+		bilibiliAPIBase = origBase
+		bilibiliWebBase = origWeb
+		defaultBiliSession.reset()
+	}()
 
-	hits, err := searchBilibiliAudio(context.Background(), "晴天 周杰伦", 5)
+	hits, err := searchBilibiliAudio(context.Background(), "晴天 周杰伦", 1, 5)
 	if err != nil {
 		t.Fatalf("searchBilibiliAudio: %v", err)
 	}
 	if !seenReferer.Load() {
-		t.Fatalf("expected Referer: %s header on Bilibili request", bilibiliReferer)
+		t.Fatalf("expected Referer: %s header on Bilibili request", bilibiliSearchReferer)
 	}
 	if len(hits) != 2 {
 		t.Fatalf("expected 2 hits, got %d", len(hits))
@@ -342,8 +357,15 @@ func TestTier2FallbackSkippedWhenLosslessOnly(t *testing.T) {
 	defer ts.Close()
 
 	origBili := bilibiliAPIBase
+	origWeb := bilibiliWebBase
 	bilibiliAPIBase = ts.URL
-	defer func() { bilibiliAPIBase = origBili }()
+	bilibiliWebBase = ts.URL
+	defaultBiliSession.reset()
+	defer func() {
+		bilibiliAPIBase = origBili
+		bilibiliWebBase = origWeb
+		defaultBiliSession.reset()
+	}()
 
 	srv, cleanup := newExtSourcesTestServer(t, false)
 	defer cleanup()
@@ -437,8 +459,15 @@ func TestHandleLXSearchAndResolveBilibili(t *testing.T) {
 	defer ts.Close()
 
 	origBili := bilibiliAPIBase
+	origWeb := bilibiliWebBase
 	bilibiliAPIBase = ts.URL
-	defer func() { bilibiliAPIBase = origBili }()
+	bilibiliWebBase = ts.URL
+	defaultBiliSession.reset()
+	defer func() {
+		bilibiliAPIBase = origBili
+		bilibiliWebBase = origWeb
+		defaultBiliSession.reset()
+	}()
 
 	srv, cleanup := newExtSourcesTestServer(t, false)
 	defer cleanup()
@@ -577,11 +606,16 @@ func TestHandleLXSearchSourceFilterYTMAndBili(t *testing.T) {
 	}))
 	defer ytmTS.Close()
 
-	origBili, origYTM := bilibiliAPIBase, ytmAPIBase
-	bilibiliAPIBase, ytmAPIBase = biliTS.URL, ytmTS.URL
+	origBili, origWeb, origYTM := bilibiliAPIBase, bilibiliWebBase, ytmAPIBase
+	bilibiliAPIBase, bilibiliWebBase, ytmAPIBase = biliTS.URL, biliTS.URL, ytmTS.URL
+	defaultBiliSession.reset()
+	defaultYTMContCache.clear()
 	defer func() {
 		bilibiliAPIBase = origBili
+		bilibiliWebBase = origWeb
 		ytmAPIBase = origYTM
+		defaultBiliSession.reset()
+		defaultYTMContCache.clear()
 	}()
 
 	srv, cleanup := newExtSourcesTestServer(t, false)
@@ -953,3 +987,226 @@ func TestAcoustIDUsesPassedClientAndIdentifyWAVFallback(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestBilibiliSession412AutoHealAndPagination(t *testing.T) {
+	var spiCalls atomic.Int32
+	var searchCalls atomic.Int32
+	var seenPage2 atomic.Bool
+	var seenHeadersOK atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			n := spiCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"b_3": "b3_v" + string(rune('0'+n)),
+					"b_4": "b4_v" + string(rune('0'+n)),
+				},
+			})
+		case "/":
+			http.SetCookie(w, &http.Cookie{Name: "b_nut", Value: "1711111111"})
+			w.WriteHeader(http.StatusOK)
+		case "/x/web-interface/search/type":
+			call := searchCalls.Add(1)
+			if r.Header.Get("Referer") == bilibiliSearchReferer &&
+				r.Header.Get("Origin") == bilibiliSearchOrigin &&
+				strings.Contains(r.Header.Get("Accept-Language"), "zh-CN") &&
+				strings.Contains(r.Header.Get("Cookie"), "buvid3=") &&
+				strings.Contains(r.Header.Get("Cookie"), "b_nut=1711111111") {
+				seenHeadersOK.Store(true)
+			}
+			// First search triggers HTTP 412 -> session must refresh and retry with b3_v2
+			if call == 1 {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if r.URL.Query().Get("page") == "2" {
+				seenPage2.Store(true)
+				// Also test JSON code -412 auto-heal on first page-2 attempt
+				if call == 3 {
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": -412, "message": "risk control"})
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"result": []map[string]any{
+						{"bvid": "BV1healed123", "title": "故乡", "author": "许巍", "duration": "05:14", "pic": "//i0.hdslb.com/gx.jpg"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	origAPI, origWeb := bilibiliAPIBase, bilibiliWebBase
+	origCooldown := defaultBiliSession.refreshCooldown
+	bilibiliAPIBase, bilibiliWebBase = ts.URL, ts.URL
+	defaultBiliSession.reset()
+	defaultBiliSession.refreshCooldown = 0
+	defer func() {
+		bilibiliAPIBase = origAPI
+		bilibiliWebBase = origWeb
+		defaultBiliSession.refreshCooldown = origCooldown
+		defaultBiliSession.reset()
+	}()
+
+	hits, err := searchBilibiliAudio(context.Background(), "故乡", 1, 30)
+	if err != nil {
+		t.Fatalf("searchBilibiliAudio 412 auto-heal failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ID != "BV1healed123" {
+		t.Fatalf("unexpected hits after 412 heal: %+v", hits)
+	}
+	if !seenHeadersOK.Load() {
+		t.Fatalf("expected Cookie + Referer + Origin + Accept-Language headers on Bilibili search")
+	}
+	if spiCalls.Load() < 2 {
+		t.Fatalf("expected finger/spi refresh on 412, got %d calls", spiCalls.Load())
+	}
+
+	// Page 2 with JSON code -412 auto-heal
+	hits2, err := searchBilibiliAudio(context.Background(), "故乡", 2, 30)
+	if err != nil {
+		t.Fatalf("searchBilibiliAudio page 2 JSON -412 auto-heal failed: %v", err)
+	}
+	if len(hits2) != 1 || !seenPage2.Load() {
+		t.Fatalf("expected page=2 results, got %+v seenPage2=%v", hits2, seenPage2.Load())
+	}
+}
+
+func TestYouTubePaginationContinuationAndLimit50(t *testing.T) {
+	makeItem := func(vid, title string) map[string]any {
+		return map[string]any{
+			"musicResponsiveListItemRenderer": map[string]any{
+				"playlistItemData": map[string]any{"videoId": vid},
+				"flexColumns": []any{
+					map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": title}}}}},
+					map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Song"}, map[string]any{"text": " • "}, map[string]any{"text": "Artist"}, map[string]any{"text": " • "}, map[string]any{"text": "3:30"}}}}},
+				},
+			},
+		}
+	}
+
+	var seenContSongs, seenContVideos atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query        string `json:"query"`
+			Params       string `json:"params"`
+			Continuation string `json:"continuation"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		if body.Continuation == "tok_songs_p2" {
+			seenContSongs.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"continuationContents": map[string]any{
+					"musicShelfContinuation": map[string]any{
+						"contents": []any{
+							makeItem("songP2_0001", "Page2 Song 1"),
+							makeItem("songP2_0002", "Page2 Song 2"),
+						},
+					},
+				},
+			})
+			return
+		}
+		if body.Continuation == "tok_videos_p2" {
+			seenContVideos.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"continuationContents": map[string]any{
+					"musicShelfContinuation": map[string]any{
+						"contents": []any{
+							makeItem("vidP2_00001", "Page2 Video 1"),
+						},
+					},
+				},
+			})
+			return
+		}
+
+		// Page 1: return 15 songs + continuation token, or 10 videos + continuationCommand token
+		if body.Params == ytmSearchParamsVideos {
+			items := make([]any, 0, 10)
+			for i := 0; i < 10; i++ {
+				items = append(items, makeItem("vidP1_000"+string(rune('a'+i)), "Video "+string(rune('A'+i))))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"contents": map[string]any{
+					"items": items,
+					"continuationItemRenderer": map[string]any{
+						"continuationEndpoint": map[string]any{
+							"continuationCommand": map[string]any{"token": "tok_videos_p2"},
+						},
+					},
+				},
+			})
+			return
+		}
+		items := make([]any, 0, 15)
+		for i := 0; i < 15; i++ {
+			items = append(items, makeItem("sngP1_000"+string(rune('a'+i)), "Song "+string(rune('A'+i))))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"contents": map[string]any{
+				"items": items,
+				"continuations": []any{
+					map[string]any{
+						"nextContinuationData": map[string]any{"continuation": "tok_songs_p2"},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	origYTM := ytmAPIBase
+	ytmAPIBase = ts.URL
+	defaultYTMContCache.clear()
+	defer func() {
+		ytmAPIBase = origYTM
+		defaultYTMContCache.clear()
+	}()
+
+	srv, cleanup := newExtSourcesTestServer(t, false)
+	defer cleanup()
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{YTMEnabled: true, YTMSearch: true})
+
+	// Page 1 with source=ytm&limit=30 -> must return > 10 (specifically 25 unique items: 15 songs + 10 videos)
+	req1 := httptest.NewRequest(http.MethodGet, "/api/lx/search?q=paginationtest&source=ytm&page=1&limit=30", nil)
+	rr1 := httptest.NewRecorder()
+	srv.handleLX(rr1, req1)
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("page 1 expected 200, got %d", rr1.Code)
+	}
+	var resp1 struct {
+		Results []lxsource.SearchResult `json:"results"`
+	}
+	_ = json.Unmarshal(rr1.Body.Bytes(), &resp1)
+	if len(resp1.Results) != 25 {
+		t.Fatalf("expected 25 combined YouTube results on page 1 (no 10-cap), got %d", len(resp1.Results))
+	}
+
+	// Page 2 with source=ytm&page=2&limit=30 -> must post cached continuation tokens and return 3 page-2 items
+	req2 := httptest.NewRequest(http.MethodGet, "/api/lx/search?q=paginationtest&source=ytm&page=2&limit=30", nil)
+	rr2 := httptest.NewRecorder()
+	srv.handleLX(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("page 2 expected 200, got %d", rr2.Code)
+	}
+	var resp2 struct {
+		Results []lxsource.SearchResult `json:"results"`
+	}
+	_ = json.Unmarshal(rr2.Body.Bytes(), &resp2)
+	if len(resp2.Results) != 3 {
+		t.Fatalf("expected 3 page-2 YouTube continuation results, got %d: %+v", len(resp2.Results), resp2.Results)
+	}
+	if !seenContSongs.Load() || !seenContVideos.Load() {
+		t.Fatalf("expected both songs and videos continuation tokens to be posted: songs=%v videos=%v", seenContSongs.Load(), seenContVideos.Load())
+	}
+}

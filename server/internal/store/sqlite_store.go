@@ -388,7 +388,7 @@ func (s *SQLiteStore) backfillCanonicalKeys() {
 // so existing tracks and playlist snapshots recompute canonical_key and auto-rebind
 // any Traditional/Simplified matches.
 func (s *SQLiteStore) refreshCanonicalKeysT2S() {
-	const flagKey = "canonical_key_t2s_v2"
+	const flagKey = "canonical_key_t2s_v3"
 	var flagVal string
 	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, flagKey).Scan(&flagVal); err == nil && flagVal == "1" {
 		return
@@ -462,7 +462,7 @@ func (s *SQLiteStore) refreshCanonicalKeysT2S() {
 			}
 		}
 	}
-	_, _ = s.rebindMissingPlaylistTracksLocked("")
+	_, _ = s.rebindMissingPlaylistTracksLocked("", nil)
 	_, _ = s.db.Exec(`INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'`, flagKey)
 }
 
@@ -2036,26 +2036,46 @@ func (s *SQLiteStore) RebindTrackReferences(oldTrackID, oldCanonicalKey string, 
 		}
 	}
 
+	// Rebind play_history rows so listening history never orphans on replace/dedup.
+	if oldTrackID != "" {
+		if _, err := tx.Exec(`UPDATE play_history SET track_id = ?, canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE track_id = ?`,
+			snap.TrackID, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, oldTrackID); err != nil {
+			return err
+		}
+	}
+	if oldCanonicalKey != "" {
+		if _, err := tx.Exec(`UPDATE play_history SET track_id = ?, canonical_key = ?, title = ?, artist = ?, album = ?, duration = ? WHERE canonical_key = ? AND track_id NOT IN (SELECT id FROM tracks)`,
+			snap.TrackID, snap.CanonicalKey, snap.Title, snap.Artist, snap.Album, snap.Duration, oldCanonicalKey); err != nil {
+			return err
+		}
+	}
+
 	return tx.Commit()
 }
 
 // RebindMissingPlaylistTracks scans missing playlist slots (where track_id is not
-// in tracks) and binds any slot whose normalized canonical_key (including T->S folding)
-// matches an existing track in the library. When playlistID is empty, all playlists
-// are checked.
+// in tracks) and binds any slot matching an existing track via canonical_key,
+// bilingual artist aliases, multi-artist subset, or title+album+duration.
+// When playlistID is empty, all playlists are checked.
 func (s *SQLiteStore) RebindMissingPlaylistTracks(playlistID string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.rebindMissingPlaylistTracksLocked(strings.TrimSpace(playlistID))
+	return s.RebindMissingPlaylistTracksForIDs(playlistID, nil)
 }
 
-func (s *SQLiteStore) rebindMissingPlaylistTracksLocked(playlistID string) (int, error) {
+// RebindMissingPlaylistTracksForIDs behaves like RebindMissingPlaylistTracks, optionally
+// restricting rebinding to missing track IDs present in trackIDs (when non-empty).
+func (s *SQLiteStore) RebindMissingPlaylistTracksForIDs(playlistID string, trackIDs map[string]bool) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rebindMissingPlaylistTracksLocked(strings.TrimSpace(playlistID), trackIDs)
+}
+
+func (s *SQLiteStore) rebindMissingPlaylistTracksLocked(playlistID string, trackIDs map[string]bool) (int, error) {
 	var rows *sql.Rows
 	var err error
 	if playlistID != "" {
-		rows, err = s.db.Query(`SELECT playlist_id, track_id, canonical_key, title, artist, duration FROM playlist_tracks WHERE playlist_id = ? AND track_id NOT IN (SELECT id FROM tracks)`, playlistID)
+		rows, err = s.db.Query(`SELECT playlist_id, track_id, canonical_key, title, artist, album, duration FROM playlist_tracks WHERE playlist_id = ? AND track_id NOT IN (SELECT id FROM tracks)`, playlistID)
 	} else {
-		rows, err = s.db.Query(`SELECT playlist_id, track_id, canonical_key, title, artist, duration FROM playlist_tracks WHERE track_id NOT IN (SELECT id FROM tracks)`)
+		rows, err = s.db.Query(`SELECT playlist_id, track_id, canonical_key, title, artist, album, duration FROM playlist_tracks WHERE track_id NOT IN (SELECT id FROM tracks)`)
 	}
 	if err != nil {
 		return 0, err
@@ -2066,12 +2086,16 @@ func (s *SQLiteStore) rebindMissingPlaylistTracksLocked(playlistID string) (int,
 		canonKey   string
 		title      string
 		artist     string
+		album      string
 		duration   int
 	}
 	var missing []missRow
 	for rows.Next() {
 		var m missRow
-		if rows.Scan(&m.playlistID, &m.trackID, &m.canonKey, &m.title, &m.artist, &m.duration) == nil {
+		if rows.Scan(&m.playlistID, &m.trackID, &m.canonKey, &m.title, &m.artist, &m.album, &m.duration) == nil {
+			if len(trackIDs) > 0 && !trackIDs[m.trackID] {
+				continue
+			}
 			missing = append(missing, m)
 		}
 	}
@@ -2080,24 +2104,33 @@ func (s *SQLiteStore) rebindMissingPlaylistTracksLocked(playlistID string) (int,
 		return 0, nil
 	}
 
-	// Build canonical_key -> active tracks index
+	// Build active tracks & alias index
 	tRows, err := s.db.Query("SELECT " + trackSelectCols + " FROM tracks t")
 	if err != nil {
 		return 0, err
 	}
-	byCanon := make(map[string][]model.Track)
+	var allTracks []model.Track
 	for tRows.Next() {
 		if tr, scanErr := scanTrack(tRows); scanErr == nil {
-			ck := CanonicalTrackKey(tr.Artist, tr.Title)
-			if ck != "" {
-				byCanon[ck] = append(byCanon[ck], tr)
-			}
+			allTracks = append(allTracks, tr)
 		}
 	}
 	_ = tRows.Close()
-	if len(byCanon) == 0 {
+	if len(allTracks) == 0 {
 		return 0, nil
 	}
+
+	dbAliases := make(map[string]string)
+	if aRows, aErr := s.db.Query(`SELECT alias_key, canonical_artist FROM artist_aliases`); aErr == nil {
+		for aRows.Next() {
+			var k, v string
+			if aRows.Scan(&k, &v) == nil && strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				dbAliases[k] = v
+			}
+		}
+		_ = aRows.Close()
+	}
+	idx := newRebindTrackIndex(allTracks, dbAliases)
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2108,18 +2141,7 @@ func (s *SQLiteStore) rebindMissingPlaylistTracksLocked(playlistID string) (int,
 	rebound := 0
 	touched := make(map[string]bool)
 	for _, m := range missing {
-		ck := CanonicalTrackKey(m.artist, m.title)
-		if ck == "" {
-			ck = m.canonKey
-		}
-		if ck == "" {
-			continue
-		}
-		cands := byCanon[ck]
-		if len(cands) == 0 {
-			continue
-		}
-		best, ok := PickBestTrack(cands, m.duration)
+		best, ok := idx.matchMissing(m.title, m.artist, m.album, m.canonKey, m.duration)
 		if !ok {
 			continue
 		}
@@ -2756,13 +2778,13 @@ func (s *SQLiteStore) LookupArtistAlias(alias string) (string, bool) {
 		return "", false
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	var canon string
 	err := s.reader().QueryRow(`SELECT canonical_artist FROM artist_aliases WHERE alias_key = ?`, aKey).Scan(&canon)
-	if err != nil || strings.TrimSpace(canon) == "" {
-		return "", false
+	s.mu.RUnlock()
+	if err == nil && strings.TrimSpace(canon) != "" {
+		return canon, true
 	}
-	return canon, true
+	return lookupBuiltinArtistAlias(alias)
 }
 
 // --- Users ---

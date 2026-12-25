@@ -165,3 +165,151 @@ func TestSQLiteStoreRebindEditLink(t *testing.T) {
 	defer st.Close()
 	runRebindEditLinkTests(t, st)
 }
+
+func runRebindHistoryAndSmartMatchTests(t *testing.T, st Store) {
+	t.Helper()
+	now := time.Now()
+	src, err := st.SaveSource(model.Source{
+		Name: "Lib", Type: model.SourceLocal, Path: "/music", Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveSource: %v", err)
+	}
+
+	// 1. RebindTrackReferences must ALSO rebind play_history rows so history never orphans.
+	oldTr := model.Track{
+		ID: "tr-hist-old", Title: "晴天", Artist: "周杰伦", ArtistID: "ar-jay",
+		Album: "叶惠美", AlbumID: "al-yhm", Duration: 269,
+		SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/qingtian.mp3",
+		AddedAt: now, ModifiedAt: now,
+	}
+	newTr := model.Track{
+		ID: "tr-hist-new", Title: "晴天", Artist: "周杰伦", ArtistID: "ar-jay",
+		Album: "叶惠美", AlbumID: "al-yhm", Duration: 269, Suffix: "flac", BitRate: 920,
+		SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/qingtian.flac",
+		AddedAt: now, ModifiedAt: now,
+	}
+	for _, tr := range []model.Track{oldTr, newTr} {
+		if err := st.UpsertTrack(tr); err != nil {
+			t.Fatalf("UpsertTrack(%s): %v", tr.ID, err)
+		}
+	}
+	if err := st.RecordPlay("alice", oldTr.ID, now.Add(-time.Minute)); err != nil {
+		t.Fatalf("RecordPlay: %v", err)
+	}
+	if err := st.RebindTrackReferences(oldTr.ID, CanonicalTrackKey(oldTr.Artist, oldTr.Title), newTr); err != nil {
+		t.Fatalf("RebindTrackReferences: %v", err)
+	}
+	if err := st.DeleteTrack(oldTr.ID); err != nil {
+		t.Fatalf("DeleteTrack: %v", err)
+	}
+	hist := st.ListPlayHistory("alice", 10)
+	if len(hist) != 1 || hist[0].TrackID != newTr.ID {
+		t.Fatalf("expected play_history rebound to %s, got %+v", newTr.ID, hist)
+	}
+
+	// 2. Smart RebindMissingPlaylistTracksForIDs:
+	//    (a) Bilingual artist alias seed: 蘭亭序 / Jay Chou -> 兰亭序 / 周杰伦
+	//    (b) Multi-artist subset + duration <= 5s: 吳金黛 / 王森地 / 江蘇省崑劇院 -> 江苏省昆剧院
+	//    (c) Exact normalized title + normalized album + duration <= 3s
+	localTracks := []model.Track{
+		{
+			ID: "tr-ltx", Title: "兰亭序", Artist: "周杰伦", ArtistID: "ar-jay",
+			Album: "魔杰座", AlbumID: "al-mjz", Duration: 253,
+			SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/ltx.flac",
+			AddedAt: now, ModifiedAt: now,
+		},
+		{
+			ID: "tr-spy", Title: "《牡丹亭.惊梦》山坡羊", Artist: "江苏省昆剧院", ArtistID: "ar-jsk",
+			Album: "牡丹亭", AlbumID: "al-mdt", Duration: 180,
+			SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/spy.flac",
+			AddedAt: now, ModifiedAt: now,
+		},
+		{
+			ID: "tr-spy2", Title: "游园惊梦", Artist: "江苏省昆剧院", ArtistID: "ar-jsk",
+			Album: "牡丹亭", AlbumID: "al-mdt", Duration: 180,
+			SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/yyjm.flac",
+			AddedAt: now, ModifiedAt: now,
+		},
+		{
+			ID: "tr-alb", Title: "故乡", Artist: "老狼", ArtistID: "ar-ll",
+			Album: "青春无悔", AlbumID: "al-qcwh", Duration: 295,
+			SourceID: src.ID, SourceType: model.SourceLocal, Location: "/music/guxiang.flac",
+			AddedAt: now, ModifiedAt: now,
+		},
+	}
+	for _, tr := range localTracks {
+		if err := st.UpsertTrack(tr); err != nil {
+			t.Fatalf("UpsertTrack(%s): %v", tr.ID, err)
+		}
+	}
+
+	pl, err := st.CreatePlaylist("Smart Rebind", "")
+	if err != nil {
+		t.Fatalf("CreatePlaylist: %v", err)
+	}
+	snaps := []model.TrackSnapshot{
+		{TrackID: "miss-jay", Title: "蘭亭序", Artist: "Jay Chou", Album: "魔杰座", Duration: 253, SourceType: string(model.SourceOnline)},
+		{TrackID: "miss-multi", Title: "《牡丹亭.驚夢》山坡羊", Artist: "吳金黛 / 王森地 / 江蘇省崑劇院", Duration: 184, SourceType: string(model.SourceOnline)},
+		{TrackID: "miss-multi-far", Title: "遊園驚夢", Artist: "吳金黛 / 江蘇省崑劇院", Album: "Different", Duration: 210, SourceType: string(model.SourceOnline)},
+		{TrackID: "miss-album", Title: "故鄕", Artist: "未知合作艺人", Album: "青春無悔", Duration: 297, SourceType: string(model.SourceOnline)},
+	}
+	for _, sn := range snaps {
+		if _, err := st.AddTrackSnapshotToPlaylist(pl.ID, sn); err != nil {
+			t.Fatalf("AddTrackSnapshotToPlaylist(%s): %v", sn.TrackID, err)
+		}
+	}
+
+	// Filter to ONLY miss-jay first -> should rebind 1, leaving miss-multi & miss-album untouched
+	n1, err := st.RebindMissingPlaylistTracksForIDs(pl.ID, map[string]bool{"miss-jay": true})
+	if err != nil {
+		t.Fatalf("RebindMissingPlaylistTracksForIDs filtered: %v", err)
+	}
+	if n1 != 1 {
+		t.Fatalf("expected 1 filtered rebind (Jay Chou -> 周杰伦), got %d", n1)
+	}
+	_, plTracks, _ := st.GetPlaylist(pl.ID)
+	if plTracks[0].ID != "tr-ltx" || plTracks[0].Unavailable {
+		t.Fatalf("expected slot 0 rebound to tr-ltx, got %+v", plTracks[0])
+	}
+	if !plTracks[1].Unavailable || !plTracks[3].Unavailable {
+		t.Fatalf("expected unfiltered slots 1 & 3 to remain missing before full rebind")
+	}
+
+	// Now rebind remaining with nil filter -> miss-multi and miss-album should bind; miss-multi-far (>5s diff) must NOT bind.
+	n2, err := st.RebindMissingPlaylistTracksForIDs(pl.ID, nil)
+	if err != nil {
+		t.Fatalf("RebindMissingPlaylistTracksForIDs all: %v", err)
+	}
+	if n2 != 2 {
+		t.Fatalf("expected 2 remaining smart rebinds (multi-artist + album+dur), got %d", n2)
+	}
+	_, plTracks2, _ := st.GetPlaylist(pl.ID)
+	foundIDs := make(map[string]bool)
+	for _, tr := range plTracks2 {
+		if !tr.Unavailable {
+			foundIDs[tr.ID] = true
+		}
+	}
+	if !foundIDs["tr-ltx"] || !foundIDs["tr-spy"] || !foundIDs["tr-alb"] {
+		t.Fatalf("expected tr-ltx, tr-spy, tr-alb rebound, got %+v", plTracks2)
+	}
+}
+
+func TestJSONStoreRebindHistoryAndSmartMatch(t *testing.T) {
+	st, err := NewJSONStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
+	defer st.Close()
+	runRebindHistoryAndSmartMatchTests(t, st)
+}
+
+func TestSQLiteStoreRebindHistoryAndSmartMatch(t *testing.T) {
+	st, err := NewSQLiteStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer st.Close()
+	runRebindHistoryAndSmartMatchTests(t, st)
+}

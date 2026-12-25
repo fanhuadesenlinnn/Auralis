@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,7 @@ type Store interface {
 	ReorderPlaylistTracks(playlistID string, trackIDs []string) (model.Playlist, error)
 	RebindTrackReferences(oldTrackID, oldCanonicalKey string, newTrack model.Track) error
 	RebindMissingPlaylistTracks(playlistID string) (int, error)
+	RebindMissingPlaylistTracksForIDs(playlistID string, trackIDs map[string]bool) (int, error)
 	UpdatePlaylistTrackSnapshot(playlistID, trackID, title, artist, album string) (model.Playlist, model.Track, error)
 	LinkPlaylistTrackToExisting(playlistID, oldTrackID, targetTrackID string) (model.Playlist, error)
 
@@ -1316,6 +1318,26 @@ func (s *JSONStore) RebindTrackReferences(oldTrackID, oldCanonicalKey string, ne
 		starredDirty = true
 	}
 
+	historyDirty := false
+	for i := range s.history {
+		ev := &s.history[i]
+		match := (oldTrackID != "" && ev.TrackID == oldTrackID)
+		if !match && oldCanonicalKey != "" && ev.CanonicalKey == oldCanonicalKey {
+			if _, exists := s.tracks[ev.TrackID]; !exists {
+				match = true
+			}
+		}
+		if match {
+			ev.TrackID = snap.TrackID
+			ev.CanonicalKey = snap.CanonicalKey
+			ev.Title = snap.Title
+			ev.Artist = snap.Artist
+			ev.Album = snap.Album
+			ev.Duration = snap.Duration
+			historyDirty = true
+		}
+	}
+
 	if playlistsDirty {
 		if err := s.savePlaylistsLocked(); err != nil {
 			return err
@@ -1323,6 +1345,11 @@ func (s *JSONStore) RebindTrackReferences(oldTrackID, oldCanonicalKey string, ne
 	}
 	if starredDirty {
 		if err := s.saveStarredLocked(); err != nil {
+			return err
+		}
+	}
+	if historyDirty {
+		if err := s.saveHistoryLocked(); err != nil {
 			return err
 		}
 	}
@@ -1838,6 +1865,235 @@ func (s *JSONStore) CountDownloadJobsByStatus() model.DownloadJobSummary {
 	return sum
 }
 
+// builtinArtistAliases seeds common bilingual (Latin/English <-> Chinese) artist pairs
+// so playlist rebinding and search resolution work immediately without prior learning.
+var builtinArtistAliases = map[string]string{
+	"jay chou":                 "周杰伦",
+	"tanya chua":               "蔡健雅",
+	"eason chan":               "陈奕迅",
+	"stefanie sun":             "孙燕姿",
+	"mayday":                   "五月天",
+	"jj lin":                   "林俊杰",
+	"g e m":                    "邓紫棋",
+	"gem":                      "邓紫棋",
+	"xu wei":                   "许巍",
+	"li zhi":                   "李志",
+	"faye wong":                "王菲",
+	"leslie cheung":            "张国荣",
+	"jacky cheung":             "张学友",
+	"david tao":                "陶喆",
+	"wang leehom":              "王力宏",
+	"leehom wang":              "王力宏",
+	"sodagreen":                "苏打绿",
+	"fish leong":               "梁静茹",
+	"a mei":                    "张惠妹",
+	"amei":                     "张惠妹",
+	"jolin tsai":               "蔡依林",
+	"hebe tien":                "田馥甄",
+	"yoga lin":                 "林宥嘉",
+	"ronghao li":               "李荣浩",
+	"li ronghao":               "李荣浩",
+	"joker xue":                "薛之谦",
+	"hua chenyu":               "华晨宇",
+	"zhou shen":                "周深",
+	"mao buyi":                 "毛不易",
+	"pu shu":                   "朴树",
+	"zhao lei":                 "赵雷",
+	"song dongye":              "宋冬野",
+	"omnipotent youth society": "万能青年旅店",
+}
+
+var reRebindArtistSplit = regexp.MustCompile(`(?i)\s*(?:[/,，、&;；]|\b(?:feat\.?|ft\.?|featuring)\b)\s*`)
+
+func lookupBuiltinArtistAlias(alias string) (string, bool) {
+	aKey := NormalizeSearchText(alias)
+	if aKey == "" {
+		return "", false
+	}
+	if canon, ok := builtinArtistAliases[aKey]; ok {
+		return canon, true
+	}
+	return "", false
+}
+
+func splitRebindArtistSet(raw string, aliases map[string]string) map[string]bool {
+	parts := reRebindArtistSplit.Split(strings.TrimSpace(raw), -1)
+	set := make(map[string]bool, len(parts)*2)
+	addPart := func(p string) {
+		norm := NormalizeSearchText(p)
+		if norm == "" || norm == "unknown artist" {
+			return
+		}
+		set[norm] = true
+		if aliases != nil {
+			if mapped, ok := aliases[norm]; ok {
+				if mn := NormalizeSearchText(mapped); mn != "" {
+					set[mn] = true
+				}
+			}
+		}
+		if mapped, ok := builtinArtistAliases[norm]; ok {
+			if mn := NormalizeSearchText(mapped); mn != "" {
+				set[mn] = true
+			}
+		}
+	}
+	for _, p := range parts {
+		addPart(p)
+	}
+	return set
+}
+
+func artistSubsetMatch(wantArtist, candArtist string, aliases map[string]string) bool {
+	wantSet := splitRebindArtistSet(wantArtist, aliases)
+	candSet := splitRebindArtistSet(candArtist, aliases)
+	if len(wantSet) == 0 || len(candSet) == 0 {
+		return false
+	}
+	// Check whether every artist in the smaller set appears in the larger set,
+	// OR for multi-artist strings whether a full artist name (>=2 runes) overlaps.
+	smaller, larger := wantSet, candSet
+	if len(smaller) > len(larger) {
+		smaller, larger = candSet, wantSet
+	}
+	allIn := true
+	hasLongMatch := false
+	for a := range smaller {
+		if larger[a] {
+			if len([]rune(a)) >= 2 {
+				hasLongMatch = true
+			}
+		} else {
+			allIn = false
+		}
+	}
+	return allIn && hasLongMatch
+}
+
+func isGenericRebindAlbum(normAlbum string) bool {
+	switch normAlbum {
+	case "", "singles", "single", "unknown", "unknown album", "已移除音源", "未知专辑":
+		return true
+	}
+	return false
+}
+
+type rebindTrackIndex struct {
+	byCanon map[string][]model.Track
+	byTitle map[string][]model.Track
+	aliases map[string]string // normalized alias -> normalized canonical
+}
+
+func newRebindTrackIndex(tracks []model.Track, dbAliases map[string]string) *rebindTrackIndex {
+	idx := &rebindTrackIndex{
+		byCanon: make(map[string][]model.Track, len(tracks)),
+		byTitle: make(map[string][]model.Track, len(tracks)),
+		aliases: make(map[string]string, len(builtinArtistAliases)+len(dbAliases)),
+	}
+	for k, v := range builtinArtistAliases {
+		idx.aliases[k] = v
+	}
+	for k, v := range dbAliases {
+		if nk := NormalizeSearchText(k); nk != "" && strings.TrimSpace(v) != "" {
+			idx.aliases[nk] = strings.TrimSpace(v)
+		}
+	}
+	for _, tr := range tracks {
+		ck := CanonicalTrackKey(tr.Artist, tr.Title)
+		if ck != "" {
+			idx.byCanon[ck] = append(idx.byCanon[ck], tr)
+		}
+		// Also index under aliased artist canonical key (e.g. local track tagged "Jay Chou" -> "周杰伦")
+		if na := NormalizeSearchText(tr.Artist); na != "" {
+			if aliased, ok := idx.aliases[na]; ok {
+				if ack := CanonicalTrackKey(aliased, tr.Title); ack != "" && ack != ck {
+					idx.byCanon[ack] = append(idx.byCanon[ack], tr)
+				}
+			}
+		}
+		if nt := NormalizeSearchText(tr.Title); nt != "" {
+			idx.byTitle[nt] = append(idx.byTitle[nt], tr)
+		}
+	}
+	return idx
+}
+
+func (idx *rebindTrackIndex) matchMissing(title, artist, album, canonKey string, duration int) (model.Track, bool) {
+	// Tier 0: Exact canonical_key match (includes T->S folding)
+	ck := CanonicalTrackKey(artist, title)
+	if ck == "" {
+		ck = canonKey
+	}
+	if ck != "" {
+		if cands := idx.byCanon[ck]; len(cands) > 0 {
+			if best, ok := PickBestTrack(cands, duration); ok {
+				return best, true
+			}
+		}
+	}
+
+	// Tier (a): artist_aliases + built-in bilingual artist alias match
+	if na := NormalizeSearchText(artist); na != "" {
+		if aliased, ok := idx.aliases[na]; ok {
+			if ack := CanonicalTrackKey(aliased, title); ack != "" {
+				if cands := idx.byCanon[ack]; len(cands) > 0 {
+					if best, ok := PickBestTrack(cands, duration); ok {
+						return best, true
+					}
+				}
+			}
+		}
+	}
+
+	nt := NormalizeSearchText(title)
+	if nt == "" {
+		return model.Track{}, false
+	}
+	sameTitle := idx.byTitle[nt]
+	if len(sameTitle) == 0 {
+		return model.Track{}, false
+	}
+
+	// Tier (b): Normalized title + multi-artist subset match + duration diff <= 5s (when both > 0)
+	var subsetCands []model.Track
+	for _, tr := range sameTitle {
+		if !artistSubsetMatch(artist, tr.Artist, idx.aliases) {
+			continue
+		}
+		if duration > 0 && tr.Duration > 0 && absInt(duration-tr.Duration) > 5 {
+			continue
+		}
+		subsetCands = append(subsetCands, tr)
+	}
+	if len(subsetCands) > 0 {
+		if best, ok := PickBestTrack(subsetCands, duration); ok {
+			return best, true
+		}
+	}
+
+	// Tier (c): Exact normalized title + normalized album match + duration diff <= 3s (when both > 0)
+	normAlbum := NormalizeSearchText(album)
+	if !isGenericRebindAlbum(normAlbum) {
+		var albumCands []model.Track
+		for _, tr := range sameTitle {
+			if NormalizeSearchText(tr.Album) != normAlbum {
+				continue
+			}
+			if duration > 0 && tr.Duration > 0 && absInt(duration-tr.Duration) > 3 {
+				continue
+			}
+			albumCands = append(albumCands, tr)
+		}
+		if len(albumCands) > 0 {
+			if best, ok := PickBestTrack(albumCands, duration); ok {
+				return best, true
+			}
+		}
+	}
+
+	return model.Track{}, false
+}
+
 func (s *JSONStore) SaveArtistAlias(alias, canonical, source string) error {
 	aKey := NormalizeSearchText(alias)
 	canon := strings.TrimSpace(canonical)
@@ -1852,29 +2108,41 @@ func (s *JSONStore) LookupArtistAlias(alias string) (string, bool) {
 	if aKey == "" {
 		return "", false
 	}
-	return s.GetMeta("artist_alias:" + aKey)
+	if v, ok := s.GetMeta("artist_alias:" + aKey); ok && strings.TrimSpace(v) != "" {
+		return v, true
+	}
+	return lookupBuiltinArtistAlias(alias)
 }
 
 func (s *JSONStore) RebindMissingPlaylistTracks(playlistID string) (int, error) {
+	return s.RebindMissingPlaylistTracksForIDs(playlistID, nil)
+}
+
+func (s *JSONStore) RebindMissingPlaylistTracksForIDs(playlistID string, trackIDs map[string]bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	playlistID = strings.TrimSpace(playlistID)
 	if playlistID != "" {
 		if _, ok := s.playlists[playlistID]; !ok {
 			return 0, ErrNotFound
 		}
 	}
 
-	byCanon := make(map[string][]model.Track, len(s.tracks))
+	allTracks := make([]model.Track, 0, len(s.tracks))
 	for _, tr := range s.tracks {
-		ck := CanonicalTrackKey(tr.Artist, tr.Title)
-		if ck != "" {
-			byCanon[ck] = append(byCanon[ck], tr)
-		}
+		allTracks = append(allTracks, tr)
 	}
-	if len(byCanon) == 0 {
+	if len(allTracks) == 0 {
 		return 0, nil
 	}
+	dbAliases := make(map[string]string)
+	for k, v := range s.meta {
+		if strings.HasPrefix(k, "artist_alias:") && strings.TrimSpace(v) != "" {
+			dbAliases[strings.TrimPrefix(k, "artist_alias:")] = strings.TrimSpace(v)
+		}
+	}
+	idx := newRebindTrackIndex(allTracks, dbAliases)
 
 	rebound := 0
 	now := time.Now()
@@ -1896,6 +2164,13 @@ func (s *JSONStore) RebindMissingPlaylistTracks(playlistID string) (int, error) 
 				}
 				continue
 			}
+			if len(trackIDs) > 0 && !trackIDs[tid] {
+				if !seen[tid] {
+					seen[tid] = true
+					newIDs = append(newIDs, tid)
+				}
+				continue
+			}
 			snap, hasSnap := pl.TrackSnapshots[tid]
 			if !hasSnap {
 				if !seen[tid] {
@@ -1904,19 +2179,7 @@ func (s *JSONStore) RebindMissingPlaylistTracks(playlistID string) (int, error) 
 				}
 				continue
 			}
-			ck := CanonicalTrackKey(snap.Artist, snap.Title)
-			if ck == "" {
-				ck = snap.CanonicalKey
-			}
-			cands := byCanon[ck]
-			if len(cands) == 0 {
-				if !seen[tid] {
-					seen[tid] = true
-					newIDs = append(newIDs, tid)
-				}
-				continue
-			}
-			best, ok := PickBestTrack(cands, snap.Duration)
+			best, ok := idx.matchMissing(snap.Title, snap.Artist, snap.Album, snap.CanonicalKey, snap.Duration)
 			if !ok {
 				if !seen[tid] {
 					seen[tid] = true

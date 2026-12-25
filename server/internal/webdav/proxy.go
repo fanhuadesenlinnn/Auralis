@@ -490,6 +490,17 @@ func webdavEntryUnchanged(e Entry, prev model.Track) bool {
 	if prev.BitRate == 0 && (prev.Suffix == "flac" || strings.EqualFold(prev.ContentType, "audio/flac")) {
 		return false
 	}
+	// Force re-scan when duration is missing on real-sized or container-sensitive audio files,
+	// when OGG has corrupt prefix-derived bitrate (>1000 kbps), or when genre needs normalization.
+	if prev.Duration == 0 && (e.Size >= 16384 || prev.Suffix == "ogg" || prev.Suffix == "opus" || prev.Suffix == "m4a" || prev.Suffix == "mp4") {
+		return false
+	}
+	if (prev.Suffix == "ogg" || prev.Suffix == "opus") && prev.BitRate > 1000 {
+		return false
+	}
+	if scanner.NormalizeGenre(prev.Genre) != prev.Genre {
+		return false
+	}
 	if prev.Location != e.URL || prev.Size != e.Size {
 		return false
 	}
@@ -605,38 +616,123 @@ func (c *Client) FetchText(ctx context.Context, targetURL string, src model.Sour
 	return string(data), nil
 }
 
-const maxHeadMetaBytes = 262144
+const (
+	maxHeadMetaBytes    = 262144
+	oggTailMetaBytes    = 65536
+	mp4TailMetaBytes    = 262144
+)
 
-// FetchHeadMeta fetches the first 256 KiB of a WebDAV audio file via HTTP Range
-// and attempts to parse embedded FLAC/ID3v2/MP4 metadata tags.
-func (c *Client) FetchHeadMeta(ctx context.Context, targetURL string, src model.Source, ext string, totalSize int64) (scanner.AudioMeta, bool) {
+func (c *Client) fetchRangeBytes(ctx context.Context, targetURL string, src model.Source, start, end int64, maxBytes int64) ([]byte, bool) {
+	if start < 0 || end < start {
+		return nil, false
+	}
 	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(tctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return scanner.AudioMeta{}, false
+		return nil, false
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxHeadMetaBytes-1))
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	if src.Username != "" || src.Password != "" {
 		req.SetBasicAuth(src.Username, src.Password)
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return scanner.AudioMeta{}, false
+		return nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		return scanner.AudioMeta{}, false
+		return nil, false
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHeadMetaBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil && len(data) == 0 {
+		return nil, false
+	}
+	return data, len(data) > 0
+}
+
+// FetchHeadMeta fetches the first 256 KiB of a WebDAV audio file via HTTP Range
+// and attempts to parse embedded FLAC/ID3v2/MP4/Ogg metadata tags. For Ogg/Opus
+// and non-faststart MP4/M4A files whose duration lives at the end of the file,
+// it performs a targeted tail Range request to resolve true duration & bitrate.
+func (c *Client) FetchHeadMeta(ctx context.Context, targetURL string, src model.Source, ext string, totalSize int64) (scanner.AudioMeta, bool) {
+	data, okRange := c.fetchRangeBytes(ctx, targetURL, src, 0, maxHeadMetaBytes-1, maxHeadMetaBytes)
+	if !okRange {
 		return scanner.AudioMeta{}, false
 	}
-	parseExt := ext
+	parseExt := strings.ToLower(ext)
+	if parseExt != "" && !strings.HasPrefix(parseExt, ".") {
+		parseExt = "." + parseExt
+	}
 	if sniffed := scanner.SniffAudioExt(data); sniffed != "" {
 		parseExt = sniffed
 	}
 	meta, ok := scanner.ParseAudioMetaFromBytes(parseExt, data, totalSize)
+
+	// Ogg/Opus: granule position for true duration is in the final pages of the file.
+	if (parseExt == ".ogg" || parseExt == ".opus") && totalSize > int64(len(data)) && meta.Duration == 0 {
+		tailStart := totalSize - oggTailMetaBytes
+		if tailStart < 0 {
+			tailStart = 0
+		}
+		if tailBytes, okTail := c.fetchRangeBytes(ctx, targetURL, src, tailStart, totalSize-1, oggTailMetaBytes); okTail {
+			if dur, br, okDur := scanner.ParseOggDurationFromTail(data, tailBytes, totalSize); okDur && dur > 0 {
+				meta.Duration = dur
+				if br > 0 {
+					meta.BitRate = br
+				}
+				ok = true
+			}
+		}
+	}
+
+	// Non-faststart MP4/M4A: trailing moov box lives at the end of the file.
+	if (parseExt == ".m4a" || parseExt == ".mp4" || parseExt == ".aac") && totalSize > int64(len(data)) && meta.Duration == 0 {
+		tailStart := totalSize - mp4TailMetaBytes
+		if tailStart < 0 {
+			tailStart = 0
+		}
+		if tailBytes, okTail := c.fetchRangeBytes(ctx, targetURL, src, tailStart, totalSize-1, mp4TailMetaBytes); okTail {
+			if tailMeta, okMP4 := scanner.ParseMP4MetaFromTail(tailBytes, totalSize); okMP4 {
+				if meta.Title == "" {
+					meta.Title = tailMeta.Title
+				}
+				if meta.Artist == "" {
+					meta.Artist = tailMeta.Artist
+				}
+				if meta.AlbumArtist == "" {
+					meta.AlbumArtist = tailMeta.AlbumArtist
+				}
+				if meta.Album == "" {
+					meta.Album = tailMeta.Album
+				}
+				if meta.Genre == "" {
+					meta.Genre = tailMeta.Genre
+				}
+				if meta.Year == 0 {
+					meta.Year = tailMeta.Year
+				}
+				if meta.Track == 0 {
+					meta.Track = tailMeta.Track
+				}
+				if meta.Disc == 0 {
+					meta.Disc = tailMeta.Disc
+				}
+				if tailMeta.Duration > 0 {
+					meta.Duration = tailMeta.Duration
+				}
+				if tailMeta.BitRate > 0 {
+					meta.BitRate = tailMeta.BitRate
+				}
+				if tailMeta.HasEmbeddedArt {
+					meta.HasEmbeddedArt = true
+				}
+				ok = true
+			}
+		}
+	}
+
+	meta.Genre = scanner.NormalizeGenre(meta.Genre)
 	if parseExt != "" && !strings.EqualFold(parseExt, ext) {
 		meta.ContainerExt = parseExt
 		ok = true

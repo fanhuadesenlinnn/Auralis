@@ -10,6 +10,7 @@ import (
 
 	"openmusic/server/internal/metadata"
 	"openmusic/server/internal/model"
+	"openmusic/server/internal/scanner"
 	"openmusic/server/internal/store"
 )
 
@@ -89,37 +90,47 @@ func (s *Server) handleTrackEnrich(w http.ResponseWriter, r *http.Request, id st
 }
 
 func buildEnrichOverride(tr model.Track, m metadata.Match, overwrite bool) (model.TrackOverride, bool) {
+	return buildEnrichOverrideScoped(tr, m, overwrite, true, true)
+}
+
+func buildEnrichOverrideScoped(tr model.Track, m metadata.Match, overwrite, includeAlbums, includeGenres bool) (model.TrackOverride, bool) {
 	ov := model.TrackOverride{TrackID: tr.ID}
 	changed := false
-	if m.Album != "" && (overwrite || strings.TrimSpace(tr.Album) == "") {
-		v := m.Album
-		ov.Album = &v
-		changed = true
+	if includeAlbums {
+		if m.Album != "" && (overwrite || strings.TrimSpace(tr.Album) == "") {
+			v := m.Album
+			ov.Album = &v
+			changed = true
+		}
+		if m.AlbumArtist != "" && (overwrite || strings.TrimSpace(tr.AlbumArtist) == "") {
+			v := m.AlbumArtist
+			ov.AlbumArtist = &v
+			changed = true
+		}
+		if m.Year > 0 && (overwrite || tr.Year == 0) {
+			v := m.Year
+			ov.Year = &v
+			changed = true
+		}
+		if m.TrackNumber > 0 && (overwrite || tr.TrackNumber == 0) {
+			v := m.TrackNumber
+			ov.TrackNumber = &v
+			changed = true
+		}
+		if m.DiscNumber > 0 && (overwrite || tr.DiscNumber == 0) {
+			v := m.DiscNumber
+			ov.DiscNumber = &v
+			changed = true
+		}
 	}
-	if m.AlbumArtist != "" && (overwrite || strings.TrimSpace(tr.AlbumArtist) == "") {
-		v := m.AlbumArtist
-		ov.AlbumArtist = &v
-		changed = true
-	}
-	if m.Genre != "" && (overwrite || strings.TrimSpace(tr.Genre) == "") {
-		v := m.Genre
-		ov.Genre = &v
-		changed = true
-	}
-	if m.Year > 0 && (overwrite || tr.Year == 0) {
-		v := m.Year
-		ov.Year = &v
-		changed = true
-	}
-	if m.TrackNumber > 0 && (overwrite || tr.TrackNumber == 0) {
-		v := m.TrackNumber
-		ov.TrackNumber = &v
-		changed = true
-	}
-	if m.DiscNumber > 0 && (overwrite || tr.DiscNumber == 0) {
-		v := m.DiscNumber
-		ov.DiscNumber = &v
-		changed = true
+	if includeGenres {
+		normGenre := scanner.NormalizeGenre(m.Genre)
+		curNorm := scanner.NormalizeGenre(tr.Genre)
+		if normGenre != "" && (overwrite || curNorm == "") {
+			v := normGenre
+			ov.Genre = &v
+			changed = true
+		}
 	}
 	return ov, changed
 }
@@ -141,6 +152,9 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 	all := s.Store.ListTracks(model.TrackQuery{})
 	var missing []model.Track
 	for _, tr := range all {
+		if tr.Unavailable {
+			continue
+		}
 		if strings.TrimSpace(tr.Album) == "" {
 			missing = append(missing, tr)
 		}
@@ -158,6 +172,11 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		go func(targets []model.Track) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					runner.finish("专辑补全异常中断")
+				}
+			}()
 			enricher := s.getEnricher()
 			for i, tr := range targets {
 				if i > 0 {
@@ -166,16 +185,12 @@ func (s *Server) handleEnrichMissing(w http.ResponseWriter, r *http.Request) {
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 				matches, err := enricher.Lookup(ctx, tr.Title, tr.Artist)
 				cancel()
-				if err == nil && len(matches) > 0 && matches[0].Confidence >= 0.72 && strings.TrimSpace(matches[0].Album) != "" {
-					alb := strings.TrimSpace(matches[0].Album)
-					ov := model.TrackOverride{TrackID: tr.ID, Album: &alb}
-					if matches[0].Year > 0 && tr.Year == 0 {
-						yr := matches[0].Year
-						ov.Year = &yr
-					}
-					if _, err := s.Store.SaveTrackOverride(ov); err == nil {
-						runner.advance(1)
-						continue
+				if err == nil && len(matches) > 0 && matches[0].Confidence >= 0.72 {
+					if ov, hasChanges := buildEnrichOverride(tr, matches[0], false); hasChanges {
+						if _, err := s.Store.SaveTrackOverride(ov); err == nil {
+							runner.advance(1)
+							continue
+						}
 					}
 				}
 				runner.advance(0)

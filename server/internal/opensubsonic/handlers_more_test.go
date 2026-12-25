@@ -319,8 +319,8 @@ func TestOpenSubsonicWave1MultiClientEndpoints(t *testing.T) {
 		t.Errorf("getUser xml: %s", rec.Body.String())
 	}
 
-	// getGenres & getSongsByGenre
-	if rec := e.get(t, "getGenres", nil); !strings.Contains(rec.Body.String(), "Synthwave") || !strings.Contains(rec.Body.String(), "Ambient") {
+	// getGenres & getSongsByGenre (Synthwave & Ambient both normalize to 电子)
+	if rec := e.get(t, "getGenres", nil); !strings.Contains(rec.Body.String(), `"value":"电子"`) || !strings.Contains(rec.Body.String(), `"songCount":3`) {
 		t.Errorf("getGenres: %s", rec.Body.String())
 	}
 	if rec := e.get(t, "getSongsByGenre", url.Values{"genre": {"Synthwave"}, "count": {"1"}, "offset": {"1"}}); !strings.Contains(rec.Body.String(), "Night Drive") {

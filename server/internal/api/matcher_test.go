@@ -141,3 +141,31 @@ func TestSkyCityLiZhiMatching(t *testing.T) {
 		t.Fatalf("expected studio match (%.3f) to beat unintended 跨年版 live match (%.3f)", sc, scLive)
 	}
 }
+
+func TestMultiPartTracksKangxiAndCorruptDurationGuard(t *testing.T) {
+	// 第一支 / 第二支 must NOT be stripped so multi-part tracks remain distinct!
+	pt1 := splitTitleAndIntent("泣顏回(第一支)")
+	pt2 := splitTitleAndIntent("泣顏回(第二支)")
+	if pt1.CoreTitle != "泣顏回(第一支)" || pt2.CoreTitle != "泣顏回(第二支)" {
+		t.Fatalf("expected 第一支/第二支 preserved, got %q and %q", pt1.CoreTitle, pt2.CoreTitle)
+	}
+	if foldMatchText(pt1.CoreTitle) == foldMatchText(pt2.CoreTitle) {
+		t.Fatalf("expected 泣顏回(第一支) and 泣顏回(第二支) to stay distinct after folding")
+	}
+
+	// Kangxi 故鄕 folds to 故乡
+	if got := foldMatchText("故鄕"); got != "故乡" {
+		t.Fatalf("foldMatchText('故鄕') = %q, want '故乡'", got)
+	}
+
+	// Corrupt short wantDuration (< 15s, e.g. from broken WebDAV OGG) must NOT reject a valid 240s candidate
+	cand := lxsource.SearchResult{
+		Name:     "故乡",
+		Singer:   "许巍",
+		Interval: "04:00", // 240s
+	}
+	sc, _ := scoreLXCandidateV2(cand, "故鄕", "許巍", "", 8, false)
+	if sc < 0.85 {
+		t.Fatalf("expected corrupt 8s wantDuration to be ignored and candidate accepted, got %.3f", sc)
+	}
+}
