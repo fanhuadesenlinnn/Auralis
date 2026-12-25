@@ -2,10 +2,15 @@ package lxsource
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -262,5 +267,110 @@ func TestRankAndGroupSearchResults(t *testing.T) {
 	}
 	if grouped[len(grouped)-1].Token != "t1" {
 		t.Fatalf("expected cover hit t1 demoted to last, got %+v", grouped[len(grouped)-1])
+	}
+}
+
+func TestTestScriptCachesSampleTrackAcrossScripts(t *testing.T) {
+	allowLoopbackAudioURL = true
+	t.Cleanup(func() { allowLoopbackAudioURL = false })
+
+	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"))
+	}))
+	defer audioSrv.Close()
+
+	m := NewManager(t.TempDir())
+	if err := os.MkdirAll(m.scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var scripts []Script
+	for i := 1; i <= 4; i++ {
+		id := fmt.Sprintf("sc-%d", i)
+		if err := os.WriteFile(filepath.Join(m.scriptDir, id+".js"), []byte("// mock script"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scripts = append(scripts, Script{
+			ID:      id,
+			Name:    fmt.Sprintf("Mock Script %d", i),
+			Enabled: true,
+			Sources: []SourceInfo{
+				{Key: "kw", Actions: []string{"musicUrl"}, Qualitys: []string{"320k", "128k"}},
+				{Key: "tx", Actions: []string{"musicUrl"}, Qualitys: []string{"flac", "320k"}},
+				{Key: "wy", Actions: []string{"musicUrl"}, Qualitys: []string{"128k"}},
+			},
+		})
+	}
+	rawState, _ := json.Marshal(State{Enabled: true, Scripts: scripts})
+	if err := os.WriteFile(m.statePath, rawState, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origRunHost := runHostFunc
+	defer func() { runHostFunc = origRunHost }()
+
+	var searchCalls atomic.Int32
+	var perPlatform sync.Map
+	runHostFunc = func(ctx context.Context, payload map[string]any) (*hostResult, error) {
+		mode, _ := payload["mode"].(string)
+		switch mode {
+		case "builtin_search":
+			searchCalls.Add(1)
+			src, _ := payload["source"].(string)
+			v, _ := perPlatform.LoadOrStore(src, new(atomic.Int32))
+			v.(*atomic.Int32).Add(1)
+			time.Sleep(20 * time.Millisecond)
+			resBytes, _ := json.Marshal([]map[string]any{{
+				"source": src,
+				"list": []map[string]any{{
+					"name":   "晴天",
+					"singer": "周杰伦",
+					"id":     "song-" + src,
+				}},
+			}})
+			return &hostResult{OK: true, Result: resBytes}, nil
+		case "request":
+			urlBytes, _ := json.Marshal(audioSrv.URL + "/track.mp3")
+			return &hostResult{OK: true, Result: urlBytes}, nil
+		default:
+			return &hostResult{OK: false, Error: "unexpected mode"}, nil
+		}
+	}
+
+	// Test 2 scripts concurrently, then 2 sequentially (4 scripts x 3 platforms = 12 platform probes)
+	var wg sync.WaitGroup
+	for _, id := range []string{"sc-1", "sc-2"} {
+		wg.Add(1)
+		go func(scriptID string) {
+			defer wg.Done()
+			res, err := m.TestScript(context.Background(), scriptID)
+			if err != nil || !res.OK || len(res.Platforms) != 3 {
+				t.Errorf("TestScript(%s) failed: res=%+v err=%v", scriptID, res, err)
+			}
+		}(id)
+	}
+	wg.Wait()
+	for _, id := range []string{"sc-3", "sc-4"} {
+		res, err := m.TestScript(context.Background(), id)
+		if err != nil || !res.OK || len(res.Platforms) != 3 {
+			t.Fatalf("TestScript(%s) failed: res=%+v err=%v", id, res, err)
+		}
+		for _, p := range res.Platforms {
+			if p.SampleTrack != "晴天 - 周杰伦" {
+				t.Errorf("expected cached SampleTrack '晴天 - 周杰伦', got %q", p.SampleTrack)
+			}
+		}
+	}
+
+	// Must have executed only 3 upstream searches total (1 per platform: kw, tx, wy), not 12!
+	if got := searchCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 cached builtin_search calls across 4 scripts, got %d", got)
+	}
+	for _, plat := range []string{"kw", "tx", "wy"} {
+		v, ok := perPlatform.Load(plat)
+		if !ok || v.(*atomic.Int32).Load() != 1 {
+			t.Fatalf("expected exactly 1 builtin_search for %s", plat)
+		}
 	}
 }

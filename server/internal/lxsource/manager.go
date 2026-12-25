@@ -100,11 +100,25 @@ type SearchResponse struct {
 }
 
 const (
-	maxCachedHits = 4000
-	hitTTL        = 2 * time.Hour
-	ticketTTL     = 30 * time.Minute
-	maxTickets    = 1000
+	maxCachedHits      = 4000
+	hitTTL             = 2 * time.Hour
+	ticketTTL          = 30 * time.Minute
+	maxTickets         = 1000
+	testSampleCacheTTL = 5 * time.Minute
 )
+
+var runHostFunc = runHost
+
+type testSampleEntry struct {
+	musicInfo map[string]any
+	expiresAt time.Time
+}
+
+type testSampleFlight struct {
+	done      chan struct{}
+	musicInfo map[string]any
+	err       error
+}
 
 type cachedHit struct {
 	ScriptID  string
@@ -148,15 +162,18 @@ type ResolveResult struct {
 }
 
 type Manager struct {
-	mu        sync.Mutex
-	root      string
-	statePath string
-	scriptDir string
-	hostPath  string
-	hits      map[string]cachedHit
-	tickets   map[string]streamTicket
-	searchSeq int
-	health    *healthTracker
+	mu                sync.Mutex
+	root              string
+	statePath         string
+	scriptDir         string
+	hostPath          string
+	hits              map[string]cachedHit
+	tickets           map[string]streamTicket
+	searchSeq         int
+	health            *healthTracker
+	testSampleMu      sync.Mutex
+	testSamples       map[string]testSampleEntry
+	testSampleFlights map[string]*testSampleFlight
 }
 
 func (m *Manager) pruneHitsLocked(now time.Time) {
@@ -214,7 +231,9 @@ func NewManager(dataDir string) *Manager {
 	return &Manager{
 		root: root, statePath: filepath.Join(root, "sources.json"), scriptDir: filepath.Join(root, "scripts"),
 		hostPath: filepath.Join(root, "host.mjs"), hits: map[string]cachedHit{}, tickets: map[string]streamTicket{},
-		health: newHealthTracker(),
+		health:            newHealthTracker(),
+		testSamples:       map[string]testSampleEntry{},
+		testSampleFlights: map[string]*testSampleFlight{},
 	}
 }
 
@@ -1712,6 +1731,101 @@ func sortLXQualitiesDesc(qs []string) []string {
 	return out
 }
 
+func cloneMusicInfo(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// getTestSampleTrack fetches and caches a sample track metadata object for the given
+// platform ("晴天") with a 5-minute TTL and singleflight deduplication so batch testing
+// multiple scripts does not repeat identical upstream searches.
+func (m *Manager) getTestSampleTrack(ctx context.Context, platform string) (map[string]any, error) {
+	now := time.Now()
+	m.testSampleMu.Lock()
+	if m.testSamples == nil {
+		m.testSamples = make(map[string]testSampleEntry)
+	}
+	if m.testSampleFlights == nil {
+		m.testSampleFlights = make(map[string]*testSampleFlight)
+	}
+	if ent, ok := m.testSamples[platform]; ok && now.Before(ent.expiresAt) && ent.musicInfo != nil {
+		cp := cloneMusicInfo(ent.musicInfo)
+		m.testSampleMu.Unlock()
+		return cp, nil
+	}
+	flight, inFlight := m.testSampleFlights[platform]
+	if !inFlight {
+		flight = &testSampleFlight{done: make(chan struct{})}
+		m.testSampleFlights[platform] = flight
+		go func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			sh, serr := runHostFunc(sctx, map[string]any{
+				"mode":   "builtin_search",
+				"query":  "晴天",
+				"source": platform,
+				"page":   1,
+				"limit":  3,
+			})
+			var info map[string]any
+			var err error
+			if serr != nil || sh == nil || !sh.OK {
+				errTxt := "内置搜索失败"
+				if serr != nil {
+					errTxt = serr.Error()
+				} else if sh != nil && sh.Error != "" {
+					errTxt = sh.Error
+				}
+				err = errors.New(errTxt)
+			} else {
+				var srcs []struct {
+					Source string           `json:"source"`
+					List   []map[string]any `json:"list"`
+					Error  string           `json:"error"`
+				}
+				if uerr := json.Unmarshal(sh.Result, &srcs); uerr != nil || len(srcs) == 0 || len(srcs[0].List) == 0 {
+					errTxt := "搜索未返回测试曲目"
+					if len(srcs) > 0 && srcs[0].Error != "" {
+						errTxt = srcs[0].Error
+					}
+					err = errors.New(errTxt)
+				} else {
+					info = srcs[0].List[0]
+				}
+			}
+			flight.musicInfo = info
+			flight.err = err
+			m.testSampleMu.Lock()
+			if err == nil && info != nil {
+				m.testSamples[platform] = testSampleEntry{
+					musicInfo: cloneMusicInfo(info),
+					expiresAt: time.Now().Add(testSampleCacheTTL),
+				}
+			}
+			delete(m.testSampleFlights, platform)
+			m.testSampleMu.Unlock()
+			close(flight.done)
+		}()
+	}
+	m.testSampleMu.Unlock()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		return cloneMusicInfo(flight.musicInfo), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // TestScript probes a specific LX custom source script by fetching sample tracks
 // from LX's built-in search and resolving musicUrl from highest declared quality down,
 // verifying that the returned audio URL actually passes probeAudioURL.
@@ -1799,42 +1913,14 @@ func (m *Manager) TestScript(ctx context.Context, id string) (*ScriptTestResult,
 				DeclaredMax: quals[0],
 			}
 
-			// Fetch a real track metadata object from built-in search for this platform
-			sh, serr := runHost(pctx, map[string]any{
-				"mode":   "builtin_search",
-				"query":  "晴天",
-				"source": si.Key,
-				"page":   1,
-				"limit":  3,
-			})
-			if serr != nil || !sh.OK {
-				errTxt := "内置搜索失败"
-				if serr != nil {
-					errTxt = serr.Error()
-				} else if sh.Error != "" {
-					errTxt = sh.Error
-				}
-				pr.Error = friendlyResolveErrorWithScript(srcName, sc.Name, errTxt)
+			// Fetch (or reuse cached) sample track metadata from built-in search for this platform
+			musicInfo, serr := m.getTestSampleTrack(pctx, si.Key)
+			if serr != nil {
+				pr.Error = friendlyResolveErrorWithScript(srcName, sc.Name, serr.Error())
 				pr.LatencyMs = time.Since(pStart).Milliseconds()
 				results[idx] = pr
 				return
 			}
-			var srcs []struct {
-				Source string           `json:"source"`
-				List   []map[string]any `json:"list"`
-				Error  string           `json:"error"`
-			}
-			if err := json.Unmarshal(sh.Result, &srcs); err != nil || len(srcs) == 0 || len(srcs[0].List) == 0 {
-				errTxt := "搜索未返回测试曲目"
-				if len(srcs) > 0 && srcs[0].Error != "" {
-					errTxt = srcs[0].Error
-				}
-				pr.Error = friendlyResolveErrorWithScript(srcName, sc.Name, errTxt)
-				pr.LatencyMs = time.Since(pStart).Milliseconds()
-				results[idx] = pr
-				return
-			}
-			musicInfo := srcs[0].List[0]
 			pr.SampleTrack = strings.TrimSpace(str(musicInfo["name"]) + " - " + str(musicInfo["singer"]))
 
 			// Try qualities from highest to lowest (cap to 4 attempts per platform to keep test snappy)
@@ -1846,7 +1932,7 @@ func (m *Manager) TestScript(ctx context.Context, id string) (*ScriptTestResult,
 			var lastErr string
 			for _, q := range tryQuals {
 				pr.TestedQualities = append(pr.TestedQualities, q)
-				h, herr := runHost(pctx, map[string]any{
+				h, herr := runHostFunc(pctx, map[string]any{
 					"mode":      "request",
 					"code":      code,
 					"source":    si.Key,

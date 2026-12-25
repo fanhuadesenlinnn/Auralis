@@ -361,7 +361,7 @@ func TestHandleYouTubeCookiesTestAndMarkInvalid(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.OK || !res.UsedCookies || res.Status != "invalid" || !strings.Contains(res.Error, "登录或人机验证") {
+	if res.OK || !res.UsedCookies || res.Status != "invalid" || !strings.Contains(res.Error, "YouTube Cookies 已失效或触发人机验证") || strings.Contains(res.Error, "--cookies") {
 		t.Fatalf("unexpected failed test result: %+v", res)
 	}
 	st := srv.getYouTubeCookiesStatus()

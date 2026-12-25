@@ -1107,6 +1107,24 @@ func parseMP4Ilst(f io.ReaderAt, start, end int64, out *AudioMeta, coverOut *[]b
 		if size < 8 || pos+size > end {
 			break
 		}
+		if atomType == "----" {
+			if _, name, val, ok := readMP4FreeformAtom(f, pos+8, pos+size); ok && out != nil {
+				switch strings.ToLower(strings.TrimSpace(name)) {
+				case "replaygain_track_gain":
+					if g, gok := parseGainDB(val); gok {
+						out.ReplayGainTrack = g
+						found = true
+					}
+				case "replaygain_album_gain":
+					if g, gok := parseGainDB(val); gok {
+						out.ReplayGainAlbum = g
+						found = true
+					}
+				}
+			}
+			pos += size
+			continue
+		}
 		data, dataType, ok := readMP4DataAtom(f, pos+8, pos+size)
 		if ok {
 			found = true
@@ -1193,4 +1211,49 @@ func readMP4DataAtom(f io.ReaderAt, start, end int64) ([]byte, uint32, bool) {
 		pos += size
 	}
 	return nil, 0, false
+}
+
+// readMP4FreeformAtom parses an iTunes/MP4 freeform "----" atom containing
+// "mean", "name", and "data" child boxes (e.g. ReplayGain tags).
+func readMP4FreeformAtom(f io.ReaderAt, start, end int64) (mean, name, value string, ok bool) {
+	pos := start
+	var hdr [8]byte
+	var hasName, hasData bool
+	for pos+8 <= end {
+		if _, err := f.ReadAt(hdr[:], pos); err != nil {
+			break
+		}
+		size := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		atomType := string(hdr[4:8])
+		if size < 8 || pos+size > end {
+			break
+		}
+		switch atomType {
+		case "mean":
+			if size > 12 && size <= 64*1024 {
+				buf := make([]byte, size-12)
+				if _, err := f.ReadAt(buf, pos+12); err == nil {
+					mean = strings.TrimSpace(string(buf))
+				}
+			}
+		case "name":
+			if size > 12 && size <= 64*1024 {
+				buf := make([]byte, size-12)
+				if _, err := f.ReadAt(buf, pos+12); err == nil {
+					name = strings.TrimSpace(string(buf))
+					hasName = name != ""
+				}
+			}
+		case "data":
+			if size > 16 && size <= 64*1024 {
+				buf := make([]byte, size-16)
+				if _, err := f.ReadAt(buf, pos+16); err == nil {
+					value = strings.TrimSpace(string(buf))
+					hasData = value != ""
+				}
+			}
+		}
+		pos += size
+	}
+	return mean, name, value, hasName && hasData
 }

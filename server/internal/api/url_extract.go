@@ -618,6 +618,50 @@ func withYtdlpDetail(msg, stderr string) string {
 	return msg + "：" + line
 }
 
+var errYouTubeAuthRequired = errors.New("youtube auth required")
+
+type ytdlpTranslatedError struct {
+	msg    string
+	target error
+}
+
+func (e *ytdlpTranslatedError) Error() string { return e.msg }
+func (e *ytdlpTranslatedError) Unwrap() error { return e.target }
+
+func wrapYtdlpStageError(prefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errYouTubeAuthRequired) || strings.HasPrefix(strings.TrimSpace(err.Error()), "YouTube") {
+		return err
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
+func wrapYouTubeDownloadErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errYouTubeAuthRequired) || strings.HasPrefix(strings.TrimSpace(err.Error()), "YouTube") {
+		return err
+	}
+	return fmt.Errorf("YouTube 音频下载失败：%w", err)
+}
+
+// translateYtdlpErrorForTarget maps yt-dlp stderr failures into concise Chinese user messages
+// with target URL & cookies awareness. For YouTube bot/auth failures it returns an error wrapping
+// errYouTubeAuthRequired without leaking raw English stderr.
+func translateYtdlpErrorForTarget(rawURL string, usedCookies bool, stderr string, fallbackErr error) error {
+	if isYouTubeURL(rawURL) && isYouTubeCookiesInvalidStderr(stderr) {
+		msg := "YouTube 触发人机验证，尚未配置 YouTube Cookies（可在「设置 → 账户与连接」中上传）"
+		if usedCookies {
+			msg = "YouTube Cookies 已失效或触发人机验证，请前往「设置 → 账户与连接」重新导出并更新"
+		}
+		return &ytdlpTranslatedError{msg: msg, target: errYouTubeAuthRequired}
+	}
+	return errors.New(translateYtdlpError(stderr, fallbackErr))
+}
+
 // translateYtdlpError maps common yt-dlp stderr failures into concise Chinese user messages.
 func translateYtdlpError(stderr string, fallbackErr error) string {
 	low := strings.ToLower(strings.TrimSpace(stderr))
@@ -634,7 +678,7 @@ func translateYtdlpError(stderr string, fallbackErr error) string {
 		return withYtdlpDetail("未能找到可用的音视频流格式", stderr)
 	case strings.Contains(low, "sign in") || strings.Contains(low, "login") || strings.Contains(low, "cookies") ||
 		strings.Contains(low, "confirm you're not a bot") || strings.Contains(low, "confirm you’re not a bot"):
-		return withYtdlpDetail("目标平台要求登录或人机验证", stderr)
+		return "目标平台要求登录或人机验证"
 	}
 
 	errDetail := strings.TrimSpace(stderr)
@@ -746,7 +790,7 @@ func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error)
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errors.New("yt-dlp 解析超时（超过 25 秒），请稍后重试或检查代理配置")
 		}
-		return nil, fmt.Errorf("yt-dlp 解析失败: %s", translateYtdlpError(string(stderr), err))
+		return nil, wrapYtdlpStageError("yt-dlp 解析失败", translateYtdlpErrorForTarget(rawURL, cookiesPath != "", string(stderr), err))
 	}
 	if len(bytes.TrimSpace(stdout)) == 0 {
 		return nil, errors.New("yt-dlp 未返回有效元数据")
@@ -821,7 +865,7 @@ func runYtdlpDownload(ctx context.Context, rawURL, tmpDir, proxyURL string) (str
 		if errors.Is(err, context.DeadlineExceeded) {
 			return "", errors.New("yt-dlp 下载超时（超过 4 分钟）")
 		}
-		return "", fmt.Errorf("yt-dlp 下载失败: %s", translateYtdlpError(string(stderr), err))
+		return "", wrapYtdlpStageError("yt-dlp 下载失败", translateYtdlpErrorForTarget(rawURL, cookiesPath != "", string(stderr), err))
 	}
 
 	entries, err := os.ReadDir(tmpDir)
@@ -1258,6 +1302,9 @@ func (s *Server) persistExtractedFileToLibrary(
 		if err := s.WebDAV.EnsureDir(ctx, targetSrc, relParts); err != nil {
 			return saveToLibraryResult{}, fmt.Errorf("创建 WebDAV 目录失败: %w", err)
 		}
+		if len(relParts) > 0 {
+			s.invalidateDownloadTargetCaches()
+		}
 		audioParts := append(append([]string{}, relParts...), baseName+ext)
 		targetURL, err := webdav.JoinURL(targetSrc.URL, audioParts...)
 		if err != nil {
@@ -1407,6 +1454,9 @@ func (s *Server) persistExtractedFileToLibrary(
 	}
 	if err := os.MkdirAll(absTargetDir, 0o755); err != nil {
 		return saveToLibraryResult{}, fmt.Errorf("创建目标目录失败: %w", err)
+	}
+	if len(relParts) > 0 {
+		s.invalidateDownloadTargetCaches()
 	}
 	finalPath := filepath.Join(absTargetDir, baseName+ext)
 	absFinal, err := filepath.Abs(finalPath)

@@ -445,3 +445,115 @@ func TestHandlePlaylistBackfillRebindsFilteredTrackIDs(t *testing.T) {
 		t.Fatalf("expected rebound=1 queued=0 when filtered trackId matches local library via alias, got %+v", resp)
 	}
 }
+
+func TestTryTier2FallbackShortCircuitsOnYouTubeAuthRequired(t *testing.T) {
+	var songsCalls, videosCalls, ytdlpCalls atomic.Int32
+	ytmTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Params string `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Params == ytmSearchParamsVideos {
+			videosCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"contents": map[string]any{}})
+			return
+		}
+		songsCalls.Add(1)
+		// Return 3 high-scoring YTM song candidates so without short-circuit it would try all 3 + videos
+		makeItem := func(vid, title string) map[string]any {
+			return map[string]any{
+				"musicResponsiveListItemRenderer": map[string]any{
+					"playlistItemData": map[string]any{"videoId": vid},
+					"flexColumns": []any{
+						map[string]any{
+							"musicResponsiveListItemFlexColumnRenderer": map[string]any{
+								"text": map[string]any{"runs": []any{map[string]any{"text": title}}},
+							},
+						},
+						map[string]any{
+							"musicResponsiveListItemFlexColumnRenderer": map[string]any{
+								"text": map[string]any{"runs": []any{
+									map[string]any{"text": "李志"},
+									map[string]any{"text": " • "},
+									map[string]any{"text": "4:16"},
+								}},
+							},
+						},
+					},
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"contents": map[string]any{
+				"tabbedSearchResultsRenderer": map[string]any{
+					"tabs": []any{map[string]any{
+						"tabRenderer": map[string]any{
+							"content": map[string]any{
+								"sectionListRenderer": map[string]any{
+									"contents": []any{map[string]any{
+										"musicShelfRenderer": map[string]any{
+											"contents": []any{
+												makeItem("vidAAA11111", "天空之城"),
+												makeItem("vidBBB22222", "天空之城"),
+												makeItem("vidCCC33333", "天空之城"),
+											},
+										},
+									}},
+								},
+							},
+						},
+					}},
+				},
+			},
+		})
+	}))
+	defer ytmTS.Close()
+
+	origYTM := ytmAPIBase
+	ytmAPIBase = ytmTS.URL
+	defer func() { ytmAPIBase = origYTM }()
+
+	origDL := ytdlpDownloadRunner
+	defer func() { ytdlpDownloadRunner = origDL }()
+	var gotServerInCtx atomic.Bool
+	ytdlpDownloadRunner = func(ctx context.Context, rawURL, tmpDir, proxyURL string) (string, error) {
+		ytdlpCalls.Add(1)
+		if _, srv := ytdlpRuntimeFromContext(ctx); srv != nil {
+			gotServerInCtx.Store(true)
+		}
+		return "", translateYtdlpErrorForTarget(rawURL, false, "ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser", errors.New("exit status 1"))
+	}
+
+	srv, cleanup := newExtSourcesTestServer(t, false)
+	defer cleanup()
+	src, _ := srv.Store.SaveSource(model.Source{Name: "Local", Type: model.SourceLocal, Path: t.TempDir(), Enabled: true})
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{BilibiliEnabled: false, YTMEnabled: true})
+
+	dm := &downloadManager{srv: srv}
+	job := &model.DownloadJob{
+		ID:       "job-yt-shortcircuit",
+		Title:    "天空之城",
+		Artist:   "李志",
+		Duration: 256,
+	}
+	_, err := dm.tryTier2FallbackDownload(context.Background(), job, "天空之城", "李志", "李志", saveToLibraryParams{
+		Title:    "天空之城",
+		Artist:   "李志",
+		SourceID: src.ID,
+	}, nil)
+	if !errors.Is(err, errYouTubeAuthRequired) {
+		t.Fatalf("expected errYouTubeAuthRequired, got %v", err)
+	}
+	if !gotServerInCtx.Load() {
+		t.Fatalf("expected withYtdlpServer(ctx, s) to propagate Server in lx_handlers")
+	}
+	if ytdlpCalls.Load() != 1 {
+		t.Fatalf("expected short-circuit after 1 YouTube auth failure, got %d yt-dlp calls", ytdlpCalls.Load())
+	}
+	if videosCalls.Load() != 0 {
+		t.Fatalf("expected YouTube Videos search to be skipped after auth failure, got %d calls", videosCalls.Load())
+	}
+	if strings.Contains(err.Error(), "YouTube 音频下载失败") || strings.Contains(err.Error(), "--cookies") {
+		t.Fatalf("unexpected noisy/prefixed error: %q", err.Error())
+	}
+}

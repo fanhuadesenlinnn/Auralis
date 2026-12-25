@@ -580,6 +580,63 @@ func TestTranslateYtdlpError(t *testing.T) {
 			t.Errorf("translateYtdlpError(%q) = %q, want substring %q", tc.stderr, got, tc.wantPart)
 		}
 	}
+	// Non-YouTube login/bot errors must not dump English CLI --cookies hints
+	nonYT := translateYtdlpError("ERROR: [bilibili] Sign in to confirm you're not a bot. Use --cookies-from-browser chrome", errors.New("exit status 1"))
+	if nonYT != "目标平台要求登录或人机验证" || strings.Contains(nonYT, "--cookies") {
+		t.Fatalf("unexpected non-YT auth translation: %q", nonYT)
+	}
+}
+
+func TestTranslateYtdlpErrorForTargetAndNoDoublePrefix(t *testing.T) {
+	botStderr := "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication."
+
+	// 1. YouTube without cookies -> friendly Chinese, wraps errYouTubeAuthRequired, zero English stderr
+	errNoCookies := translateYtdlpErrorForTarget("https://music.youtube.com/watch?v=dQw4w9WgXcQ", false, botStderr, errors.New("exit status 1"))
+	if !errors.Is(errNoCookies, errYouTubeAuthRequired) {
+		t.Fatalf("expected errYouTubeAuthRequired, got %v", errNoCookies)
+	}
+	if errNoCookies.Error() != "YouTube 触发人机验证，尚未配置 YouTube Cookies（可在「设置 → 账户与连接」中上传）" {
+		t.Fatalf("unexpected no-cookies message: %q", errNoCookies.Error())
+	}
+
+	// 2. YouTube with cookies -> friendly Chinese re-export guidance, wraps errYouTubeAuthRequired
+	errWithCookies := translateYtdlpErrorForTarget("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true, botStderr, errors.New("exit status 1"))
+	if !errors.Is(errWithCookies, errYouTubeAuthRequired) {
+		t.Fatalf("expected errYouTubeAuthRequired, got %v", errWithCookies)
+	}
+	if errWithCookies.Error() != "YouTube Cookies 已失效或触发人机验证，请前往「设置 → 账户与连接」重新导出并更新" {
+		t.Fatalf("unexpected with-cookies message: %q", errWithCookies.Error())
+	}
+
+	// 3. Non-YouTube login error -> clean Chinese without --cookies-from-browser, does NOT wrap errYouTubeAuthRequired
+	errOther := translateYtdlpErrorForTarget("https://www.bilibili.com/video/BV1test", false, "ERROR: please sign in. Use --cookies-from-browser", errors.New("exit status 1"))
+	if errors.Is(errOther, errYouTubeAuthRequired) {
+		t.Fatalf("non-YouTube error must not wrap errYouTubeAuthRequired")
+	}
+	if errOther.Error() != "目标平台要求登录或人机验证" {
+		t.Fatalf("unexpected non-YouTube message: %q", errOther.Error())
+	}
+
+	// 4. End-to-end: runYtdlpDownload + downloadAndCacheYoutubeAudio produces NO double prefix and preserves sentinel
+	origLookPath := ytdlpLookPath
+	origExec := ytdlpExecCmd
+	defer func() {
+		ytdlpLookPath = origLookPath
+		ytdlpExecCmd = origExec
+	}()
+	ytdlpLookPath = func(file string) (string, error) { return "/usr/local/bin/yt-dlp", nil }
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		return nil, []byte(botStderr), errors.New("exit status 1")
+	}
+
+	srv := &Server{Cfg: config.Config{DataDir: t.TempDir()}}
+	_, dlErr := srv.downloadAndCacheYoutubeAudio(context.Background(), t.TempDir(), "dQw4w9WgXcQ")
+	if !errors.Is(dlErr, errYouTubeAuthRequired) {
+		t.Fatalf("expected errYouTubeAuthRequired from downloadAndCacheYoutubeAudio, got %v", dlErr)
+	}
+	if strings.Contains(dlErr.Error(), "YouTube 音频下载失败") || strings.Contains(dlErr.Error(), "yt-dlp 下载失败") || strings.Contains(dlErr.Error(), "Sign in") {
+		t.Fatalf("unexpected prefixed/raw English error: %q", dlErr.Error())
+	}
 }
 
 func TestYtdlpDownloadFormatAndProxyAutoFallback(t *testing.T) {

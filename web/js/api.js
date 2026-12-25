@@ -84,6 +84,30 @@ export const api = {
   authLogin: (username, password) =>
     request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   authLogout: () => request('/api/auth/logout', { method: 'POST' }),
+  uploadAvatar: async (file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/auth/avatar', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      body: fd,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    if (!res.ok) {
+      if (res.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('auralis-auth-required'));
+      }
+      const err = new Error((data && data.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    swrCache.clear();
+    return data;
+  },
+  deleteAvatar: () => request('/api/auth/avatar', { method: 'DELETE' }),
+  settingsBootstrap: () => request('/api/settings/bootstrap'),
   scanLibrary: (asyncScan = false, force = false) => {
     const qs = new URLSearchParams();
     if (asyncScan) qs.set('async', '1');
@@ -162,6 +186,8 @@ export const api = {
   },
   maintenanceSummary: () => request('/api/library/maintenance/summary'),
   maintenanceStatus: () => request('/api/library/maintenance/status'),
+  startBatchReplayGain: () =>
+    request('/api/library/maintenance/replaygain', { method: 'POST', body: '{}' }),
   cleanupOrphans: () => request('/api/library/cleanup-orphans', { method: 'POST', body: '{}' }),
   clearDownloads: (scope = 'finished') =>
     request(`/api/downloads?scope=${encodeURIComponent(scope)}`, { method: 'DELETE' }),
@@ -385,7 +411,11 @@ export const api = {
   lxImportSourceCode: (script) => request('/api/lx/sources', { method: 'POST', body: JSON.stringify({ script }) }),
   lxDeleteSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   lxReloadSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
-  lxTestSource: (id) => request(`/api/lx/sources/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  lxTestSource: (id, signal) =>
+    request(`/api/lx/sources/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      ...(signal ? { signal } : {}),
+    }),
   lxToggleSource: (id, enabled) => request(`/api/lx/sources/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
   lxSearch: (q, params = {}, signal) => {
     const clean = { q: String(q ?? '') };

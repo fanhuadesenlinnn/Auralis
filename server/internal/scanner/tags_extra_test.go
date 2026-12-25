@@ -365,3 +365,51 @@ func TestOggPartialPrefixAndTailDurationAndMP4Tail(t *testing.T) {
 		t.Fatalf("ParseMP4MetaFromTail = %+v ok=%v, want dur=185 title='Trailing Moov'", mp4Meta, ok)
 	}
 }
+
+func buildMP4FreeformAtom(mean, name, value string) []byte {
+	meanBox := buildMP4Atom("mean", append([]byte{0, 0, 0, 0}, []byte(mean)...))
+	nameBox := buildMP4Atom("name", append([]byte{0, 0, 0, 0}, []byte(name)...))
+	dataBox := buildMP4Data(1, []byte(value))
+	payload := make([]byte, 0, len(meanBox)+len(nameBox)+len(dataBox))
+	payload = append(payload, meanBox...)
+	payload = append(payload, nameBox...)
+	payload = append(payload, dataBox...)
+	return buildMP4Atom("----", payload)
+}
+
+func TestMP4FreeformReplayGainAtoms(t *testing.T) {
+	var ilstPayload []byte
+	ilstPayload = append(ilstPayload, buildMP4Atom("\xa9nam", buildMP4Data(1, []byte("RG Track")))...)
+	ilstPayload = append(ilstPayload, buildMP4Atom("\xa9ART", buildMP4Data(1, []byte("RG Artist")))...)
+	ilstPayload = append(ilstPayload, buildMP4FreeformAtom("com.apple.iTunes", "replaygain_track_gain", "-7.35 dB")...)
+	ilstPayload = append(ilstPayload, buildMP4FreeformAtom("com.apple.iTunes", "REPLAYGAIN_ALBUM_GAIN", "-5.10 dB")...)
+
+	ilst := buildMP4Atom("ilst", ilstPayload)
+	meta := buildMP4Atom("meta", append([]byte{0, 0, 0, 0}, ilst...))
+	udta := buildMP4Atom("udta", meta)
+	moov := buildMP4Atom("moov", udta)
+	ftyp := buildMP4Atom("ftyp", []byte("M4A \x00\x00\x00\x00M4A isom"))
+	mp4Bytes := append(ftyp, moov...)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rg.m4a")
+	if err := os.WriteFile(path, mp4Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotFile, ok := ReadAudioMetadata(path)
+	if !ok || gotFile.Title != "RG Track" || gotFile.ReplayGainTrack != -7.35 || gotFile.ReplayGainAlbum != -5.10 {
+		t.Fatalf("ReadAudioMetadata = %+v ok=%v, want track=-7.35 album=-5.10", gotFile, ok)
+	}
+
+	gotBytes, ok := ParseAudioMetaFromBytes(".m4a", mp4Bytes, int64(len(mp4Bytes)))
+	if !ok || gotBytes.ReplayGainTrack != -7.35 || gotBytes.ReplayGainAlbum != -5.10 {
+		t.Fatalf("ParseAudioMetaFromBytes = %+v ok=%v, want track=-7.35 album=-5.10", gotBytes, ok)
+	}
+
+	tailBytes := append([]byte("mdat-audio-bytes"), moov...)
+	gotTail, ok := ParseMP4MetaFromTail(tailBytes, int64(len(tailBytes)))
+	if !ok || gotTail.ReplayGainTrack != -7.35 || gotTail.ReplayGainAlbum != -5.10 {
+		t.Fatalf("ParseMP4MetaFromTail = %+v ok=%v, want track=-7.35 album=-5.10", gotTail, ok)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,8 +22,8 @@ import (
 
 type maintenanceTaskState struct {
 	Running    bool      `json:"running"`
-	Kind       string    `json:"kind,omitempty"`       // covers | albums | lyrics | duplicates | enrich_all
-	Phase      string    `json:"phase,omitempty"`      // albums | covers | lyrics | orphans | duplicates
+	Kind       string    `json:"kind,omitempty"`       // covers | albums | lyrics | duplicates | enrich_all | replaygain
+	Phase      string    `json:"phase,omitempty"`      // albums | covers | lyrics | orphans | duplicates | replaygain
 	PhaseLabel string    `json:"phaseLabel,omitempty"` // e.g. "第 1/3 步 · 补全专辑与流派"
 	Checked    int       `json:"checked"`
 	Total      int       `json:"total"`
@@ -33,7 +34,15 @@ type maintenanceTaskState struct {
 
 type maintenanceRunner struct {
 	mu    sync.Mutex
+	srv   *Server
 	state maintenanceTaskState
+}
+
+const maintSummaryCacheTTL = 30 * time.Second
+
+type maintSummaryFlight struct {
+	done    chan struct{}
+	payload map[string]any
 }
 
 var (
@@ -46,7 +55,7 @@ func (s *Server) getMaintRunner() *maintenanceRunner {
 	defer maintRunnersMu.Unlock()
 	r, ok := maintRunners[s]
 	if !ok {
-		r = &maintenanceRunner{}
+		r = &maintenanceRunner{srv: s}
 		maintRunners[s] = r
 	}
 	return r
@@ -103,7 +112,22 @@ func (r *maintenanceRunner) finish(msg string) {
 	r.state.Running = false
 	r.state.Message = msg
 	r.state.DoneAt = time.Now()
+	srv := r.srv
 	r.mu.Unlock()
+	if srv != nil {
+		srv.invalidateMaintenanceSummaryCache()
+	}
+}
+
+func (s *Server) invalidateMaintenanceSummaryCache() {
+	if s == nil {
+		return
+	}
+	s.maintSummaryMu.Lock()
+	s.maintSummaryGen++
+	s.maintSummaryCache = nil
+	s.maintSummaryExp = time.Time{}
+	s.maintSummaryMu.Unlock()
 }
 
 func dirSizeBytes(dir string) int64 {
@@ -123,28 +147,37 @@ func dirSizeBytes(dir string) int64 {
 	return total
 }
 
-func (s *Server) countOrphanCovers() (count int, orphanPaths []string) {
-	customDir := filepath.Join(s.Cfg.DataDir, "custom_covers")
-	entries, err := os.ReadDir(customDir)
-	if err != nil {
-		return 0, nil
+func (s *Server) countOrphanCoversForTracks(tracks []model.Track) (count int, orphanPaths []string, customCoversBytes int64) {
+	if strings.TrimSpace(s.Cfg.DataDir) == "" {
+		return 0, nil, 0
 	}
-	used := make(map[string]bool)
-	for _, tr := range s.Store.ListTracks(model.TrackQuery{}) {
+	customDir := filepath.Clean(filepath.Join(s.Cfg.DataDir, "custom_covers"))
+	used := make(map[string]bool, len(tracks))
+	for _, tr := range tracks {
 		if cp := strings.TrimSpace(tr.CoverPath); cp != "" {
 			used[filepath.Clean(cp)] = true
 		}
 	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	_ = filepath.WalkDir(customDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
 		}
-		p := filepath.Clean(filepath.Join(customDir, e.Name()))
-		if !used[p] {
-			orphanPaths = append(orphanPaths, p)
+		if info, ierr := d.Info(); ierr == nil {
+			customCoversBytes += info.Size()
 		}
-	}
-	return len(orphanPaths), orphanPaths
+		cleanPath := filepath.Clean(path)
+		if filepath.Dir(cleanPath) == customDir && !used[cleanPath] {
+			orphanPaths = append(orphanPaths, cleanPath)
+		}
+		return nil
+	})
+	return len(orphanPaths), orphanPaths, customCoversBytes
+}
+
+func (s *Server) countOrphanCovers() (count int, orphanPaths []string) {
+	tracks := s.Store.ListTracks(model.TrackQuery{})
+	count, orphanPaths, _ = s.countOrphanCoversForTracks(tracks)
+	return count, orphanPaths
 }
 
 func (s *Server) cleanOrphanCovers() int {
@@ -155,25 +188,13 @@ func (s *Server) cleanOrphanCovers() int {
 			removed++
 		}
 	}
+	if removed > 0 {
+		s.invalidateMaintenanceSummaryCache()
+	}
 	return removed
 }
 
-func (s *Server) handleMaintenanceStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	writeJSON(w, http.StatusOK, s.getMaintRunner().snapshot())
-}
-
-func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !s.ensureAdmin(w, r) {
-		return
-	}
+func (s *Server) computeMaintenanceSummaryBase() map[string]any {
 	tracks := s.Store.ListTracks(model.TrackQuery{})
 	missingCovers, missingAlbums, missingLyrics, nonLossless, abnormal := 0, 0, 0, 0, 0
 	dirtyGenres, missingGenres, replayGainCount := 0, 0, 0
@@ -216,14 +237,14 @@ func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request
 			dupGroups++
 		}
 	}
-	orphanCovers, _ := s.countOrphanCovers()
+	orphanCovers, _, customCoversBytes := s.countOrphanCoversForTracks(tracks)
 	storage := map[string]int64{
-		"customCoversBytes":   dirSizeBytes(filepath.Join(s.Cfg.DataDir, "custom_covers")),
+		"customCoversBytes":   customCoversBytes,
 		"coverCacheBytes":     dirSizeBytes(filepath.Join(s.Cfg.DataDir, "cover_cache")),
 		"transcodeCacheBytes": dirSizeBytes(filepath.Join(s.Cfg.DataDir, "transcode_cache")),
 		"ytdlpCacheBytes":     dirSizeBytes(filepath.Join(s.Cfg.DataDir, "ytdlp_cache")),
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"totalTracks":     len(tracks),
 		"missingCovers":   missingCovers,
 		"missingAlbums":   missingAlbums,
@@ -236,8 +257,73 @@ func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request
 		"duplicateGroups": dupGroups,
 		"orphanCovers":    orphanCovers,
 		"storage":         storage,
-		"task":            s.getMaintRunner().snapshot(),
-	})
+	}
+}
+
+func cloneSummaryWithTask(base map[string]any, task maintenanceTaskState) map[string]any {
+	out := make(map[string]any, len(base)+1)
+	for k, v := range base {
+		out[k] = v
+	}
+	out["task"] = task
+	return out
+}
+
+func (s *Server) getCachedMaintenanceSummary(ctx context.Context) map[string]any {
+	now := time.Now()
+	s.maintSummaryMu.Lock()
+	if s.maintSummaryCache != nil && now.Before(s.maintSummaryExp) {
+		cached := s.maintSummaryCache
+		s.maintSummaryMu.Unlock()
+		return cloneSummaryWithTask(cached, s.getMaintRunner().snapshot())
+	}
+	flight := s.maintSummaryFlight
+	if flight == nil {
+		gen := s.maintSummaryGen
+		flight = &maintSummaryFlight{done: make(chan struct{})}
+		s.maintSummaryFlight = flight
+		go func() {
+			base := s.computeMaintenanceSummaryBase()
+			flight.payload = base
+			s.maintSummaryMu.Lock()
+			if s.maintSummaryGen == gen {
+				s.maintSummaryCache = base
+				s.maintSummaryExp = time.Now().Add(maintSummaryCacheTTL)
+			}
+			if s.maintSummaryFlight == flight {
+				s.maintSummaryFlight = nil
+			}
+			s.maintSummaryMu.Unlock()
+			close(flight.done)
+		}()
+	}
+	s.maintSummaryMu.Unlock()
+
+	select {
+	case <-flight.done:
+		return cloneSummaryWithTask(flight.payload, s.getMaintRunner().snapshot())
+	case <-ctx.Done():
+		return cloneSummaryWithTask(s.computeMaintenanceSummaryBase(), s.getMaintRunner().snapshot())
+	}
+}
+
+func (s *Server) handleMaintenanceStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.getMaintRunner().snapshot())
+}
+
+func (s *Server) handleMaintenanceSummary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.getCachedMaintenanceSummary(r.Context()))
 }
 
 func (s *Server) handleCleanupOrphans(w http.ResponseWriter, r *http.Request) {
@@ -249,6 +335,7 @@ func (s *Server) handleCleanupOrphans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removed := s.cleanOrphanCovers()
+	s.invalidateMaintenanceSummaryCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"removed": removed,
 	})
@@ -476,6 +563,7 @@ func (s *Server) handleCleanupGenres(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleaned, normalized := s.cleanupGenresInternal()
+	s.invalidateMaintenanceSummaryCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"cleaned":    cleaned,
@@ -817,6 +905,140 @@ func (s *Server) handleEnrichMissingLyrics(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"started": true,
 		"total":   len(missing),
+		"task":    runner.snapshot(),
+	})
+}
+
+// POST /api/library/maintenance/replaygain (admin only)
+// Measures ReplayGain for all unmeasured local/WebDAV tracks in the background
+// with bounded concurrency (2 workers) and updates per-album average ReplayGainAlbum.
+func (s *Server) handleBatchReplayGain(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+
+	all := s.Store.ListTracks(model.TrackQuery{})
+	var targets []model.Track
+	for _, tr := range all {
+		if tr.Unavailable || tr.ReplayGainTrack != 0 {
+			continue
+		}
+		if tr.SourceType == "lx" || (tr.SourceType != model.SourceLocal && tr.SourceType != model.SourceWebDAV) {
+			continue
+		}
+		if strings.TrimSpace(tr.Location) == "" {
+			continue
+		}
+		targets = append(targets, tr)
+	}
+	if len(targets) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"started": false,
+			"total":   0,
+		})
+		return
+	}
+
+	runner := s.getMaintRunner()
+	if !runner.tryStart("replaygain", len(targets), fmt.Sprintf("正在后台测量 %d 首曲目的响度均衡…", len(targets))) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "已有后台曲库整理任务正在运行",
+			"task":  runner.snapshot(),
+		})
+		return
+	}
+
+	go func(work []model.Track) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				runner.finish(fmt.Sprintf("响度均衡测量异常中断：%v", rec))
+			}
+		}()
+
+		const workers = 2
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		var albumsMu sync.Mutex
+		touchedAlbums := make(map[string]bool)
+
+		for _, tr := range work {
+			wg.Add(1)
+			go func(target model.Track) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				defer cancel()
+
+				path, cleanup, err := s.materializeTrackSample(ctx, target, 80<<20)
+				if err != nil {
+					runner.advance(0)
+					return
+				}
+				gain, gErr := measureReplayGainFunc(ctx, s.Cfg.FFmpegPath, path)
+				cleanup()
+				if gErr != nil {
+					runner.advance(0)
+					return
+				}
+				if fresh, ferr := s.Store.GetTrack(target.ID); ferr == nil {
+					target = fresh
+				}
+				target.ReplayGainTrack = math.Round(gain*100) / 100
+				if err := s.Store.UpsertTrack(target); err != nil {
+					runner.advance(0)
+					return
+				}
+				if aid := strings.TrimSpace(target.AlbumID); aid != "" {
+					albumsMu.Lock()
+					touchedAlbums[aid] = true
+					albumsMu.Unlock()
+				}
+				runner.advance(1)
+			}(tr)
+		}
+		wg.Wait()
+
+		if len(touchedAlbums) > 0 {
+			byAlbum := make(map[string][]model.Track, len(touchedAlbums))
+			for _, tr := range s.Store.ListTracks(model.TrackQuery{}) {
+				if tr.Unavailable || tr.ReplayGainTrack == 0 {
+					continue
+				}
+				if touchedAlbums[tr.AlbumID] {
+					byAlbum[tr.AlbumID] = append(byAlbum[tr.AlbumID], tr)
+				}
+			}
+			for _, albumTracks := range byAlbum {
+				if len(albumTracks) == 0 {
+					continue
+				}
+				var sum float64
+				for _, tr := range albumTracks {
+					sum += tr.ReplayGainTrack
+				}
+				avg := math.Round((sum/float64(len(albumTracks)))*100) / 100
+				for _, tr := range albumTracks {
+					if tr.ReplayGainAlbum != avg {
+						tr.ReplayGainAlbum = avg
+						_ = s.Store.UpsertTrack(tr)
+					}
+				}
+			}
+		}
+
+		snap := runner.snapshot()
+		runner.finish(fmt.Sprintf("响度均衡测量完成：已测量 %d / %d 首", snap.Updated, snap.Total))
+	}(targets)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"started": true,
+		"total":   len(targets),
 		"task":    runner.snapshot(),
 	})
 }

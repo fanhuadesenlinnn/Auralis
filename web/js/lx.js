@@ -47,10 +47,30 @@ const SVG_MORE = '<svg class="svg-icon" viewBox="0 0 24 24" width="15" height="1
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+const LX_BATCH_TEST_CONCURRENCY = 2;
+const LX_BATCH_TEST_TIMEOUT_MS = 45000;
+
+function renderLxTestResult(box, r) {
+  if (!box) return;
+  const maxLabel = r?.highestQuality ? lxQualityLabel(r.highestQuality) : '—';
+  const declLabel = r?.declaredMaxQuality ? lxQualityLabel(r.declaredMaxQuality) : '';
+  const pills = (r?.platforms || []).map((p) => p.ok
+    ? `<span class="lx-test-pill is-ok" title="${esc(p.sampleTrack || '')} · ${p.latencyMs || 0}ms">${esc(p.sourceName)}: ${esc(lxQualityLabel(p.highestQuality))} ✓</span>`
+    : `<span class="lx-test-pill is-fail" title="${esc(p.error || '不可用')}">${esc(p.sourceName)}: 不可用</span>`).join('');
+  box.classList.remove('hidden');
+  box.classList.toggle('is-ok', Boolean(r?.ok));
+  box.classList.toggle('is-fail', !r?.ok);
+  const headline = r?.ok
+    ? `✓ 可用 · 实测最高音质：<strong>${esc(maxLabel)}</strong>${declLabel && declLabel !== maxLabel ? `（声明最高 ${esc(declLabel)}）` : ''} · ${r.latencyMs || 0}ms`
+    : `✕ ${esc(r?.summary || 'LX 源接口不可用')}`;
+  box.innerHTML = `<div class="lx-test-headline">${headline}</div>${pills ? `<div class="lx-test-platforms">${pills}</div>` : ''}`;
+}
+
 /** Build the compact LX card shown inside Settings > 媒体库与设置. */
 export function buildLxSettingsHtml(st, extraHtml = '') {
   const scripts = st?.scripts || [];
   const enabled = !!st?.enabled;
+  const showBatchBar = scripts.length > 0 && st?.nodeAvailable !== false;
   const cards = scripts.map((sc) => {
     const formatLabel = sc.format === 'musicfree' ? 'MusicFree' : 'LX';
     const caps = (sc.sources || []).map((s) => {
@@ -85,6 +105,10 @@ export function buildLxSettingsHtml(st, extraHtml = '') {
       </label>
     </div>
     ${st?.nodeAvailable === false ? '<p class="lx-warning">服务端未检测到 Node.js，LX 脚本宿主机不可用（需要 Node 18+）。</p>' : ''}
+    ${showBatchBar ? `<div class="lx-batch-test-bar">
+      <button type="button" class="btn btn-secondary btn-sm" id="lxBatchTestBtn">一键检测全部源</button>
+      <span id="lxBatchTestSummary" class="lx-batch-test-summary"></span>
+    </div>` : ''}
     <div class="lx-script-list">${cards || '<div class="lx-empty">还没有导入在线音源插件。支持自动识别 LX（洛雪）与 MusicFree 规范的 .js 音源插件，请粘贴脚本 URL 后点击「导入」。</div>'}</div>
     <div class="lx-import-row">
       <input id="lxImportUrl" type="url" placeholder="支持自动识别 LX（洛雪）与 MusicFree 规范的 .js 音源插件 URL" />
@@ -100,8 +124,24 @@ export function bindLxSettingsEvents(root, opts = {}) {
   const card = root.querySelector('#lxSettingsCard');
   if (!card) return;
   const toast = opts.toast || (() => {});
-  const rerender = opts.rerender || (() => {});
-  const reload = () => { clearLxCache(); if (opts.rerender) opts.rerender(); };
+  let batchRunning = false;
+  let batchMasterCtrl = null;
+  const activeScriptCtrls = new Set();
+
+  const abortBatchTest = () => {
+    if (batchMasterCtrl && !batchMasterCtrl.signal.aborted) {
+      batchMasterCtrl.abort();
+    }
+    activeScriptCtrls.forEach((ctrl) => {
+      try { ctrl.abort(); } catch {}
+    });
+  };
+
+  const reload = () => {
+    abortBatchTest();
+    clearLxCache();
+    if (opts.rerender) opts.rerender();
+  };
 
   card.querySelector('#lxGlobalToggle')?.addEventListener('change', async (e) => {
     try { await api.lxSetEnabled(e.target.checked); toast(e.target.checked ? '已启用 LX 在线音源' : '已关闭 LX 在线音源', 'success'); reload(); }
@@ -121,7 +161,158 @@ export function bindLxSettingsEvents(root, opts = {}) {
   card.querySelector('#lxImportBtn')?.addEventListener('click', () => importUrl(card.querySelector('#lxImportUrl')?.value));
   card.querySelector('#lxImportUrl')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); importUrl(e.currentTarget.value); } });
 
+  const batchBtn = card.querySelector('#lxBatchTestBtn');
+  const summaryEl = card.querySelector('#lxBatchTestSummary');
+
+  batchBtn?.addEventListener('click', async () => {
+    if (batchRunning) {
+      abortBatchTest();
+      return;
+    }
+    const testBtns = [...card.querySelectorAll('[data-lx-script-test]')];
+    if (!testBtns.length) return;
+
+    batchRunning = true;
+    const masterCtrl = new AbortController();
+    batchMasterCtrl = masterCtrl;
+    batchBtn.textContent = '停止检测';
+
+    const total = testBtns.length;
+    let completed = 0;
+    let okCount = 0;
+    let failCount = 0;
+    let bestQuality = '';
+    let bestRank = -1;
+    let cursor = 0;
+    const startedAt = Date.now();
+    const touchedIds = new Set();
+
+    const updateSummary = (final = false, aborted = false) => {
+      if (!summaryEl) return;
+      const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+      const bestPart = bestQuality ? ` · 最高实测 ${lxQualityLabel(bestQuality)}` : '';
+      if (!final) {
+        summaryEl.textContent = `检测中 (${completed}/${total})…`;
+      } else if (aborted) {
+        summaryEl.textContent = `已停止检测：已完成 ${completed}/${total}（${okCount} 可用 · ${failCount} 不可用${bestPart} · ${elapsedSec}s）`;
+      } else {
+        summaryEl.textContent = `检测完成：${okCount}/${total} 可用 · ${failCount} 不可用${bestPart} · ${elapsedSec}s`;
+      }
+    };
+
+    testBtns.forEach((b) => {
+      b.disabled = true;
+      const id = b.dataset.lxScriptTest;
+      const box = card.querySelector(`[data-lx-test-result="${CSS.escape(id)}"]`);
+      if (box) {
+        box.classList.remove('hidden', 'is-ok', 'is-fail');
+        box.innerHTML = '<span class="lx-test-loading">排队中…</span>';
+      }
+    });
+    updateSummary(false);
+
+    const runWorker = async () => {
+      while (!masterCtrl.signal.aborted && card.isConnected) {
+        const idx = cursor++;
+        if (idx >= total) break;
+        const btn = testBtns[idx];
+        const id = btn.dataset.lxScriptTest;
+        touchedIds.add(id);
+        const box = card.querySelector(`[data-lx-test-result="${CSS.escape(id)}"]`);
+        btn.textContent = '检测中…';
+        if (box) {
+          box.classList.remove('hidden', 'is-ok', 'is-fail');
+          box.innerHTML = '<span class="lx-test-loading">检测中…</span>';
+        }
+
+        const scriptCtrl = new AbortController();
+        let timedOut = false;
+        const onMasterAbort = () => scriptCtrl.abort();
+        masterCtrl.signal.addEventListener('abort', onMasterAbort, { once: true });
+        const timeoutId = setTimeout(() => {
+          timedOut = true;
+          scriptCtrl.abort();
+        }, LX_BATCH_TEST_TIMEOUT_MS);
+        activeScriptCtrls.add(scriptCtrl);
+
+        try {
+          const r = await api.lxTestSource(id, scriptCtrl.signal);
+          if (masterCtrl.signal.aborted) break;
+          completed += 1;
+          if (r?.ok) {
+            okCount += 1;
+            if (r.highestQuality) {
+              const rank = lxQualityRank(r.highestQuality);
+              if (rank > bestRank) {
+                bestRank = rank;
+                bestQuality = r.highestQuality;
+              }
+            }
+          } else {
+            failCount += 1;
+          }
+          renderLxTestResult(box, r || { ok: false, summary: 'LX 源接口不可用' });
+        } catch (err) {
+          if (masterCtrl.signal.aborted && !timedOut) {
+            if (box) {
+              box.classList.remove('is-ok', 'is-fail');
+              box.innerHTML = '<span class="lx-test-loading">已取消检测</span>';
+            }
+            break;
+          }
+          completed += 1;
+          failCount += 1;
+          const msg = timedOut
+            ? '检测超时（超过 45 秒未响应）'
+            : (err?.message || 'LX 源接口测试失败');
+          if (box) {
+            box.classList.remove('hidden', 'is-ok');
+            box.classList.add('is-fail');
+            box.innerHTML = `<div class="lx-test-headline">✕ ${esc(msg)}</div>`;
+          }
+        } finally {
+          clearTimeout(timeoutId);
+          masterCtrl.signal.removeEventListener('abort', onMasterAbort);
+          activeScriptCtrls.delete(scriptCtrl);
+          btn.textContent = '测试';
+          if (!masterCtrl.signal.aborted) updateSummary(false);
+        }
+      }
+    };
+
+    try {
+      const workerCount = Math.min(LX_BATCH_TEST_CONCURRENCY, total);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      const wasAborted = masterCtrl.signal.aborted;
+      if (wasAborted) {
+        testBtns.forEach((b) => {
+          const id = b.dataset.lxScriptTest;
+          if (touchedIds.has(id)) return;
+          const box = card.querySelector(`[data-lx-test-result="${CSS.escape(id)}"]`);
+          if (box) {
+            box.classList.remove('is-ok', 'is-fail');
+            box.innerHTML = '<span class="lx-test-loading">已取消检测</span>';
+          }
+        });
+      }
+      batchRunning = false;
+      if (batchMasterCtrl === masterCtrl) batchMasterCtrl = null;
+      activeScriptCtrls.clear();
+      batchBtn.textContent = '一键检测全部源';
+      testBtns.forEach((b) => {
+        b.disabled = false;
+        b.textContent = '测试';
+      });
+      updateSummary(true, wasAborted);
+      if (!wasAborted && card.isConnected) {
+        toast(`批量检测完成：${okCount}/${total} 个音源可用`, okCount > 0 ? 'success' : 'error');
+      }
+    }
+  });
+
   card.querySelectorAll('[data-lx-script-test]').forEach((btn) => btn.addEventListener('click', async () => {
+    if (batchRunning) return;
     const id = btn.dataset.lxScriptTest;
     const box = card.querySelector(`[data-lx-test-result="${CSS.escape(id)}"]`);
     btn.disabled = true; btn.textContent = '测试中…';
@@ -132,18 +323,7 @@ export function bindLxSettingsEvents(root, opts = {}) {
     try {
       const r = await api.lxTestSource(id);
       const maxLabel = r.highestQuality ? lxQualityLabel(r.highestQuality) : '—';
-      const declLabel = r.declaredMaxQuality ? lxQualityLabel(r.declaredMaxQuality) : '';
-      const pills = (r.platforms || []).map((p) => p.ok
-        ? `<span class="lx-test-pill is-ok" title="${esc(p.sampleTrack || '')} · ${p.latencyMs || 0}ms">${esc(p.sourceName)}: ${esc(lxQualityLabel(p.highestQuality))} ✓</span>`
-        : `<span class="lx-test-pill is-fail" title="${esc(p.error || '不可用')}">${esc(p.sourceName)}: 不可用</span>`).join('');
-      if (box) {
-        box.classList.toggle('is-ok', Boolean(r.ok));
-        box.classList.toggle('is-fail', !r.ok);
-        const headline = r.ok
-          ? `✓ 可用 · 实测最高音质：<strong>${esc(maxLabel)}</strong>${declLabel && declLabel !== maxLabel ? `（声明最高 ${esc(declLabel)}）` : ''} · ${r.latencyMs || 0}ms`
-          : `✕ ${esc(r.summary || 'LX 源接口不可用')}`;
-        box.innerHTML = `<div class="lx-test-headline">${headline}</div>${pills ? `<div class="lx-test-platforms">${pills}</div>` : ''}`;
-      }
+      renderLxTestResult(box, r);
       toast(r.ok ? `LX 源「${r.scriptName}」测试通过，实测最高音质：${maxLabel}` : (r.summary || 'LX 源测试未通过'), r.ok ? 'success' : 'error');
     } catch (err) {
       const msg = err?.message || 'LX 源接口测试失败';
@@ -154,7 +334,10 @@ export function bindLxSettingsEvents(root, opts = {}) {
       }
       toast(msg, 'error');
     } finally {
-      btn.disabled = false; btn.textContent = '测试';
+      if (!batchRunning) {
+        btn.disabled = false;
+        btn.textContent = '测试';
+      }
     }
   }));
   card.querySelectorAll('[data-lx-script-toggle]').forEach((btn) => btn.addEventListener('click', async () => {

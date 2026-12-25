@@ -1169,9 +1169,9 @@ func (s *Server) executeSaveFromExternalURL(
 			return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("创建 YouTube 临时目录失败: %w", mkErr)
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		path, dlErr := runYtdlpDownload(ctx, "https://music.youtube.com/watch?v="+vid, dir, s.getOutboundProxyRaw())
+		path, dlErr := ytdlpDownloadRunner(withYtdlpServer(ctx, s), "https://music.youtube.com/watch?v="+vid, dir, s.getOutboundProxyRaw())
 		if dlErr != nil {
-			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("YouTube 音频下载失败: %w", dlErr)
+			return saveToLibraryResult{}, http.StatusBadGateway, wrapYouTubeDownloadErr(dlErr)
 		}
 		f, openErr := os.Open(path)
 		if openErr != nil {
@@ -1336,6 +1336,9 @@ func (s *Server) executeSaveFromExternalURL(
 		}
 		if err := s.WebDAV.EnsureDir(ctx, targetSrc, relParts); err != nil {
 			return saveToLibraryResult{}, http.StatusBadGateway, fmt.Errorf("创建 WebDAV 目录失败: %w", err)
+		}
+		if len(relParts) > 0 {
+			s.invalidateDownloadTargetCaches()
 		}
 		audioParts := append(append([]string{}, relParts...), baseName+ext)
 		targetURL, err := webdav.JoinURL(targetSrc.URL, audioParts...)
@@ -1557,6 +1560,9 @@ func (s *Server) executeSaveFromExternalURL(
 	}
 	if err := os.MkdirAll(absTargetDir, 0o755); err != nil {
 		return saveToLibraryResult{}, http.StatusInternalServerError, fmt.Errorf("创建目标目录失败: %w", err)
+	}
+	if len(relParts) > 0 {
+		s.invalidateDownloadTargetCaches()
 	}
 	finalPath := filepath.Join(absTargetDir, baseName+ext)
 	absFinal, err := filepath.Abs(finalPath)

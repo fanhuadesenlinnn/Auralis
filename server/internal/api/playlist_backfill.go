@@ -801,6 +801,7 @@ func (m *downloadManager) tryTier2FallbackDownload(
 
 	if extCfg.YTMEnabled {
 		triedYTIDs := make(map[string]bool)
+		ytAuthFailed := false
 		if hits, err := searchYouTubeMusic(ctx, m.srv.overseasHTTPClient(12*time.Second), query, 8); err == nil {
 			for _, cand := range rankExt(hits) {
 				if ctx.Err() != nil {
@@ -811,14 +812,19 @@ func (m *downloadManager) tryTier2FallbackDownload(
 					return res, nil
 				} else {
 					downloadErr = dErr
+					if errors.Is(dErr, errYouTubeAuthRequired) {
+						ytAuthFailed = true
+						break
+					}
 				}
 			}
 		} else {
 			searchErr = err
 		}
 
-		// Only supplement with YouTube Videos if YTM Official Songs yielded no downloadable match.
-		if ctx.Err() == nil {
+		// Only supplement with YouTube Videos if YTM Official Songs yielded no downloadable match
+		// and YouTube did not already reject requests with an auth/bot-check failure.
+		if ctx.Err() == nil && !ytAuthFailed {
 			if videoHits, err := searchYouTubeVideos(ctx, m.srv.overseasHTTPClient(12*time.Second), query, 8); err == nil {
 				filtered := make([]extAudioHit, 0, len(videoHits))
 				for _, vh := range videoHits {
@@ -834,6 +840,9 @@ func (m *downloadManager) tryTier2FallbackDownload(
 						return res, nil
 					} else {
 						downloadErr = dErr
+						if errors.Is(dErr, errYouTubeAuthRequired) {
+							break
+						}
 					}
 				}
 			} else if searchErr == nil {

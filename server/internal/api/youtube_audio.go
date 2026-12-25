@@ -226,7 +226,7 @@ func (s *Server) downloadAndCacheYoutubeAudio(ctx context.Context, dir, videoID 
 
 	got, dlErr := ytdlpDownloadRunner(withYtdlpServer(ctx, s), "https://music.youtube.com/watch?v="+videoID, tmp, s.getOutboundProxyRaw())
 	if dlErr != nil {
-		return "", fmt.Errorf("YouTube 音频下载失败：%w", dlErr)
+		return "", wrapYouTubeDownloadErr(dlErr)
 	}
 
 	ext := strings.ToLower(filepath.Ext(got))

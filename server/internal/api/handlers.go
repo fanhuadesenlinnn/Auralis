@@ -58,6 +58,28 @@ type coverFlight struct {
 	ok   bool
 }
 
+const (
+	webdavSubDirCacheTTL  = 60 * time.Second
+	webdavListCallTimeout = 3 * time.Second
+	dirWritableCacheTTL   = 30 * time.Second
+)
+
+type webdavSubDirCacheEntry struct {
+	subDirs   []string
+	expiresAt time.Time
+}
+
+type webdavSubDirFlight struct {
+	done    chan struct{}
+	subDirs []string
+	err     error
+}
+
+type dirWritableCacheEntry struct {
+	writable  bool
+	expiresAt time.Time
+}
+
 // ScanState represents the live progress and last outcome of library scanning.
 type ScanState struct {
 	Running    bool              `json:"running"`
@@ -90,11 +112,21 @@ type Server struct {
 	scanState          ScanState
 	loginMu            sync.Mutex
 	loginFails         map[string][]time.Time
-	coverMu            sync.Mutex
-	coverFlights       map[string]*coverFlight
-	coverNeg           map[string]time.Time
-	extractSweepCancel context.CancelFunc
-	extractSweepWg     sync.WaitGroup
+	coverMu             sync.Mutex
+	coverFlights        map[string]*coverFlight
+	coverNeg            map[string]time.Time
+	dlTargetMu          sync.Mutex
+	webdavSubDirCache   map[string]webdavSubDirCacheEntry
+	webdavSubDirFlights map[string]*webdavSubDirFlight
+	dirWritableCache    map[string]dirWritableCacheEntry
+	dlTargetGen         uint64
+	maintSummaryMu      sync.Mutex
+	maintSummaryCache   map[string]any
+	maintSummaryExp     time.Time
+	maintSummaryGen     uint64
+	maintSummaryFlight  *maintSummaryFlight
+	extractSweepCancel  context.CancelFunc
+	extractSweepWg      sync.WaitGroup
 }
 
 // NewServer creates an API server instance.
@@ -265,23 +297,33 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.Cfg.APIAuthEnabled {
+		avatarUser := s.Cfg.AdminUser
+		if strings.TrimSpace(avatarUser) == "" {
+			avatarUser = "admin"
+		}
+		hasAvatar, avatarURL := s.userAvatarInfo(avatarUser)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authEnabled":   false,
 			"authenticated": true,
 			"user": map[string]any{
-				"username": s.Cfg.AdminUser,
-				"role":     model.RoleAdmin,
+				"username":  s.Cfg.AdminUser,
+				"role":      model.RoleAdmin,
+				"hasAvatar": hasAvatar,
+				"avatarUrl": avatarURL,
 			},
 		})
 		return
 	}
 	if u, ok := s.authenticateRequest(r); ok {
+		hasAvatar, avatarURL := s.userAvatarInfo(u.Username)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authEnabled":   true,
 			"authenticated": true,
 			"user": map[string]any{
-				"username": u.Username,
-				"role":     u.Role,
+				"username":  u.Username,
+				"role":      u.Role,
+				"hasAvatar": hasAvatar,
+				"avatarUrl": avatarURL,
 			},
 		})
 		return
@@ -405,11 +447,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	s.clearLoginFail(ip)
 	token, exp := s.Sessions.Sign(u.Username, u.Role, u.Password)
 	s.Sessions.SetCookie(w, r, token, exp)
+	hasAvatar, avatarURL := s.userAvatarInfo(u.Username)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
 		"user": map[string]any{
-			"username": u.Username,
-			"role":     u.Role,
+			"username":  u.Username,
+			"role":      u.Role,
+			"hasAvatar": hasAvatar,
+			"avatarUrl": avatarURL,
 		},
 	})
 }
@@ -432,6 +477,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/auth/me", s.handleAuthMe)
 	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("/api/auth/avatar", s.protect(s.handleAuthAvatar))
 	mux.HandleFunc("/api/library/scan", s.requireAdmin(s.handleScan))
 	mux.HandleFunc("/api/library/scan/status", s.protect(s.handleScanStatus))
 	mux.HandleFunc("/api/library/duplicates", s.protect(s.handleDuplicates))
@@ -446,7 +492,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/audit/repair", s.requireAdmin(s.handleLibraryAuditRepair))
 	mux.HandleFunc("/api/library/maintenance/summary", s.requireAdmin(s.handleMaintenanceSummary))
 	mux.HandleFunc("/api/library/maintenance/status", s.protect(s.handleMaintenanceStatus))
+	mux.HandleFunc("/api/library/maintenance/replaygain", s.requireAdmin(s.handleBatchReplayGain))
 	mux.HandleFunc("/api/library/cleanup-orphans", s.requireAdmin(s.handleCleanupOrphans))
+	mux.HandleFunc("/api/settings/bootstrap", s.protect(s.handleSettingsBootstrap))
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
 	mux.HandleFunc("/api/settings/ext-sources", s.requireAdmin(s.handleExtSourcesSettings))
@@ -477,7 +525,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/downloads/retry-failed", s.requireAdmin(s.handleDownloadsRetryFailed))
 	mux.HandleFunc("/api/downloads/", s.protect(s.handleDownloadByID))
 	mux.HandleFunc("/api/users", s.requireAdmin(s.handleUsers))
-	mux.HandleFunc("/api/users/", s.requireAdmin(s.handleUserByName))
+	mux.HandleFunc("/api/users/", s.protect(s.handleUserByName))
 	mux.HandleFunc("/api/stream/", s.protect(s.handleStream))
 	mux.HandleFunc("/api/lyrics/", s.protect(s.handleLyrics))
 	mux.HandleFunc("/api/cover/proxy", s.protect(s.handleCoverProxy))
@@ -768,6 +816,7 @@ func (s *Server) finishScan(start time.Time, errs []string) model.ScanResult {
 	}
 	s.scanMu.Unlock()
 	s.clearCoverNegativeCache()
+	s.invalidateMaintenanceSummaryCache()
 	return res
 }
 
@@ -1837,13 +1886,9 @@ func (s *Server) writePlaceholderCover(w http.ResponseWriter, title, subtitle st
 	_, _ = io.WriteString(w, svg)
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+func (s *Server) buildHealthPayload() map[string]any {
 	tracks, albums, artists, sources := s.Store.Counts()
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"status":      "ok",
 		"version":     s.Cfg.Version,
 		"storeDriver": s.Cfg.StoreDriver,
@@ -1852,7 +1897,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"artistCount": artists,
 		"sourceCount": sources,
 		"timestamp":   time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.buildHealthPayload())
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
@@ -2447,6 +2500,7 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.invalidateCoverCache(id)
+		s.invalidateMaintenanceSummaryCache()
 		delFile := strings.TrimSpace(r.URL.Query().Get("deleteFile"))
 		fileDeleted := false
 		if delFile == "1" || strings.EqualFold(delFile, "true") {
@@ -3388,6 +3442,7 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		s.invalidateDownloadTargetCaches()
 		writeJSON(w, http.StatusCreated, saved.Masked())
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3561,6 +3616,7 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		s.invalidateDownloadTargetCaches()
 		writeJSON(w, http.StatusOK, saved.Masked())
 	case http.MethodDelete:
 		existing, err := s.Store.GetSource(id)
@@ -3576,6 +3632,7 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
+		s.invalidateDownloadTargetCaches()
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3585,12 +3642,7 @@ func (s *Server) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		raw := s.Store.ListUsers()
-		out := make([]model.User, 0, len(raw))
-		for _, u := range raw {
-			out = append(out, u.Masked())
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"users": out})
+		writeJSON(w, http.StatusOK, map[string]any{"users": s.listUsersWithAvatar()})
 	case http.MethodPost:
 		var req struct {
 			Username string         `json:"username"`
@@ -3625,6 +3677,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		s.invalidateDownloadTargetCaches()
 		writeJSON(w, http.StatusCreated, saved.Masked())
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3632,11 +3685,24 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUserByName(w http.ResponseWriter, r *http.Request) {
-	uname := strings.TrimPrefix(r.URL.Path, "/api/users/")
-	if uname == "" || strings.Contains(uname, "/") {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/users/")
+	if rest == "" {
 		http.NotFound(w, r)
 		return
 	}
+	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "avatar" {
+		s.handleGetUserAvatar(w, r, parts[0])
+		return
+	}
+	if !s.ensureAdmin(w, r) {
+		return
+	}
+	if len(parts) != 1 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	uname := parts[0]
 	if r.Method != http.MethodDelete {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -3648,6 +3714,9 @@ func (s *Server) handleUserByName(w http.ResponseWriter, r *http.Request) {
 	if err := s.Store.DeleteUser(uname); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
 		return
+	}
+	if p, ok := s.avatarFilePath(uname); ok {
+		_ = os.Remove(p)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -3926,6 +3995,193 @@ type downloadTargetInfo struct {
 	SubDirs         []string `json:"subDirs"`
 }
 
+func (s *Server) invalidateDownloadTargetCaches() {
+	if s == nil {
+		return
+	}
+	s.dlTargetMu.Lock()
+	s.dlTargetGen++
+	s.webdavSubDirCache = nil
+	s.dirWritableCache = nil
+	s.dlTargetMu.Unlock()
+}
+
+func (s *Server) cachedIsDirWritable(dir string) bool {
+	key := filepath.Clean(dir)
+	now := time.Now()
+	s.dlTargetMu.Lock()
+	if s.dirWritableCache != nil {
+		if ent, ok := s.dirWritableCache[key]; ok && now.Before(ent.expiresAt) {
+			s.dlTargetMu.Unlock()
+			return ent.writable
+		}
+	}
+	gen := s.dlTargetGen
+	s.dlTargetMu.Unlock()
+
+	writable := isDirWritable(dir)
+
+	s.dlTargetMu.Lock()
+	if s.dlTargetGen == gen {
+		if s.dirWritableCache == nil {
+			s.dirWritableCache = make(map[string]dirWritableCacheEntry)
+		}
+		s.dirWritableCache[key] = dirWritableCacheEntry{
+			writable:  writable,
+			expiresAt: time.Now().Add(dirWritableCacheTTL),
+		}
+	}
+	s.dlTargetMu.Unlock()
+	return writable
+}
+
+func (s *Server) cachedWebDAVListSubDirs(ctx context.Context, src model.Source) []string {
+	if s.WebDAV == nil {
+		return make([]string, 0)
+	}
+	key := src.ID + "|" + src.URL + "|" + src.Username
+	now := time.Now()
+
+	s.dlTargetMu.Lock()
+	if s.webdavSubDirCache != nil {
+		if ent, ok := s.webdavSubDirCache[key]; ok && now.Before(ent.expiresAt) {
+			out := append([]string(nil), ent.subDirs...)
+			s.dlTargetMu.Unlock()
+			if out == nil {
+				return make([]string, 0)
+			}
+			return out
+		}
+	}
+	if s.webdavSubDirFlights == nil {
+		s.webdavSubDirFlights = make(map[string]*webdavSubDirFlight)
+	}
+	flight, inFlight := s.webdavSubDirFlights[key]
+	if !inFlight {
+		gen := s.dlTargetGen
+		flight = &webdavSubDirFlight{done: make(chan struct{})}
+		s.webdavSubDirFlights[key] = flight
+		go func() {
+			callCtx, cancel := context.WithTimeout(context.Background(), webdavListCallTimeout)
+			defer cancel()
+			subDirs, err := s.WebDAV.ListSubDirs(callCtx, src)
+			if err != nil || subDirs == nil {
+				subDirs = make([]string, 0)
+			}
+			flight.subDirs = subDirs
+			flight.err = err
+			s.dlTargetMu.Lock()
+			if err == nil && s.dlTargetGen == gen {
+				if s.webdavSubDirCache == nil {
+					s.webdavSubDirCache = make(map[string]webdavSubDirCacheEntry)
+				}
+				s.webdavSubDirCache[key] = webdavSubDirCacheEntry{
+					subDirs:   append([]string(nil), subDirs...),
+					expiresAt: time.Now().Add(webdavSubDirCacheTTL),
+				}
+			}
+			if s.webdavSubDirFlights[key] == flight {
+				delete(s.webdavSubDirFlights, key)
+			}
+			s.dlTargetMu.Unlock()
+			close(flight.done)
+		}()
+	}
+	s.dlTargetMu.Unlock()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil || flight.subDirs == nil {
+			return make([]string, 0)
+		}
+		return append([]string(nil), flight.subDirs...)
+	case <-ctx.Done():
+		return make([]string, 0)
+	}
+}
+
+func (s *Server) handleSettingsBootstrap(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	isAdmin := true
+	if s.Cfg.APIAuthEnabled {
+		u, ok := r.Context().Value(ctxUserKey).(model.User)
+		isAdmin = ok && u.Role == model.RoleAdmin
+	}
+
+	sources := make([]model.Source, 0)
+	users := make([]userWithAvatar, 0)
+	lxStatus := map[string]any{
+		"enabled":       false,
+		"scripts":       []lxsource.Script{},
+		"nodeAvailable": false,
+	}
+	network := map[string]any{
+		"proxyUrl":       "",
+		"configured":     false,
+		"hasCredentials": false,
+		"scope":          []string{"spotify", "apple_music", "itunes", "lrclib"},
+	}
+	extSources := defaultExtSourcesConfig()
+	youtubeCookies := youtubeCookiesStatusResponse{
+		Configured: false,
+		Status:     "unconfigured",
+	}
+	acoustid := map[string]any{
+		"client":  "",
+		"fromEnv": false,
+	}
+
+	if isAdmin {
+		rawSources := s.Store.ListSources()
+		sources = make([]model.Source, 0, len(rawSources))
+		for _, src := range rawSources {
+			sources = append(sources, src.Masked())
+		}
+		users = s.listUsersWithAvatar()
+		if s.LX != nil {
+			st := s.LX.Snapshot()
+			scripts := st.Scripts
+			if scripts == nil {
+				scripts = []lxsource.Script{}
+			}
+			lxStatus = map[string]any{
+				"enabled":       st.Enabled,
+				"scripts":       scripts,
+				"nodeAvailable": nodeAvailable(),
+			}
+		}
+		rawProxy := s.getOutboundProxyRaw()
+		network = map[string]any{
+			"proxyUrl":       maskProxyURL(rawProxy),
+			"configured":     rawProxy != "",
+			"hasCredentials": strings.Contains(rawProxy, "@"),
+			"scope":          []string{"spotify", "apple_music", "itunes", "lrclib"},
+		}
+		extSources = s.getExtSourcesConfig()
+		youtubeCookies = s.getYouTubeCookiesStatus()
+		storedAcoustid, _ := s.Store.GetMeta("acoustid_client")
+		acoustid = map[string]any{
+			"client":  storedAcoustid,
+			"fromEnv": strings.TrimSpace(os.Getenv("ACOUSTID_CLIENT")) != "",
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sources":        sources,
+		"subsonicInfo":   s.buildSubsonicInfoPayload(r),
+		"users":          users,
+		"lxStatus":       lxStatus,
+		"health":         s.buildHealthPayload(),
+		"network":        network,
+		"extSources":     extSources,
+		"youtubeCookies": youtubeCookies,
+		"acoustid":       acoustid,
+	})
+}
+
 func (s *Server) handleDownloadTargets(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3938,7 +4194,7 @@ func (s *Server) handleDownloadTargets(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if src.Type == model.SourceLocal && strings.TrimSpace(src.Path) != "" {
-			writable := isDirWritable(src.Path)
+			writable := s.cachedIsDirWritable(src.Path)
 			subDirs := make([]string, 0)
 			if entries, err := os.ReadDir(src.Path); err == nil {
 				for _, e := range entries {
@@ -3960,13 +4216,7 @@ func (s *Server) handleDownloadTargets(w http.ResponseWriter, r *http.Request) {
 				SubDirs:         subDirs,
 			})
 		} else if src.Type == model.SourceWebDAV && strings.TrimSpace(src.URL) != "" {
-			subDirs, err := s.WebDAV.ListSubDirs(r.Context(), src)
-			if err != nil {
-				subDirs = make([]string, 0)
-			}
-			if subDirs == nil {
-				subDirs = make([]string, 0)
-			}
+			subDirs := s.cachedWebDAVListSubDirs(r.Context(), src)
 			targets = append(targets, downloadTargetInfo{
 				ID:              src.ID,
 				Name:            src.Name,
@@ -4031,12 +4281,8 @@ func decodeTrackSnapshot(r *http.Request, id string) (model.TrackSnapshot, bool)
 	}, true
 }
 
-func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
+func (s *Server) buildSubsonicInfoPayload(r *http.Request) map[string]any {
+	return map[string]any{
 		"serverUrl":   s.Cfg.PublicURL,
 		"username":    s.currentUsername(r),
 		"hasPassword": true,
@@ -4083,7 +4329,15 @@ func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {
 			"/rest/scrobble.view",
 			"/rest/getOpenSubsonicExtensions.view",
 		},
-	})
+	}
+}
+
+func (s *Server) handleSubsonicInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.buildSubsonicInfoPayload(r))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

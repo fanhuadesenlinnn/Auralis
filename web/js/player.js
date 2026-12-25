@@ -31,13 +31,18 @@ async function describeMediaError(el) {
   return `${named}${code ? `（MediaError ${code}）` : ''}${browserMsg}${probe}`;
 }
 
-export const EQ_BANDS = [60, 230, 910, 3600, 14000];
+export const EQ_BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const EQ_PRESETS = {
-  flat: [0, 0, 0, 0, 0],
-  bass: [5, 3, 0, -1, 1],
-  vocal: [-2, 1, 4, 3, 0],
-  acoustic: [2, 1, 1, 3, 2],
-  electronic: [4, 2, -1, 2, 4],
+  off: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  pop: [-1.5, -1, 0, 2, 4, 4, 2, 0, -1, -1.5],
+  rock: [4.5, 3.5, 2.5, 1, -0.5, -1, 0.5, 2.5, 3.5, 4.5],
+  vocal: [-2, -2.5, -1.5, 1, 3.5, 4, 3.5, 2, 0, -1.5],
+  bass: [5.5, 4.5, 3.5, 2, 0.5, 0, 0, 0, 0, 0],
+  acoustic: [3.5, 3, 2.5, 1, 2, 1.5, 2.5, 3, 2.5, 2],
+  classical: [3.5, 3, 2, 1.5, -1, -1, 0, 2, 3, 3.5],
+  jazz: [3, 2.5, 1, 1.5, -1.5, -1.5, 0, 1.5, 2.5, 3],
+  electronic: [4.5, 4, 1.5, 0, -2, 1.5, 1, 1.5, 4, 4.5],
+  lateNight: [2.5, 2, 1.5, 1, 0.5, 0, -1, -1.5, -2.5, -3],
 };
 
 function clampEQGains(gains) {
@@ -68,7 +73,7 @@ function extractUrl(resolved) {
 /**
  * Audio playback controller with:
  * - Dual <audio> preloading for Gapless playback & optional Crossfade (0-8s, desktop)
- * - ReplayGain loudness normalization + 5-band WebAudio EQ + Limiter (desktop-only)
+ * - ReplayGain loudness normalization + 10-band WebAudio EQ with True Original-Sound Bypass (desktop-only)
  * - LX stream auto-refresh, dead-track auto-skip with circuit breaker, unified quality switching
  * - Accurate elapsed-time scrobbling, sleep timer fade-out, playback rate, queue undo, auto-continue
  */
@@ -97,7 +102,9 @@ export class Player {
     this.musicPlaybackRate = parseSavedRate(rawMusicRate, 1.0);
     this.podcastPlaybackRate = parseSavedRate(localStorage.getItem('openmusic_podcast_speed'), 1.25);
     this.playbackRate = this.musicPlaybackRate;
-    this.voiceBoost = localStorage.getItem('openmusic_voice_boost') === 'true';
+    this.voiceBoost = false;
+    try { localStorage.removeItem('openmusic_voice_boost'); } catch {}
+    this._loadSeq = 0;
 
     // Auto-continue / Radio when queue ends
     this.autoContinue = localStorage.getItem('openmusic_auto_continue') !== 'false';
@@ -143,13 +150,12 @@ export class Player {
     this._lxRefreshAttemptedFor = null;
     this._lxRefreshing = false;
 
-    // Desktop-only Web Audio API graph: ReplayGain + 5-band EQ + Voice Boost + Limiter
+    // Desktop-only Web Audio API graph: ReplayGain + 10-band EQ (with true bypass) + conditional Limiter
     this.audioCtx = null;
     this.gainNodes = [null, null];
     this.eqFilters = [];
-    this.voiceBoostLowCut = null;
-    this.voiceBoostPresence = null;
     this.limiterNode = null;
+    this._graphRouteKey = null;
     this.isMobile = this.detectMobileBrowser();
     this._loadSavedEQ();
 
@@ -169,7 +175,9 @@ export class Player {
 
       el.addEventListener('loadstart', () => {
         if (idx !== this.activeDeckIdx) return;
-        this._setBuffering(true);
+        if (!this._restoringSession && !el.paused) {
+          this._setBuffering(true);
+        }
         this.emitBufferUpdate(el);
       });
       el.addEventListener('timeupdate', () => {
@@ -179,6 +187,9 @@ export class Player {
       el.addEventListener('loadedmetadata', () => {
         if (idx !== this.activeDeckIdx) return;
         this._restoringSession = false;
+        if (el.paused) {
+          this._setBuffering(false);
+        }
         el.playbackRate = this.playbackRate;
         this.applyPendingRestoreSeek(el, false);
         const reportTime = this._pendingRestorePos > 0 && (el.currentTime || 0) < 0.5
@@ -206,13 +217,20 @@ export class Player {
       el.addEventListener('stalled', () => {
         if (idx !== this.activeDeckIdx) return;
         this._flushPlayedElapsed();
-        this._setBuffering(!el.paused);
+        if (!el.paused && el.readyState < 3) {
+          this._setBuffering(true);
+        }
         this.emitBufferUpdate(el);
       });
       el.addEventListener('canplay', () => {
         if (idx !== this.activeDeckIdx) return;
         this._setBuffering(false);
         this.applyPendingRestoreSeek(el, true);
+        this.emitBufferUpdate(el);
+      });
+      el.addEventListener('canplaythrough', () => {
+        if (idx !== this.activeDeckIdx) return;
+        this._setBuffering(false);
         this.emitBufferUpdate(el);
       });
       el.addEventListener('playing', () => {
@@ -230,6 +248,9 @@ export class Player {
       el.addEventListener('seeked', () => {
         if (idx !== this.activeDeckIdx) return;
         if (!el.paused) this._lastPlayTickTs = Date.now();
+        if (el.readyState >= 3) {
+          this._setBuffering(false);
+        }
         this.cb.onTimeUpdate?.(el.currentTime, el.duration);
         this.emitBufferUpdate(el);
         this.updatePositionState(el, true);
@@ -361,14 +382,44 @@ export class Player {
     }
   }
 
+  _isIgnorablePlayError(err, seq) {
+    if (seq !== undefined && seq !== this._loadSeq) return true;
+    if (!err) return true;
+    if (err.name === 'AbortError') return true;
+    if (String(err.message || '').includes('interrupted by a new load request')) return true;
+    return false;
+  }
+
+  _handlePlayRejection(err, seq, prefix = '播放受阻') {
+    if (this._isIgnorablePlayError(err, seq)) return;
+    if (err?.name === 'NotAllowedError') {
+      this.cb.onError?.('浏览器阻止了自动播放，请点击播放按钮继续');
+      return;
+    }
+    this.cb.onError?.(`${prefix}: ${err?.message || '请点击播放按钮'}`);
+  }
+
+  _isSameOriginApiUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    if (url.startsWith('/api/')) return true;
+    try {
+      const u = new URL(url, window.location.href);
+      return u.origin === window.location.origin && u.pathname.startsWith('/api/');
+    } catch {
+      return false;
+    }
+  }
+
   async _tryRefreshLxTrack(track, resumePos = 0, shouldPlay = true) {
     if (!track || track.sourceType !== 'lx' || typeof this.cb.refreshTrackUrl !== 'function') {
       return false;
     }
     if (this._lxRefreshing) return false;
+    const seq = ++this._loadSeq;
     this._lxRefreshing = true;
     try {
       const resolved = await this.cb.refreshTrackUrl(track, this.quality);
+      if (seq !== this._loadSeq) return false;
       const url = extractUrl(resolved);
       if (!url) return false;
       if (this.currentTrack()?.id !== track.id) return false;
@@ -381,7 +432,12 @@ export class Player {
       }
       this.audio.load();
       if (shouldPlay) {
-        await this.audio.play();
+        try {
+          await this.audio.play();
+        } catch (err) {
+          if (this._isIgnorablePlayError(err, seq)) return false;
+          throw err;
+        }
       }
       return true;
     } catch {
@@ -472,6 +528,7 @@ export class Player {
   }
 
   async reloadCurrentQuality() {
+    const seq = ++this._loadSeq;
     this.cancelCrossfade();
     const track = this.currentTrack();
     if (!track) {
@@ -490,11 +547,13 @@ export class Player {
         return false;
       }
       const ok = await this._tryRefreshLxTrack(track, pos, wasPlaying);
+      if (this.currentTrack()?.id !== track.id) return false;
       this.cb.onQualityChange?.(this.quality, track);
       return ok;
     }
 
     const url = await this.resolveUrl(track);
+    if (seq !== this._loadSeq) return false;
     this.setDeckUrl(this.activeDeckIdx, url);
     this.audio.volume = this.muted ? 0 : this.volume;
     this.audio.playbackRate = this.playbackRate;
@@ -505,7 +564,7 @@ export class Player {
     this.audio.load();
     if (wasPlaying) {
       this.audio.play().catch((err) => {
-        this.cb.onError?.(`音质切换后播放受阻: ${err.message || '请点击播放按钮'}`);
+        this._handlePlayRejection(err, seq, '音质切换后播放受阻');
       });
     }
     this.cb.onQualityChange?.(this.quality, track);
@@ -571,104 +630,192 @@ export class Player {
     localStorage.setItem('openmusic_replaygain', this.replayGainMode);
     this.ensureAudioGraph(this.currentTrack());
     this.applyReplayGain(this.activeDeckIdx, this.currentTrack());
+    this.reconnectAudioGraph();
   }
 
-  // ── Desktop 5-band WebAudio EQ + Limiter ───────────────────────────────────
+  // ── Desktop 10-band WebAudio EQ + True Original-Sound Bypass ──────────────
   _loadSavedEQ() {
-    this.eqGains = [...EQ_PRESETS.flat];
-    this.eqPreset = 'flat';
+    this.eqGains = [...EQ_PRESETS.off];
+    this.eqPreset = 'off';
+    this.eqEnabled = false;
     try {
+      this.eqEnabled = localStorage.getItem('openmusic_eq_enabled') === 'true';
+
+      // Migrate or clean up any legacy 5-band openmusic_eq_gains key
+      const legacyGainsRaw = localStorage.getItem('openmusic_eq_gains');
+      if (legacyGainsRaw !== null) {
+        try {
+          const parsed = JSON.parse(legacyGainsRaw);
+          if (!Array.isArray(parsed) || parsed.length !== EQ_BANDS.length) {
+            localStorage.removeItem('openmusic_eq_gains');
+          } else if (!localStorage.getItem('openmusic_eq')) {
+            this.eqGains = clampEQGains(parsed);
+            this.eqPreset = detectPresetName(this.eqGains);
+          }
+        } catch {
+          localStorage.removeItem('openmusic_eq_gains');
+        }
+      }
+
       const raw = JSON.parse(localStorage.getItem('openmusic_eq') || 'null');
-      if (raw && Array.isArray(raw.gains) && raw.gains.length === EQ_BANDS.length) {
-        this.eqGains = clampEQGains(raw.gains);
-        this.eqPreset = typeof raw.preset === 'string' && raw.preset
-          ? raw.preset
-          : detectPresetName(this.eqGains);
+      if (raw && Array.isArray(raw.gains)) {
+        if (raw.gains.length === EQ_BANDS.length) {
+          this.eqGains = clampEQGains(raw.gains);
+          let preset = typeof raw.preset === 'string' ? raw.preset : '';
+          if (preset === 'flat' || !preset) {
+            preset = detectPresetName(this.eqGains);
+          } else if (preset !== 'custom' && !EQ_PRESETS[preset]) {
+            preset = detectPresetName(this.eqGains);
+          }
+          this.eqPreset = preset;
+        } else {
+          // Cleanly migrate persisted 5-band EQ to 10-band off
+          this.eqGains = [...EQ_PRESETS.off];
+          this.eqPreset = 'off';
+          this.eqEnabled = false;
+          localStorage.setItem('openmusic_eq', JSON.stringify({ preset: 'off', gains: this.eqGains }));
+          localStorage.setItem('openmusic_eq_enabled', 'false');
+        }
+      } else if (raw && raw.preset === 'flat') {
+        this.eqGains = [...EQ_PRESETS.off];
+        this.eqPreset = 'off';
+        this.eqEnabled = false;
+        localStorage.setItem('openmusic_eq', JSON.stringify({ preset: 'off', gains: this.eqGains }));
+        localStorage.setItem('openmusic_eq_enabled', 'false');
       }
     } catch {
-      // Keep default flat EQ
+      this.eqGains = [...EQ_PRESETS.off];
+      this.eqPreset = 'off';
+      this.eqEnabled = false;
     }
+  }
+
+  _persistEQ() {
+    try {
+      localStorage.setItem('openmusic_eq', JSON.stringify({ preset: this.eqPreset, gains: this.eqGains }));
+      localStorage.setItem('openmusic_eq_enabled', String(this.eqEnabled));
+    } catch {}
   }
 
   _hasActiveEQ() {
     return this.eqGains.some((g) => Math.abs(g) >= 0.05);
   }
 
+  isEQBypassed() {
+    return !this.eqEnabled || !this._hasActiveEQ();
+  }
+
   getEQ() {
     return {
+      enabled: Boolean(this.eqEnabled),
+      bypassed: this.isEQBypassed(),
       preset: this.eqPreset,
       gains: [...this.eqGains],
       bands: [...EQ_BANDS],
       presets: EQ_PRESETS,
-      voiceBoost: Boolean(this.voiceBoost),
+      voiceBoost: false,
       supported: !this.isMobile,
     };
   }
 
   getVoiceBoost() {
-    return Boolean(this.voiceBoost);
+    return false;
   }
 
-  setVoiceBoost(enabled) {
-    this.voiceBoost = Boolean(enabled);
-    localStorage.setItem('openmusic_voice_boost', String(this.voiceBoost));
-    if (!this.isMobile && this.voiceBoost) {
+  setVoiceBoost() {
+    this.voiceBoost = false;
+    try { localStorage.removeItem('openmusic_voice_boost'); } catch {}
+    return false;
+  }
+
+  setEQEnabled(enabled) {
+    this.eqEnabled = Boolean(enabled);
+    this._persistEQ();
+    if (!this.isMobile && !this.isEQBypassed()) {
       this.ensureAudioGraph(this.currentTrack(), true);
     }
-    this.applyVoiceBoost();
-    this.cb.onEQChange?.(this.getEQ());
-    return this.voiceBoost;
+    this.applyEQ();
+    this.reconnectAudioGraph();
+    const state = this.getEQ();
+    this.cb.onEQChange?.(state);
+    return this.eqEnabled;
   }
 
-  applyVoiceBoost() {
-    if (this.voiceBoostLowCut) {
-      this.voiceBoostLowCut.gain.value = this.voiceBoost ? -3.0 : 0.0;
+  setEQPreset(name) {
+    const key = name === 'flat' ? 'off' : String(name || '');
+    if (!EQ_PRESETS[key]) return this.getEQ();
+    this.eqPreset = key;
+    this.eqGains = [...EQ_PRESETS[key]];
+    this.eqEnabled = key !== 'off';
+    this._persistEQ();
+    if (!this.isMobile && !this.isEQBypassed()) {
+      this.ensureAudioGraph(this.currentTrack(), true);
     }
-    if (this.voiceBoostPresence) {
-      this.voiceBoostPresence.gain.value = this.voiceBoost ? 3.5 : 0.0;
+    this.applyEQ();
+    this.reconnectAudioGraph();
+    const state = this.getEQ();
+    this.cb.onEQChange?.(state);
+    return state;
+  }
+
+  setEQBand(idx, db) {
+    const i = Number(idx);
+    if (!Number.isInteger(i) || i < 0 || i >= EQ_BANDS.length) return this.getEQ();
+    const v = Number(db);
+    const clamped = Number.isFinite(v) ? Math.max(-12, Math.min(12, Math.round(v * 10) / 10)) : 0;
+    const next = [...this.eqGains];
+    next[i] = clamped;
+    this.eqGains = next;
+    this.eqPreset = detectPresetName(this.eqGains);
+    if (this._hasActiveEQ() && !this.eqEnabled) {
+      this.eqEnabled = true;
     }
-    if (this.limiterNode) {
-      if (this.voiceBoost) {
-        this.limiterNode.threshold.value = -10.0;
-        this.limiterNode.knee.value = 12.0;
-        this.limiterNode.ratio.value = 4.0;
-      } else {
-        this.limiterNode.threshold.value = -1.0;
-        this.limiterNode.knee.value = 0.0;
-        this.limiterNode.ratio.value = 12.0;
-      }
+    this._persistEQ();
+    if (!this.isMobile && !this.isEQBypassed()) {
+      this.ensureAudioGraph(this.currentTrack(), true);
     }
+    this.applyEQ();
+    this.reconnectAudioGraph();
+    const state = this.getEQ();
+    this.cb.onEQChange?.(state);
+    return state;
   }
 
   setEQ(gainsOrPreset) {
     let nextGains;
     let nextPreset;
-    if (typeof gainsOrPreset === 'string' && EQ_PRESETS[gainsOrPreset]) {
-      nextPreset = gainsOrPreset;
-      nextGains = [...EQ_PRESETS[gainsOrPreset]];
+    if (typeof gainsOrPreset === 'string') {
+      const key = gainsOrPreset === 'flat' ? 'off' : gainsOrPreset;
+      if (EQ_PRESETS[key]) {
+        return this.setEQPreset(key);
+      }
+      return this.getEQ();
     } else if (Array.isArray(gainsOrPreset)) {
       nextGains = clampEQGains(gainsOrPreset);
       nextPreset = detectPresetName(nextGains);
     } else if (gainsOrPreset && typeof gainsOrPreset === 'object') {
-      if (typeof gainsOrPreset.preset === 'string' && EQ_PRESETS[gainsOrPreset.preset] && !Array.isArray(gainsOrPreset.gains)) {
-        nextPreset = gainsOrPreset.preset;
-        nextGains = [...EQ_PRESETS[gainsOrPreset.preset]];
-      } else {
-        nextGains = clampEQGains(gainsOrPreset.gains || this.eqGains);
-        nextPreset = detectPresetName(nextGains);
+      const key = gainsOrPreset.preset === 'flat' ? 'off' : gainsOrPreset.preset;
+      if (typeof key === 'string' && EQ_PRESETS[key] && !Array.isArray(gainsOrPreset.gains)) {
+        return this.setEQPreset(key);
       }
+      nextGains = clampEQGains(gainsOrPreset.gains || this.eqGains);
+      nextPreset = detectPresetName(nextGains);
     } else {
       return this.getEQ();
     }
 
     this.eqGains = nextGains;
     this.eqPreset = nextPreset;
-    localStorage.setItem('openmusic_eq', JSON.stringify({ preset: this.eqPreset, gains: this.eqGains }));
+    if (this._hasActiveEQ() && !this.eqEnabled) {
+      this.eqEnabled = true;
+    }
+    this._persistEQ();
 
-    if (!this.isMobile && this._hasActiveEQ()) {
+    if (!this.isMobile && !this.isEQBypassed()) {
       this.ensureAudioGraph(this.currentTrack(), true);
     }
     this.applyEQ();
+    this.reconnectAudioGraph();
     const state = this.getEQ();
     this.cb.onEQChange?.(state);
     return state;
@@ -681,13 +828,71 @@ export class Player {
     });
   }
 
+  _getActiveReplayGainDb(track = this.currentTrack()) {
+    if (!track || this.replayGainMode === 'off') return 0;
+    const db = this.replayGainMode === 'album'
+      ? (track.replayGainAlbum || track.replayGainTrack || 0)
+      : (track.replayGainTrack || track.replayGainAlbum || 0);
+    const n = Number(db);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(-18, Math.min(6, n));
+  }
+
+  reconnectAudioGraph() {
+    if (!this.audioCtx || !this.gainNodes.some(Boolean)) return;
+    const ctx = this.audioCtx;
+    const bypassed = this.isEQBypassed();
+    const filters = this.eqFilters;
+    const limiter = this.limiterNode;
+
+    let routeKey = 'bypass';
+    let needsLimiter = false;
+    if (!bypassed && filters.length) {
+      const maxEqGain = Math.max(0, ...this.eqGains);
+      const activeRgDb = this._getActiveReplayGainDb(this.currentTrack());
+      needsLimiter = Boolean(limiter && (maxEqGain + activeRgDb > 0.2));
+      routeKey = needsLimiter ? 'eq-limiter' : 'eq-direct';
+    }
+    if (routeKey === this._graphRouteKey) return;
+
+    this.gainNodes.forEach((g) => {
+      if (!g) return;
+      try { g.disconnect(); } catch {}
+    });
+    if (filters.length) {
+      try { filters[filters.length - 1].disconnect(); } catch {}
+    }
+    if (limiter) {
+      try { limiter.disconnect(); } catch {}
+    }
+
+    if (routeKey === 'bypass') {
+      // True Original-Sound Bypass: gainNode -> ctx.destination (zero filters, zero compressor)
+      this.gainNodes.forEach((g) => {
+        if (g) g.connect(ctx.destination);
+      });
+    } else {
+      this.gainNodes.forEach((g) => {
+        if (g) g.connect(filters[0]);
+      });
+      const lastFilter = filters[filters.length - 1];
+      if (needsLimiter) {
+        lastFilter.connect(limiter);
+        limiter.connect(ctx.destination);
+      } else {
+        lastFilter.connect(ctx.destination);
+      }
+    }
+    this._graphRouteKey = routeKey;
+  }
+
   ensureAudioGraph(track = null, forceForEQ = false) {
     // Never bind Web Audio MediaElementSource on mobile browsers: iOS/Android suspend
     // AudioContext in background/lock-screen, which silently kills audio playback.
     if (this.isMobile || this.audioCtx || typeof AudioContext === 'undefined') return;
     if (track && track.sourceType === 'lx') return;
 
-    const needsEQ = forceForEQ || this._hasActiveEQ() || this.voiceBoost;
+    const needsEQ = forceForEQ || !this.isEQBypassed();
     const hasRg = Boolean(
       track &&
       this.replayGainMode !== 'off' &&
@@ -699,7 +904,7 @@ export class Player {
       const ctx = new AudioContext();
       this.audioCtx = ctx;
 
-      // Build shared 5-band EQ chain: 60Hz (lowshelf), 230Hz/910Hz/3.6kHz (peaking), 14kHz (highshelf)
+      // Build shared 10-band ISO EQ chain: 32Hz (lowshelf), 64..8kHz (peaking Q=1.4), 16kHz (highshelf)
       const filters = EQ_BANDS.map((freq, i) => {
         const node = ctx.createBiquadFilter();
         if (i === 0) {
@@ -708,7 +913,7 @@ export class Player {
           node.type = 'highshelf';
         } else {
           node.type = 'peaking';
-          node.Q.value = 1.0;
+          node.Q.value = 1.4;
         }
         node.frequency.value = freq;
         node.gain.value = this.eqGains[i] || 0;
@@ -718,50 +923,35 @@ export class Player {
         filters[i].connect(filters[i + 1]);
       }
 
-      // Dedicated podcast Voice Boost filters: -3dB @ 60Hz, +3.5dB @ 1kHz-3kHz (2kHz peaking)
-      const voiceLowCut = ctx.createBiquadFilter();
-      voiceLowCut.type = 'lowshelf';
-      voiceLowCut.frequency.value = 60;
-      voiceLowCut.gain.value = this.voiceBoost ? -3.0 : 0.0;
-
-      const voicePresence = ctx.createBiquadFilter();
-      voicePresence.type = 'peaking';
-      voicePresence.frequency.value = 2000;
-      voicePresence.Q.value = 0.8;
-      voicePresence.gain.value = this.voiceBoost ? 3.5 : 0.0;
-
-      // Soft brickwall limiter (or light compression when Voice Boost is active)
+      // Protective soft limiter (engaged ONLY when EQ is active and net peak boost > 0.2 dB)
       const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = this.voiceBoost ? -10.0 : -1.0;
-      limiter.knee.value = this.voiceBoost ? 12.0 : 0.0;
-      limiter.ratio.value = this.voiceBoost ? 4.0 : 12.0;
+      limiter.threshold.value = -1.0;
+      limiter.knee.value = 0.0;
+      limiter.ratio.value = 12.0;
       limiter.attack.value = 0.003;
       limiter.release.value = 0.15;
 
-      filters[filters.length - 1].connect(voiceLowCut);
-      voiceLowCut.connect(voicePresence);
-      voicePresence.connect(limiter);
-      limiter.connect(ctx.destination);
-
       this.eqFilters = filters;
-      this.voiceBoostLowCut = voiceLowCut;
-      this.voiceBoostPresence = voicePresence;
       this.limiterNode = limiter;
+      this._graphRouteKey = null;
 
       this.decks.forEach((el, idx) => {
-        el.crossOrigin = 'anonymous';
+        const curSrc = el.currentSrc || el.getAttribute('src') || '';
+        if (!curSrc || this._isSameOriginApiUrl(curSrc)) {
+          el.crossOrigin = 'anonymous';
+        }
         const src = ctx.createMediaElementSource(el);
         const gain = ctx.createGain();
         src.connect(gain);
-        gain.connect(filters[0]);
         this.gainNodes[idx] = gain;
       });
+
+      this.reconnectAudioGraph();
     } catch {
       this.audioCtx = null;
       this.eqFilters = [];
-      this.voiceBoostLowCut = null;
-      this.voiceBoostPresence = null;
       this.limiterNode = null;
+      this._graphRouteKey = null;
       this.gainNodes = [null, null];
     }
   }
@@ -771,14 +961,13 @@ export class Player {
     if (!gainNode) return;
     if (!track || this.replayGainMode === 'off') {
       gainNode.gain.value = 1.0;
-      return;
+    } else {
+      const clamped = this._getActiveReplayGainDb(track);
+      gainNode.gain.value = Math.pow(10, clamped / 20);
     }
-    const db = this.replayGainMode === 'album'
-      ? (track.replayGainAlbum || track.replayGainTrack || 0)
-      : (track.replayGainTrack || track.replayGainAlbum || 0);
-    // Clamp gain between -18dB and +6dB to avoid clipping
-    const clamped = Math.max(-18, Math.min(6, db));
-    gainNode.gain.value = Math.pow(10, clamped / 20);
+    if (deckIdx === this.activeDeckIdx && this.audioCtx) {
+      this.reconnectAudioGraph();
+    }
   }
 
   // ── Queue & Shuffle Management ─────────────────────────────────────────────
@@ -982,6 +1171,7 @@ export class Player {
 
   async restoreSession(tracks, startIndex = 0, positionSec = 0) {
     if (!tracks || !tracks.length) return;
+    const seq = ++this._loadSeq;
     this.cancelCrossfade();
     this._clearAutoSkipTimer();
     this.preloadedTrackId = null;
@@ -996,6 +1186,7 @@ export class Player {
     try {
       url = await this.resolveUrl(track);
     } catch {
+      if (seq !== this._loadSeq) return;
       this._restoringSession = false;
       this._pendingRestorePos = 0;
       this.queue = [];
@@ -1003,6 +1194,7 @@ export class Player {
       this.cb.onRestoreError?.();
       return;
     }
+    if (seq !== this._loadSeq) return;
     this.audio.preload = 'auto';
     this._applyTrackPlaybackRate(track);
     this.setDeckUrl(this.activeDeckIdx, url);
@@ -1035,7 +1227,13 @@ export class Player {
     }
     this.deckBlobUrls[deckIdx] = url && url.startsWith('blob:') ? url : null;
     this._deckResolvedAt[deckIdx] = Date.now();
-    this.decks[deckIdx].src = url;
+    const el = this.decks[deckIdx];
+    if (this._isSameOriginApiUrl(url)) {
+      if (this.audioCtx) el.crossOrigin = 'anonymous';
+    } else {
+      el.removeAttribute('crossorigin');
+    }
+    el.src = url;
   }
 
   clearDeckUrl(deckIdx) {
@@ -1056,9 +1254,11 @@ export class Player {
     const nextTrack = this.queue[nextIdx];
     if (!nextTrack || this.preloadedTrackId === nextTrack.id) return;
 
+    const seq = this._loadSeq;
     const standbyIdx = 1 - this.activeDeckIdx;
     const standby = this.decks[standbyIdx];
     const url = await this.resolveUrl(nextTrack);
+    if (seq !== this._loadSeq) return;
     this.setDeckUrl(standbyIdx, url);
     standby.playbackRate = this.playbackRate;
     standby.load();
@@ -1067,6 +1267,7 @@ export class Player {
 
   async loadAndPlay(track, usePreloadedStandby = false, opts = {}) {
     if (!track) return;
+    const seq = ++this._loadSeq;
     this.cancelCrossfade();
     this._clearAutoSkipTimer();
     this._restoringSession = false;
@@ -1103,11 +1304,12 @@ export class Player {
       oldAudio.pause();
       oldAudio.currentTime = 0;
       this.clearDeckUrl(oldIdx);
+      this._setBuffering(this.audio.readyState < 3);
       this.audio.volume = this.muted ? 0 : this.volume;
       this.audio.playbackRate = this.playbackRate;
       this.applyReplayGain(this.activeDeckIdx, track);
       this.audio.play().catch((err) => {
-        this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
+        this._handlePlayRejection(err, seq);
       });
     } else {
       if (this.isMobile && this.activeDeckIdx !== 0) {
@@ -1123,12 +1325,13 @@ export class Player {
       this.preloadedTrackId = null;
 
       const url = await this.resolveUrl(track);
+      if (seq !== this._loadSeq) return;
       this.setDeckUrl(this.activeDeckIdx, url);
       this.audio.volume = this.muted ? 0 : this.volume;
       this.audio.playbackRate = this.playbackRate;
       this.applyReplayGain(this.activeDeckIdx, track);
       this.audio.play().catch((err) => {
-        this.cb.onError?.(`播放受阻: ${err.message || '请点击播放按钮'}`);
+        this._handlePlayRejection(err, seq);
       });
     }
 
@@ -1139,6 +1342,13 @@ export class Player {
   handleTimeUpdate(el) {
     const cur = el.currentTime;
     const dur = el.duration;
+    if (
+      this._isBuffering &&
+      !el.paused &&
+      (el.readyState >= 3 || (Number.isFinite(cur) && cur > this._lastValidTime + 0.05))
+    ) {
+      this._setBuffering(false);
+    }
     if (Number.isFinite(cur) && cur > 0) {
       this._lastValidTime = cur;
     }
@@ -1245,11 +1455,15 @@ export class Player {
     this.preloadedTrackId = null;
     this._resetTrackPlayCounters();
     this._applyTrackPlaybackRate(nextTrack);
+    this._setBuffering(this.audio.readyState < 3);
 
     incoming.volume = 0;
     incoming.playbackRate = this.playbackRate;
     this.applyReplayGain(incomingIdx, nextTrack);
-    incoming.play().catch(() => {});
+    const seq = this._loadSeq;
+    incoming.play().catch((err) => {
+      if (this._isIgnorablePlayError(err, seq)) return;
+    });
 
     this.updateMediaSession(nextTrack);
     this.cb.onTrackChange?.(nextTrack, this.currentIndex);
@@ -1293,14 +1507,18 @@ export class Player {
           this._lastValidTime || 0
         );
         this._tryRefreshLxTrack(cur, resumePos, true).then((ok) => {
-          if (!ok) this.audio.play().catch(() => {});
+          if (!ok) {
+            const seq = this._loadSeq;
+            this.audio.play().catch((err) => this._handlePlayRejection(err, seq));
+          }
         });
         return;
       }
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
-      this.audio.play().catch(() => {});
+      const seq = this._loadSeq;
+      this.audio.play().catch((err) => this._handlePlayRejection(err, seq));
     } else {
       this._clearAutoSkipTimer();
       this.audio.pause();
@@ -1562,7 +1780,8 @@ export class Player {
     if (this.repeat === 'one') {
       this._resetTrackPlayCounters();
       this.audio.currentTime = 0;
-      this.audio.play().catch(() => {});
+      const seq = this._loadSeq;
+      this.audio.play().catch((err) => this._handlePlayRejection(err, seq));
       return;
     }
     this.next(!this.isMobile && this.gapless);
@@ -1579,7 +1798,8 @@ export class Player {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
-      this.audio.play().catch(() => {});
+      const seq = this._loadSeq;
+      this.audio.play().catch((err) => this._handlePlayRejection(err, seq));
     });
     safeSet('pause', () => this.audio.pause());
     safeSet('stop', () => {

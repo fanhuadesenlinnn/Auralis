@@ -246,6 +246,7 @@ var (
 	fpcalcRawFunc         = fingerprint.RawFromFile
 	fpcalcCompressedFunc  = runFpcalcCompressed
 	identifyTranscodeFunc = transcodeIdentifySampleToWAV
+	measureReplayGainFunc = measureReplayGain
 )
 
 func runFpcalcCompressed(ctx context.Context, path string) (string, int, error) {
@@ -379,7 +380,7 @@ func (s *Server) handleReplayGain(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	defer cleanup()
-	gain, err := measureReplayGain(ctx, s.Cfg.FFmpegPath, path)
+	gain, err := measureReplayGainFunc(ctx, s.Cfg.FFmpegPath, path)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -389,6 +390,7 @@ func (s *Server) handleReplayGain(w http.ResponseWriter, r *http.Request, id str
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "响度已算出，写回曲库失败：" + err.Error()})
 		return
 	}
+	s.invalidateMaintenanceSummaryCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"trackId":         id,
 		"replayGainTrack": gain,

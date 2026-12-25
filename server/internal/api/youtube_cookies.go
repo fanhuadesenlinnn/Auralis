@@ -510,7 +510,7 @@ func runYtdlpCookiesTest(ctx context.Context, rawURL, dataDir, proxyURL string) 
 		if errors.Is(runErr, context.DeadlineExceeded) {
 			return false, usedCookies, "", "YouTube 可用性测试超时（超过 25 秒），请检查代理或网络连通性"
 		}
-		return false, usedCookies, "", translateYtdlpError(string(stderr), runErr)
+		return false, usedCookies, "", translateYtdlpErrorForTarget(rawURL, usedCookies, string(stderr), runErr).Error()
 	}
 
 	title := ""
