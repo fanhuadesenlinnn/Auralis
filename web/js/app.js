@@ -65,6 +65,10 @@ const SVG_ICONS = {
   chart: 'M5 9.2h3V19H5V9.2zM10.6 5h2.8v14h-2.8V5zm5.6 8H19v6h-2.8v-6z',
   upload: 'M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z',
   backup: 'M19 12v7H5v-7H3v7c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2v-7h-2zm-6 .67l2.59-2.58L17 11.5l-5 5-5-5 1.41-1.41L11 12.67V3h2v9.67z',
+  lock: 'M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z',
+  unlock: 'M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5-2.28 0-4.27 1.54-4.84 3.75-.14.54.18 1.08.72 1.22.53.14 1.08-.18 1.22-.72C9.44 3.93 10.63 3 12 3c1.65 0 3 1.35 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z',
+  waveform: 'M3 12h2v4H3v-4zm4-4h2v12H7V8zm4-4h2v16h-2V4zm4 6h2v8h-2v-8zm4 2h2v4h-2v-4z',
+  undo: 'M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z',
 };
 
 function icon(name, size = 15) {
@@ -191,6 +195,7 @@ const state = {
   cmdSeq: 0,
   lyricsSeq: 0,
   ambientSeq: 0,
+  _lastAmbientCoverUrl: '',
   dynamicSeq: 0,
   dynamicSourceRgb: null,
   dynamicExtracted: null,
@@ -247,6 +252,10 @@ const state = {
   scanPollTimer: null,
   bulkCacheAbort: null,
   avatarCacheBust: 0,
+  upgradeBackupsByTrack: new Map(),
+  upgradeBackupsData: null,
+  ugBackupsCollapsed: false,
+  _refreshSettingsBackups: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -671,20 +680,38 @@ function getTimeGreeting() {
   return '晚上好';
 }
 
-async function applyAmbientFromCover(coverUrl) {
-  const seq = ++state.ambientSeq;
-  if (!coverUrl || coverUrl.endsWith('.svg') || coverUrl.startsWith('data:')) {
-    const def = getAccentDefaultRGB();
-    applyAmbientColors(def, def);
+function applyDefaultAmbient() {
+  state.ambientSeq += 1;
+  state._lastAmbientCoverUrl = '';
+  if (getAccent() === 'dynamic' && state.dynamicPalette?.rgb) {
+    applyAmbientColors(
+      state.dynamicPalette.rgb,
+      state.dynamicPalette.secondaryRgb || state.dynamicPalette.rgb
+    );
     return;
   }
-  const pal = await extractCoverPalette(coverUrl);
+  const style = document.documentElement.style;
+  style.removeProperty('--ambient-rgb');
+  style.removeProperty('--ambient-rgb-2');
+}
+
+async function applyAmbientFromCover(coverUrl, { force = false } = {}) {
+  const normalizedUrl = String(coverUrl || '').trim();
+  if (!normalizedUrl || normalizedUrl.endsWith('.svg') || normalizedUrl.startsWith('data:')) {
+    applyDefaultAmbient();
+    return;
+  }
+  if (!force && state._lastAmbientCoverUrl === normalizedUrl) {
+    return;
+  }
+  const seq = ++state.ambientSeq;
+  const pal = await extractCoverPalette(normalizedUrl);
   if (state.ambientSeq !== seq) return;
   if (!pal || pal.isFallback) {
-    const def = getAccentDefaultRGB();
-    applyAmbientColors(def, def);
+    applyDefaultAmbient();
     return;
   }
+  state._lastAmbientCoverUrl = normalizedUrl;
   applyAmbientColors(pal.primary, pal.secondary || pal.primary);
 }
 
@@ -1948,9 +1975,13 @@ function applyTheme(mode, { animate = false } = {}) {
       applyDynamicAccentFromPalette(state.dynamicExtracted || state.dynamicSourceRgb);
     } else {
       clearDynamicAccentProps();
+      applyDefaultAmbient();
       updateDynamicFavicon();
     }
   } else {
+    if (!['album', 'artist', 'playlist', 'smart-playlist'].includes(state.view) && !state.stageOpen) {
+      applyDefaultAmbient();
+    }
     updateDynamicFavicon();
   }
 }
@@ -2002,6 +2033,7 @@ function applyAccent(accent, { toast = false, immediateFavicon = false } = {}) {
   });
 
   const cur = player.currentTrack();
+  state._lastAmbientCoverUrl = '';
   if (normalized === 'dynamic') {
     if (cur) {
       syncDynamicAccentFromTrack(cur);
@@ -2010,16 +2042,14 @@ function applyAccent(accent, { toast = false, immediateFavicon = false } = {}) {
       state.dynamicExtracted = null;
       clearDynamicAccentProps();
       updateDynamicFavicon({ immediate: immediateFavicon });
-      const def = getAccentDefaultRGB();
-      applyAmbientColors(def, def);
+      applyDefaultAmbient();
     }
   } else {
     updateDynamicFavicon({ immediate: true });
     if ((state.view === 'home' || state.stageOpen) && cur) {
-      applyAmbientFromCover(cur.cover || api.coverUrl(cur.id, 128));
+      applyAmbientFromCover(cur.cover || api.coverUrl(cur.id, 128), { force: true });
     } else {
-      const def = getAccentDefaultRGB();
-      applyAmbientColors(def, def);
+      applyDefaultAmbient();
     }
   }
 
@@ -2676,6 +2706,9 @@ function renderDownloadQueuePopover() {
   const doneCount = summary
     ? (Number(summary.done) || 0)
     : jobs.filter((j) => j.status === 'done').length;
+  const skippedCount = summary
+    ? (Number(summary.skipped) || 0)
+    : jobs.filter((j) => j.status === 'skipped').length;
   const finishedCount = summary
     ? (Number(summary.done) || 0) + (Number(summary.skipped) || 0) + (Number(summary.canceled) || 0)
     : jobs.filter((j) => j.status === 'done' || j.status === 'skipped' || j.status === 'canceled').length;
@@ -2698,7 +2731,7 @@ function renderDownloadQueuePopover() {
   const showToolbar = (summary && Number(summary.total) > 0) || jobs.length > 0;
   const toolbarHtml = showToolbar
     ? `<div class="dl-pop-toolbar">
-        <span class="dl-pop-summary">进行中 ${activeCount} · 完成 ${doneCount} · 失败 ${failedCount}</span>
+        <span class="dl-pop-summary">进行中 ${activeCount} · 完成 ${doneCount}${skippedCount > 0 ? ` · 跳过 ${skippedCount}` : ''} · 失败 ${failedCount}</span>
         ${(canManageFailed || canClearFinished) ? `<div class="dl-pop-toolbar-actions">
           ${canManageFailed ? `<button type="button" class="dl-pop-text-btn" id="dlRetryFailedBtn" title="重新尝试全部失败任务">重试失败</button><button type="button" class="dl-pop-text-btn is-danger" id="dlClearFailedBtn" title="清理全部失败记录">清理失败</button>` : ''}
           ${canClearFinished ? `<button type="button" class="dl-pop-text-btn" id="dlClearFinishedBtn" title="清理已完成、已跳过和已取消的历史记录（不影响排队或下载中的任务）">清理已完成</button>` : ''}
@@ -2727,13 +2760,19 @@ function renderDownloadQueuePopover() {
         const pct = Math.max(0, Math.min(100, Number(job.progress) || (job.status === 'done' ? 100 : 0)));
         const isRunning = isDownloadJobRunning(job.status);
         const isFailed = job.status === 'failed' || job.status === 'canceled';
+        const isSkipped = job.status === 'skipped';
+        const skipReason = isSkipped ? (job.error || job.reason || job.qualityNote || job.message || '') : '';
+        const doneNote = job.status === 'done' ? (job.qualityNote || job.message || '') : '';
+        const errText = !isSkipped ? (job.error || '') : '';
         return `
           <div class="dl-job-item is-${escapeHtml(job.status || 'queued')}">
             <div class="dl-job-top">
               <div class="dl-job-meta">
                 <div class="dl-job-title">${escapeHtml(job.title || '未知歌曲')}</div>
                 <div class="dl-job-sub">${escapeHtml(job.artist || '')}${job.quality ? ` · ${escapeHtml(lxQualityLabel(job.quality))}` : ''} · ${escapeHtml(statusLabel(job.status))}${job.bytesTotal > 0 && isRunning ? ` (${pct}%)` : ''}</div>
-                ${job.error ? `<div class="dl-job-err">${escapeHtml(job.error)}</div>` : ''}
+                ${skipReason ? `<div class="dl-job-note is-warn">${escapeHtml(skipReason)}</div>` : ''}
+                ${errText ? `<div class="dl-job-err">${escapeHtml(errText)}</div>` : ''}
+                ${doneNote ? `<div class="dl-job-note is-ok">${escapeHtml(doneNote)}</div>` : ''}
               </div>
               <div class="dl-job-actions">
                 ${isFailed ? `<button type="button" class="btn btn-secondary btn-sm dl-item-search-btn" data-dl-manual-search="${escapeHtml(job.id)}" title="手动搜索音源并替换">手动搜源</button><button type="button" class="btn btn-secondary btn-sm" data-dl-retry="${escapeHtml(job.id)}">重试</button>` : ''}
@@ -2764,12 +2803,17 @@ function renderDownloadQueuePopover() {
     state.dlQueueExpanded = false;
     renderDownloadQueuePopover();
   });
-  $('dlUrlExtractBtn')?.addEventListener('click', () => {
+  $('dlUrlExtractBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
     closeDownloadQueuePopover();
     openUrlExtractModal();
   });
-  $('dlRefreshJobsBtn')?.addEventListener('click', () => refreshDownloadJobs());
-  $('dlClearFinishedBtn')?.addEventListener('click', async () => {
+  $('dlRefreshJobsBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    refreshDownloadJobs();
+  });
+  $('dlClearFinishedBtn')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
     const btn = $('dlClearFinishedBtn');
     if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
     try {
@@ -2781,7 +2825,8 @@ function renderDownloadQueuePopover() {
       if (btn) { btn.disabled = false; btn.textContent = '清理已完成'; }
     }
   });
-  $('dlClearFailedBtn')?.addEventListener('click', async () => {
+  $('dlClearFailedBtn')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
     const btn = $('dlClearFailedBtn');
     if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
     try {
@@ -2793,7 +2838,8 @@ function renderDownloadQueuePopover() {
       if (btn) { btn.disabled = false; btn.textContent = '清理失败'; }
     }
   });
-  $('dlRetryFailedBtn')?.addEventListener('click', async () => {
+  $('dlRetryFailedBtn')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
     const btn = $('dlRetryFailedBtn');
     if (btn) { btn.disabled = true; btn.textContent = '重排中…'; }
     try {
@@ -2833,7 +2879,8 @@ function renderDownloadQueuePopover() {
     });
   });
   pop.querySelectorAll('[data-dl-retry]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
       try {
         await api.retryDownload(btn.dataset.dlRetry);
         showToast('已重新加入下载队列', 'info');
@@ -2844,7 +2891,8 @@ function renderDownloadQueuePopover() {
     });
   });
   pop.querySelectorAll('[data-dl-cancel]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
       try {
         await api.cancelDownload(btn.dataset.dlCancel);
         await refreshDownloadJobs();
@@ -2870,14 +2918,25 @@ async function refreshDownloadJobs() {
     if (prevActive > 0 && curActive === 0) {
       state.searchCache = null;
       state.localLibraryIndex = null;
+      refreshUpgradeBackupsCache().then(() => {
+        if (state.view === 'settings' && typeof state._refreshSettingsBackups === 'function') {
+          state._refreshSettingsBackups();
+        }
+      }).catch(() => {});
       const doneCnt = state.downloadSummary
         ? (Number(state.downloadSummary.done) || 0)
         : state.downloadJobs.filter((j) => j.status === 'done').length;
+      const skippedCnt = state.downloadSummary
+        ? (Number(state.downloadSummary.skipped) || 0)
+        : state.downloadJobs.filter((j) => j.status === 'skipped').length;
       const failCnt = state.downloadSummary
         ? (Number(state.downloadSummary.failed) || 0)
         : state.downloadJobs.filter((j) => j.status === 'failed').length;
-      if (failCnt > 0) {
-        showToast(`后台下载已结束：完成 ${doneCnt} 首，失败 ${failCnt} 首`, doneCnt > 0 ? 'info' : 'error');
+      if (failCnt > 0 || skippedCnt > 0) {
+        const parts = [`完成 ${doneCnt} 首`];
+        if (skippedCnt > 0) parts.push(`跳过/拦截 ${skippedCnt} 首`);
+        if (failCnt > 0) parts.push(`失败 ${failCnt} 首`);
+        showToast(`后台下载已结束：${parts.join('，')}`, doneCnt > 0 ? 'info' : 'error');
       } else {
         showToast(`后台下载已完成（共 ${doneCnt} 首）`, 'success');
       }
@@ -2984,6 +3043,7 @@ async function downloadLxTrack({ track, streamUrl = '', actualQ = '', token = ''
   const a = document.createElement('a');
   a.href = streamUrl + (streamUrl.includes('?') ? '&' : '?') + 'download=1';
   a.download = '';
+  a.addEventListener('click', (ev) => ev.stopPropagation(), { once: true });
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -3037,6 +3097,7 @@ async function triggerTrackDownload(track) {
   const a = document.createElement('a');
   a.href = api.downloadUrl(track.id, 'original');
   a.download = '';
+  a.addEventListener('click', (ev) => ev.stopPropagation(), { once: true });
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -5127,7 +5188,7 @@ function updateStickyTopbar(scrollTop = 0) {
 
 async function renderOfflineLibrary(opts = {}) {
   setViewTitle('离线曲库');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
   const cached = offline.listCached();
   const tracks = cached.map((item) => offline.toTrack(item)).filter(Boolean);
   const quotaBytes = Math.max(1, offline.getQuotaMB() * 1024 * 1024);
@@ -5264,8 +5325,7 @@ async function renderHome() {
   } else if (quickItems[0]) {
     applyAmbientFromCover(quickItems[0].cover);
   } else {
-    const def = getAccentDefaultRGB();
-    applyAmbientColors(def, def);
+    applyDefaultAmbient();
   }
 
   const heroPool = albums.slice(0, 5);
@@ -5456,7 +5516,9 @@ async function renderHome() {
     feed.querySelectorAll('[data-quick-idx]').forEach((card) => {
       const item = quickItems[Number(card.dataset.quickIdx)];
       if (!item) return;
-      card.addEventListener('mouseenter', () => applyAmbientFromCover(item.cover));
+      card.addEventListener('mouseenter', () => {
+        if (!player.currentTrack()) applyAmbientFromCover(item.cover);
+      });
       card.addEventListener('click', (e) => {
         if (e.target.closest('[data-quick-play]')) return;
         if (item.kind === 'smart') navigate('smart-playlist', { id: item.id });
@@ -5663,7 +5725,7 @@ async function renderSmartPlaylistDetail(id) {
 async function renderLibraryHub() {
   const seq = state.navSeq;
   setViewTitle('资料库');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
   const plRes = await api.playlists().catch(() => ({ playlists: [] }));
   if (state.navSeq !== seq) return;
   const playlists = plRes.playlists || [];
@@ -5720,7 +5782,7 @@ async function renderLibraryHub() {
 async function renderAlbums() {
   const seq = state.navSeq;
   setViewTitle('专辑');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
   const res = await api.albums({ sort: 'name' });
   if (state.navSeq !== seq) return;
   const albums = res.albums || [];
@@ -5891,7 +5953,7 @@ async function renderAlbumDetail(id) {
 async function renderArtists() {
   const seq = state.navSeq;
   setViewTitle('艺人');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
   const res = await api.artists();
   if (state.navSeq !== seq) return;
   const artists = res.artists || [];
@@ -6016,7 +6078,7 @@ let tracksScrollObserver = null;
 async function renderTracks(append = false) {
   const seq = state.navSeq;
   setViewTitle('歌曲');
-  if (!append) applyAmbientColor(getAccentDefaultRGB());
+  if (!append) applyDefaultAmbient();
   if (tracksScrollObserver) {
     tracksScrollObserver.disconnect();
     tracksScrollObserver = null;
@@ -6268,7 +6330,7 @@ async function renderStats(rangeOverride = null) {
   if (rangeOverride) state.statsRange = rangeOverride;
   const range = state.statsRange || '30d';
   setViewTitle('听歌统计');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
   const data = await api.stats(range);
   if (state.navSeq !== seq) return;
 
@@ -6375,7 +6437,7 @@ async function renderStats(rangeOverride = null) {
 async function renderPlaylistsView() {
   const seq = state.navSeq;
   setViewTitle('播放列表');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
   await refreshSidebarPlaylists();
   if (state.navSeq !== seq) return;
   els.viewContainer.innerHTML = `
@@ -6434,6 +6496,8 @@ async function renderPlaylistDetail(id, opts = {}) {
   const backfillStatus = res.backfillStatus || {};
   const missingTracks = tracks.filter((t) => t.unavailable);
   const upgradeableTracks = tracks.filter((t) => !t.unavailable && !isLosslessSuffix(t.suffix));
+  const lockedUpgradeableCount = upgradeableTracks.filter((t) => Boolean(t.audioLocked)).length;
+  const unlockedUpgradeableTracks = upgradeableTracks.filter((t) => !t.audioLocked);
   const readyCount = tracks.length - missingTracks.length;
   const activeBackfillCount = missingTracks.filter((t) => {
     const st = backfillStatus[t.id]?.status;
@@ -6523,10 +6587,15 @@ async function renderPlaylistDetail(id, opts = {}) {
 
   const runUpgradePlaylistLossless = () => {
     if (!upgradeableTracks.length) return;
+    if (!unlockedUpgradeableTracks.length && lockedUpgradeableCount > 0) {
+      showToast(`歌单内 ${lockedUpgradeableCount} 首非无损曲目均已锁定音源，已跳过升级`, 'info');
+      return;
+    }
+    const lockNote = lockedUpgradeableCount > 0 ? `（另有 ${lockedUpgradeableCount} 首已锁定音源将自动跳过）` : '';
     openConfirmModal({
       title: '升级歌单为无损音质',
-      message: `将把歌单内 ${upgradeableTracks.length} 首非无损曲目加入后台升级队列（仅当找到更高音质的无损源文件时才会替换，只升不降）。确定开始？`,
-      confirmText: `升级无损 (${upgradeableTracks.length})`,
+      message: `将把歌单内 ${unlockedUpgradeableTracks.length} 首非无损曲目加入后台升级队列${lockNote}。替换前将执行声纹/频谱质检保护并自动备份旧音源，随时可一键撤回。确定开始？`,
+      confirmText: `升级无损 (${unlockedUpgradeableTracks.length})`,
       onConfirm: async () => {
         try {
           const bf = await api.backfillPlaylist(playlist.id, {
@@ -6534,11 +6603,17 @@ async function renderPlaylistDetail(id, opts = {}) {
             trackIds: upgradeableTracks.map((t) => t.id),
             includeLosslessUpgrade: true,
           });
-          if (bf.queuedUpgrade > 0) {
-            showToast(`已将 ${bf.queuedUpgrade} 首曲目加入无损升级队列（只升不降）`, 'success');
-            refreshDownloadJobs().catch(() => {});
+          const skippedLocked = Math.max(Number(bf.skippedLocked) || 0, lockedUpgradeableCount);
+          const queued = Number(bf.queuedUpgrade ?? bf.queued) || 0;
+          if (queued > 0) {
+            const lockPart = skippedLocked > 0 ? `，已跳过 ${skippedLocked} 首锁定音源` : '';
+            showToast(`已将 ${queued} 首曲目加入无损升级队列（含质检保护${lockPart}）`, 'success');
+            startDownloadPolling();
+          } else if (skippedLocked > 0 && !(bf.skipped > 0)) {
+            showToast(`相关 ${skippedLocked} 首曲目已锁定音源，已跳过升级`, 'info');
           } else if (bf.skipped > 0) {
-            showToast(`相关 ${bf.skipped} 首曲目已在后台队列中，请稍候`, 'info');
+            const lockPart = skippedLocked > 0 ? `（含 ${skippedLocked} 首锁定音源）` : '';
+            showToast(`相关 ${bf.skipped} 首曲目已在后台队列中或已跳过${lockPart}`, 'info');
           } else {
             showToast('当前歌单曲目均已为无损音质', 'info');
           }
@@ -6577,7 +6652,7 @@ async function renderPlaylistDetail(id, opts = {}) {
       ${isAdmin ? `
       <div class="context-menu-sep"></div>
       ${missingTracks.length > 0 ? `<button class="context-menu-item" id="ctxBackfillAllBtn" type="button">${icon('download', 14)} 补齐全部缺曲 (${missingTracks.length})</button>` : ''}
-      ${upgradeableTracks.length > 0 ? `<button class="context-menu-item" id="ctxUpgradeLosslessBtn" type="button">${icon('sparkles', 14)} 升级无损音质 (${upgradeableTracks.length})</button>` : ''}
+      ${upgradeableTracks.length > 0 ? `<button class="context-menu-item" id="ctxUpgradeLosslessBtn" type="button">${icon('sparkles', 14)} 升级无损音质 (${unlockedUpgradeableTracks.length}${lockedUpgradeableCount > 0 ? ` · ${lockedUpgradeableCount} 锁定` : ''})</button>` : ''}
       <button class="context-menu-item" id="ctxRebindPlaylistBtn" type="button">${icon('music', 14)} 重新匹配本地曲库</button>
       ` : ''}
       <div class="context-menu-sep"></div>
@@ -6631,6 +6706,7 @@ async function renderPlaylistDetail(id, opts = {}) {
       const a = document.createElement('a');
       a.href = api.exportPlaylistUrl(playlist.id, 'm3u8');
       a.download = '';
+      a.addEventListener('click', (ev) => ev.stopPropagation(), { once: true });
       document.body.appendChild(a); a.click(); a.remove();
     });
     $('ctxExportJsonBtn')?.addEventListener('click', () => {
@@ -6638,6 +6714,7 @@ async function renderPlaylistDetail(id, opts = {}) {
       const a = document.createElement('a');
       a.href = api.exportPlaylistUrl(playlist.id, 'json');
       a.download = '';
+      a.addEventListener('click', (ev) => ev.stopPropagation(), { once: true });
       document.body.appendChild(a); a.click(); a.remove();
     });
     $('ctxDeletePlaylistBtn')?.addEventListener('click', () => {
@@ -6702,7 +6779,7 @@ async function renderSearch(q, opts = {}) {
   if (els.globalSearch && els.globalSearch.value !== query) els.globalSearch.value = query;
   if (els.mobileSearchInput && els.mobileSearchInput.value !== query) els.mobileSearchInput.value = query;
   setViewTitle(query ? `搜索：${query}` : genre ? `浏览：${genre}` : lossless ? '无损精选' : '搜索与浏览');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
 
   let data;
   let controller = null;
@@ -7451,6 +7528,7 @@ async function renderSearch(q, opts = {}) {
               }
             }
             state.searchCache = null;
+            refreshUpgradeBackupsCache().catch(() => {});
             const ret = state.replaceTarget;
             state.replaceTarget = null;
             const newDur = saved?.track?.duration ? formatTime(saved.track.duration) : '';
@@ -7490,7 +7568,7 @@ async function renderSettings(opts = {}) {
   const seq = state.navSeq;
   const isAdmin = isAdminUser();
   setViewTitle(isAdmin ? '媒体库与设置' : '偏好设置');
-  applyAmbientColor(getAccentDefaultRGB());
+  applyDefaultAmbient();
 
   let boot = null;
   try {
@@ -7513,6 +7591,7 @@ async function renderSettings(opts = {}) {
   let extSourcesRes = { bilibiliEnabled: true, bilibiliSearch: false, ytmEnabled: true, ytmSearch: false, musicbrainzEnabled: true };
   let ytCookiesRes = { configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' };
   let acoustidCfg = null;
+  let upgradeSafetyRes = null;
 
   if (boot && typeof boot === 'object') {
     sources = Array.isArray(boot.sources) ? boot.sources : (boot.sources?.sources || []);
@@ -7524,8 +7603,9 @@ async function renderSettings(opts = {}) {
     extSourcesRes = boot.extSources || extSourcesRes;
     ytCookiesRes = boot.youtubeCookies || ytCookiesRes;
     acoustidCfg = boot.acoustid || null;
+    upgradeSafetyRes = boot.upgradeSafety || null;
   } else {
-    const [sourcesRes, subInfoRes, usersRes, lxFallback, healthRes, netRes, extRes, ytRes] = await Promise.all([
+    const [sourcesRes, subInfoRes, usersRes, lxFallback, healthRes, netRes, extRes, ytRes, ugSafetyRes] = await Promise.all([
       isAdmin ? api.sources().catch(() => ({ sources: [] })) : Promise.resolve({ sources: [] }),
       api.subsonicInfo().catch(() => ({})),
       isAdmin ? api.users().catch(() => ({ users: [] })) : Promise.resolve({ users: [] }),
@@ -7538,6 +7618,7 @@ async function renderSettings(opts = {}) {
       isAdmin
         ? api.youtubeCookiesSettings().catch(() => ({ configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' }))
         : Promise.resolve({ configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' }),
+      isAdmin ? api.getUpgradeSafetySettings().catch(() => null) : Promise.resolve(null),
     ]);
     sources = Array.isArray(sourcesRes) ? sourcesRes : (sourcesRes?.sources || []);
     subInfo = subInfoRes || {};
@@ -7547,7 +7628,10 @@ async function renderSettings(opts = {}) {
     netSettings = netRes || { proxyUrl: '', configured: false };
     extSourcesRes = extRes || extSourcesRes;
     ytCookiesRes = ytRes || ytCookiesRes;
+    upgradeSafetyRes = ugSafetyRes || null;
   }
+  const upgradeSafetyNeedsHydrate = isAdmin && !upgradeSafetyRes;
+  const upgradeSafety = normalizeUpgradeSafety(upgradeSafetyRes);
   const ytCookiesInit = ytCookiesRes || { configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' };
   const formatYtCookiesView = (cfg = {}) => {
     const configured = Boolean(cfg?.configured);
@@ -7650,6 +7734,86 @@ async function renderSettings(opts = {}) {
             <div class="skeleton-row skeleton-shimmer" style="height:56px;border-radius:10px"></div>
             <div class="skeleton-row skeleton-shimmer" style="height:36px;border-radius:8px"></div>
             <div class="skeleton-row skeleton-shimmer" style="height:36px;border-radius:8px"></div>
+          </div>
+        </div>
+      </div>
+      <div class="panel-card ug-safety-card" id="upgradeSafetyCard" data-settings-cat="sources">
+        <div class="media-dir-head">
+          <div style="min-width:0">
+            <h3 style="margin:0 0 4px">无损升级安全保护与回收站</h3>
+            <p class="panel-desc" style="margin:0">一键升级无损前自动核验音频质量与版本同源性，并保留原文件备份支持随时撤回。</p>
+          </div>
+        </div>
+        <div class="ug-toggle-list">
+          <div class="ug-toggle-row">
+            <div class="ug-toggle-copy">
+              <div class="ug-toggle-title">声纹同源校验</div>
+              <div class="ug-toggle-sub">比对音频指纹，拦截翻唱 / Live / 不同版本</div>
+            </div>
+            <label class="src-toggle" title="声纹同源校验">
+              <input type="checkbox" id="ugFingerprintToggle" ${upgradeSafety.fingerprintGate ? 'checked' : ''} />
+              <span class="src-toggle-track"></span>
+            </label>
+          </div>
+          <div class="ug-toggle-row">
+            <div class="ug-toggle-copy">
+              <div class="ug-toggle-title">真无损频谱验真</div>
+              <div class="ug-toggle-sub">检测高频截断，拦截 128k 转假无损</div>
+            </div>
+            <label class="src-toggle" title="真无损频谱验真">
+              <input type="checkbox" id="ugSpectralToggle" ${upgradeSafety.spectralGate ? 'checked' : ''} />
+              <span class="src-toggle-track"></span>
+            </label>
+          </div>
+          <div class="ug-toggle-row">
+            <div class="ug-toggle-copy">
+              <div class="ug-toggle-title">削波与相位硬伤检测</div>
+              <div class="ug-toggle-sub">拦截严重破音或声道反相文件</div>
+            </div>
+            <label class="src-toggle" title="削波与相位硬伤检测">
+              <input type="checkbox" id="ugDefectToggle" ${upgradeSafety.defectGate ? 'checked' : ''} />
+              <span class="src-toggle-track"></span>
+            </label>
+          </div>
+          <div class="ug-toggle-row ug-backup-row">
+            <div class="ug-toggle-copy">
+              <div class="ug-toggle-title">旧音源回收站备份</div>
+              <div class="ug-toggle-sub">升级替换前自动保留原音频，可在歌曲菜单或下方列表一键撤回</div>
+            </div>
+            <label class="src-toggle" title="旧音源回收站备份">
+              <input type="checkbox" id="ugBackupEnabledToggle" ${upgradeSafety.backupEnabled ? 'checked' : ''} />
+              <span class="src-toggle-track"></span>
+            </label>
+          </div>
+        </div>
+        <div class="ug-backup-params ${upgradeSafety.backupEnabled ? '' : 'is-dimmed'}" id="ugBackupParamsRow">
+          <div class="field">
+            <label for="ugRetentionSelect">备份保留天数</label>
+            <select id="ugRetentionSelect" ${upgradeSafety.backupEnabled ? '' : 'disabled'}>
+              ${buildUpgradeRetentionOptionsHtml(upgradeSafety.backupRetentionDays)}
+            </select>
+          </div>
+          <div class="field">
+            <label for="ugMaxMBSelect">回收站空间上限</label>
+            <select id="ugMaxMBSelect" ${upgradeSafety.backupEnabled ? '' : 'disabled'}>
+              ${buildUpgradeMaxMBOptionsHtml(upgradeSafety.backupMaxMB)}
+            </select>
+          </div>
+        </div>
+        <div class="ug-recycle-section">
+          <div class="ug-recycle-head">
+            <button type="button" class="ug-recycle-toggle" id="ugBackupsToggleBtn" aria-expanded="${!state.ugBackupsCollapsed}">
+              <span class="ug-recycle-caret" aria-hidden="true">${state.ugBackupsCollapsed ? '▸' : '▾'}</span>
+              <span>最近升级记录与回收站</span>
+              <span class="badge badge-muted" id="ugBackupsCountBadge">0</span>
+            </button>
+            <div class="ug-recycle-meta-actions">
+              <span class="source-meta ug-recycle-usage" id="ugBackupsUsage">加载中…</span>
+              <button type="button" class="btn btn-danger btn-sm" id="ugClearBackupsBtn" disabled>清空回收站</button>
+            </div>
+          </div>
+          <div id="ugBackupsList" class="ug-backups-list ${state.ugBackupsCollapsed ? 'hidden' : ''}">
+            <div class="source-meta" style="padding:10px 0">正在读取升级备份记录…</div>
           </div>
         </div>
       </div>
@@ -8096,6 +8260,175 @@ async function renderSettings(opts = {}) {
 
   renderConnectPanel();
   if (isAdmin) {
+    // ── Upgrade Safety & Recycle Bin card ─────────────────────────────────
+    let curUgCfg = { ...upgradeSafety };
+    const ugFpEl = $('ugFingerprintToggle');
+    const ugSpEl = $('ugSpectralToggle');
+    const ugDfEl = $('ugDefectToggle');
+    const ugBkEl = $('ugBackupEnabledToggle');
+    const ugRetEl = $('ugRetentionSelect');
+    const ugMaxEl = $('ugMaxMBSelect');
+    const ugParamsRow = $('ugBackupParamsRow');
+    const ugToggleBtn = $('ugBackupsToggleBtn');
+    const ugListEl = $('ugBackupsList');
+    const ugUsageEl = $('ugBackupsUsage');
+    const ugCountBadge = $('ugBackupsCountBadge');
+    const ugClearBtn = $('ugClearBackupsBtn');
+
+    const syncUpgradeSafetyControls = (cfg) => {
+      curUgCfg = normalizeUpgradeSafety(cfg);
+      if (ugFpEl) ugFpEl.checked = curUgCfg.fingerprintGate;
+      if (ugSpEl) ugSpEl.checked = curUgCfg.spectralGate;
+      if (ugDfEl) ugDfEl.checked = curUgCfg.defectGate;
+      if (ugBkEl) ugBkEl.checked = curUgCfg.backupEnabled;
+      if (ugRetEl) {
+        ugRetEl.innerHTML = buildUpgradeRetentionOptionsHtml(curUgCfg.backupRetentionDays);
+        ugRetEl.value = String(curUgCfg.backupRetentionDays);
+        ugRetEl.disabled = !curUgCfg.backupEnabled;
+      }
+      if (ugMaxEl) {
+        ugMaxEl.innerHTML = buildUpgradeMaxMBOptionsHtml(curUgCfg.backupMaxMB);
+        ugMaxEl.value = String(curUgCfg.backupMaxMB);
+        ugMaxEl.disabled = !curUgCfg.backupEnabled;
+      }
+      ugParamsRow?.classList.toggle('is-dimmed', !curUgCfg.backupEnabled);
+    };
+
+    const persistUpgradeSafety = async () => {
+      const prev = { ...curUgCfg };
+      const next = normalizeUpgradeSafety({
+        fingerprintGate: Boolean(ugFpEl?.checked),
+        spectralGate: Boolean(ugSpEl?.checked),
+        defectGate: Boolean(ugDfEl?.checked),
+        backupEnabled: Boolean(ugBkEl?.checked),
+        backupRetentionDays: Number(ugRetEl?.value) || prev.backupRetentionDays,
+        backupMaxMB: Number(ugMaxEl?.value) || prev.backupMaxMB,
+      });
+      syncUpgradeSafetyControls(next);
+      try {
+        const saved = await api.saveUpgradeSafetySettings(next);
+        if (saved && typeof saved === 'object') syncUpgradeSafetyControls(saved);
+        showToast('已保存升级安全保护设置', 'success');
+      } catch (err) {
+        syncUpgradeSafetyControls(prev);
+        showToast(`保存升级保护设置失败: ${err.message}`, 'error');
+      }
+    };
+
+    [ugFpEl, ugSpEl, ugDfEl, ugBkEl, ugRetEl, ugMaxEl].forEach((ctrl) => {
+      ctrl?.addEventListener('change', persistUpgradeSafety);
+    });
+
+    if (upgradeSafetyNeedsHydrate) {
+      api.getUpgradeSafetySettings().then((cfg) => {
+        if (state.navSeq !== seq || !cfg) return;
+        syncUpgradeSafetyControls(cfg);
+      }).catch(() => {});
+    }
+
+    ugToggleBtn?.addEventListener('click', () => {
+      state.ugBackupsCollapsed = !state.ugBackupsCollapsed;
+      ugListEl?.classList.toggle('hidden', state.ugBackupsCollapsed);
+      ugToggleBtn.setAttribute('aria-expanded', String(!state.ugBackupsCollapsed));
+      const caret = ugToggleBtn.querySelector('.ug-recycle-caret');
+      if (caret) caret.textContent = state.ugBackupsCollapsed ? '▸' : '▾';
+    });
+
+    const loadUpgradeBackupsSection = async () => {
+      if (!ugListEl) return;
+      try {
+        const res = await api.getUpgradeBackups(50);
+        if (state.navSeq !== seq || !ugListEl.isConnected) return;
+        syncUpgradeBackupsMap(res);
+        const backups = Array.isArray(res?.backups) ? res.backups : [];
+        const totalBytes = Number(res?.totalBytes) || 0;
+        const maxBytes = Number(res?.maxBytes) || (curUgCfg.backupMaxMB * 1024 * 1024);
+        if (ugCountBadge) ugCountBadge.textContent = String(backups.length);
+        if (ugUsageEl) {
+          ugUsageEl.textContent = `已用 ${formatMB(totalBytes)} / ${formatByteCapacity(maxBytes)}`;
+        }
+        if (ugClearBtn) ugClearBtn.disabled = backups.length === 0;
+        if (!backups.length) {
+          ugListEl.innerHTML = '<div class="ug-backups-empty">暂无升级备份记录。开启「旧音源回收站备份」后，每次无损升级替换前的原文件都会保留在此。</div>';
+          return;
+        }
+        ugListEl.innerHTML = backups.map((b) => {
+          const oldFmt = formatUpgradeBackupFormat(b.oldSuffix, b.oldBitRate);
+          const newFmt = formatUpgradeBackupFormat(b.newSuffix, b.newBitRate);
+          const transLabel = [oldFmt, newFmt].filter(Boolean).join(' → ');
+          const noteText = formatUpgradeBackupNote(b);
+          const timeText = formatUpgradeBackupTimestamp(b.createdAt);
+          const sizeText = Number(b.oldSize) > 0 ? formatMB(b.oldSize) : '';
+          const metaLine = [noteText, sizeText, timeText].filter(Boolean).join(' · ');
+          return `
+            <div class="ug-backup-item ${b.restored ? 'is-restored' : ''}" data-ug-backup-id="${escapeHtml(b.id)}">
+              <div class="ug-backup-main">
+                <div class="ug-backup-title-row">
+                  <span class="ug-backup-title">${escapeHtml(b.title || '未知歌曲')}</span>
+                  ${b.artist ? `<span class="ug-backup-artist">${escapeHtml(b.artist)}</span>` : ''}
+                </div>
+                <div class="ug-backup-spec-row">
+                  ${transLabel ? `<span class="ug-backup-trans">${escapeHtml(transLabel)}</span>` : ''}
+                  ${metaLine ? `<span class="ug-backup-note">${escapeHtml(metaLine)}</span>` : ''}
+                </div>
+              </div>
+              <div class="ug-backup-actions">
+                ${b.restored
+                  ? '<span class="badge badge-muted">已恢复</span>'
+                  : `<button type="button" class="btn btn-secondary btn-sm" data-ug-restore="${escapeHtml(b.id)}">撤回恢复</button>`}
+                <button type="button" class="icon-btn ug-backup-del-btn" data-ug-delete="${escapeHtml(b.id)}" title="删除此备份" aria-label="删除此备份">${icon('trash', 14)}</button>
+              </div>
+            </div>`;
+        }).join('');
+
+        ugListEl.querySelectorAll('[data-ug-restore]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const b = backups.find((x) => x.id === btn.dataset.ugRestore);
+            if (!b) return;
+            confirmAndRestoreUpgradeBackup(b, {
+              onRestored: () => loadUpgradeBackupsSection(),
+            });
+          });
+        });
+
+        ugListEl.querySelectorAll('[data-ug-delete]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.dataset.ugDelete;
+            if (!id) return;
+            btn.disabled = true;
+            try {
+              await api.deleteUpgradeBackup(id);
+              showToast('已删除该条升级备份', 'success');
+              await loadUpgradeBackupsSection();
+            } catch (err) {
+              showToast(`删除备份失败: ${err.message}`, 'error');
+              btn.disabled = false;
+            }
+          });
+        });
+      } catch (err) {
+        if (state.navSeq !== seq || !ugListEl.isConnected) return;
+        if (ugUsageEl) ugUsageEl.textContent = '读取失败';
+        ugListEl.innerHTML = `<div class="source-meta" style="padding:10px 0">加载升级记录失败：${escapeHtml(err?.message || '请稍后重试')}</div>`;
+      }
+    };
+
+    state._refreshSettingsBackups = loadUpgradeBackupsSection;
+    ugClearBtn?.addEventListener('click', () => {
+      openConfirmModal({
+        title: '清空升级回收站',
+        message: '确定要删除回收站中保留的所有旧音源备份文件吗？此操作不可撤销，但不影响曲库中当前的歌曲文件。',
+        confirmText: '确认清空',
+        danger: true,
+        onConfirm: async () => {
+          const res = await api.clearUpgradeBackups();
+          showToast(res?.removed > 0 ? `已清空回收站（共清理 ${res.removed} 条备份）` : '回收站已清空', 'success');
+          await loadUpgradeBackupsSection();
+        },
+      });
+    });
+    loadUpgradeBackupsSection();
+
     bindLxSettingsEvents(els.viewContainer, { rerender: () => renderSettings({ preserveScroll: true }), toast: showToast, confirm: openConfirmModal, scripts: lxStatus.scripts || [] });
     const extBiliEn = $('extBiliEnabledCheck');
     const extBiliSearch = $('extBiliSearchCheck');
@@ -8618,13 +8951,21 @@ async function renderSettings(opts = {}) {
       $('maintUpgradeBtn')?.addEventListener('click', () => {
         openConfirmModal({
           title: '批量升级曲库无损音质',
-          message: `将为曲库中 ${m.nonLossless} 首非无损曲目加入后台无损升级队列（仅在匹配到更高音质 FLAC 时原位替换，只升不降）。确定开始？`,
+          message: `将为曲库中 ${m.nonLossless} 首非无损曲目加入后台无损升级队列（已锁定音源将自动跳过，替换前自动执行声纹/频谱质检并备份旧音源）。确定开始？`,
           confirmText: `升级无损 (${m.nonLossless})`,
           onConfirm: async () => {
             try {
               const res = await api.upgradeLibraryLossless({});
-              showToast(res.queued > 0 ? `已将 ${res.queued} 首非无损曲目加入无损升级队列（只升不降）` : '相关曲目已在队列中', 'success');
-              refreshDownloadJobs().catch(() => {});
+              const skippedLocked = Number(res?.skippedLocked) || 0;
+              const lockPart = skippedLocked > 0 ? `，已跳过 ${skippedLocked} 首锁定音源` : '';
+              if (res?.queued > 0) {
+                showToast(`已将 ${res.queued} 首非无损曲目加入无损升级队列（含质检保护${lockPart}）`, 'success');
+                startDownloadPolling();
+              } else if (skippedLocked > 0) {
+                showToast(`非无损曲目均已锁定音源（跳过 ${skippedLocked} 首）`, 'info');
+              } else {
+                showToast('相关曲目已在队列中', 'info');
+              }
             } catch (err) {
               showToast(`启动失败: ${err.message}`, 'error');
             }
@@ -9191,6 +9532,7 @@ function buildTrackTableHTML(tracks, opts = {}) {
           const isSelected = state.selectedTrackIds.has(tr.id);
           const unavailable = Boolean(tr.unavailable);
           const lossless = !unavailable && isLosslessSuffix(tr.suffix);
+          const audioLocked = !unavailable && Boolean(tr.audioLocked);
           const isCached = !unavailable && offline.isCached(tr.id);
           const coverSrc = tr.cover || (unavailable ? COVER_FALLBACK_URI : api.coverUrl(tr.id, 128));
           const artistHtml = !unavailable && tr.artistId
@@ -9242,6 +9584,7 @@ function buildTrackTableHTML(tracks, opts = {}) {
                 <div class="track-title-row">
                   <div class="track-title">${escapeHtml(tr.title)}</div>
                   ${lossless ? `<span class="track-lossless-tag" title="${escapeHtml(String(tr.suffix || 'FLAC').toUpperCase())} 无损">无损</span>` : ''}
+                  ${audioLocked ? `<span class="track-lock-tag" title="已锁定音源（一键升级将跳过）" aria-label="已锁定音源">${icon('lock', 11)}</span>` : ''}
                   ${isCached ? `<span class="track-cached-tag" title="已离线缓存，断网可播">${icon('check', 11)}</span>` : ''}
                   ${isSuspectedTrial ? `<span class="track-trial-tag" title="时长仅 ${tr.duration} 秒，疑似 VIP 试听片段；右键可「更换音源」替换完整版">疑似试听</span>` : ''}
                   ${missingTagHtml}
@@ -10054,6 +10397,331 @@ async function measureTrackReplayGain(track) {
   showToast(res?.message || '响度已写入', 'success');
 }
 
+function normalizeUpgradeSafety(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    fingerprintGate: src.fingerprintGate !== false,
+    spectralGate: src.spectralGate !== false,
+    defectGate: src.defectGate !== false,
+    backupEnabled: src.backupEnabled !== false,
+    backupRetentionDays: Math.max(1, Number(src.backupRetentionDays) || 14),
+    backupMaxMB: Math.max(64, Number(src.backupMaxMB) || 2048),
+  };
+}
+
+function buildUpgradeRetentionOptionsHtml(currentDays) {
+  const presets = [7, 14, 30];
+  const cur = Math.max(1, Number(currentDays) || 14);
+  const vals = presets.includes(cur) ? presets : [...presets, cur].sort((a, b) => a - b);
+  return vals.map((d) => `<option value="${d}" ${d === cur ? 'selected' : ''}>${d} 天</option>`).join('');
+}
+
+function buildUpgradeMaxMBOptionsHtml(currentMB) {
+  const presets = [
+    { mb: 512, label: '512 MB' },
+    { mb: 1024, label: '1 GB' },
+    { mb: 2048, label: '2 GB' },
+    { mb: 5120, label: '5 GB' },
+  ];
+  const cur = Math.max(64, Number(currentMB) || 2048);
+  const list = presets.some((p) => p.mb === cur)
+    ? presets
+    : [...presets, { mb: cur, label: cur >= 1024 ? `${(cur / 1024).toFixed(cur % 1024 === 0 ? 0 : 1)} GB` : `${cur} MB` }].sort((a, b) => a.mb - b.mb);
+  return list.map((p) => `<option value="${p.mb}" ${p.mb === cur ? 'selected' : ''}>${p.label}</option>`).join('');
+}
+
+function formatByteCapacity(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  const gb = n / (1024 * 1024 * 1024);
+  if (gb >= 1) {
+    return `${gb % 1 === 0 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
+  }
+  return `${Math.round(n / (1024 * 1024))} MB`;
+}
+
+function formatUpgradeBackupFormat(suffix, bitRate) {
+  const s = String(suffix || '').trim().toUpperCase();
+  const br = Number(bitRate) || 0;
+  if (s && br > 0) return `${s} ${br}k`;
+  if (s) return s;
+  if (br > 0) return `${br}k`;
+  return '';
+}
+
+function formatUpgradeBackupNote(b) {
+  if (!b) return '';
+  if (b.qualityNote) return String(b.qualityNote).trim();
+  const parts = [];
+  if (Number(b.cutoffHz) > 0) parts.push(`${(Number(b.cutoffHz) / 1000).toFixed(1)} kHz`);
+  if (Number(b.fingerprintSim) > 0) {
+    const sim = Number(b.fingerprintSim) <= 1 ? Math.round(Number(b.fingerprintSim) * 100) : Math.round(Number(b.fingerprintSim));
+    parts.push(`声纹 ${sim}%`);
+  }
+  if (b.reason) parts.push(String(b.reason).trim());
+  return parts.join(' · ');
+}
+
+function formatUpgradeBackupTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return `${sameYear ? '' : `${d.getFullYear()}-`}${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function syncUpgradeBackupsMap(res) {
+  state.upgradeBackupsData = res || null;
+  const nextMap = new Map();
+  const list = Array.isArray(res?.backups) ? res.backups : [];
+  for (const b of list) {
+    if (!b || b.restored || !b.trackId) continue;
+    const prev = nextMap.get(b.trackId);
+    if (!prev || String(b.createdAt || '') > String(prev.createdAt || '')) {
+      nextMap.set(b.trackId, b);
+    }
+  }
+  state.upgradeBackupsByTrack = nextMap;
+}
+
+async function refreshUpgradeBackupsCache(limit = 50) {
+  if (state.isOffline || !isAdminUser()) return;
+  try {
+    const res = await api.getUpgradeBackups(limit);
+    syncUpgradeBackupsMap(res);
+  } catch {
+    // Ignore silently when offline or backend endpoint unavailable
+  }
+}
+
+function applyTrackAudioLockLocally(trackId, locked) {
+  if (!trackId) return;
+  const flag = Boolean(locked);
+  const patchList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (item && item.id === trackId) item.audioLocked = flag;
+    }
+  };
+  patchList(state.currentTrackList);
+  patchList(state.tracksCache);
+  patchList(player.queue);
+  const cur = player.currentTrack();
+  if (cur && cur.id === trackId) cur.audioLocked = flag;
+  state.searchCache = null;
+  api.invalidateCache?.();
+
+  document.querySelectorAll(`.track-row[data-track-id="${CSS.escape(trackId)}"] .track-title-row`).forEach((titleRow) => {
+    const existing = titleRow.querySelector('.track-lock-tag');
+    if (flag && !existing) {
+      const span = document.createElement('span');
+      span.className = 'track-lock-tag';
+      span.title = '已锁定音源（一键升级将跳过）';
+      span.setAttribute('aria-label', '已锁定音源');
+      span.innerHTML = icon('lock', 11);
+      const anchor = titleRow.querySelector('.track-lossless-tag') || titleRow.querySelector('.track-title');
+      if (anchor) anchor.insertAdjacentElement('afterend', span);
+      else titleRow.appendChild(span);
+    } else if (!flag && existing) {
+      existing.remove();
+    }
+  });
+}
+
+function confirmAndRestoreUpgradeBackup(backup, opts = {}) {
+  if (!backup || !backup.id) return;
+  const oldLabel = formatUpgradeBackupFormat(backup.oldSuffix, backup.oldBitRate) || '原版音频';
+  openConfirmModal({
+    title: '撤回无损升级',
+    message: `确定将「${backup.title || '该曲目'}」恢复为升级前的原版（${oldLabel}）吗？恢复后将自动锁定此曲音源，避免后续一键升级再次覆盖。`,
+    confirmText: '确认撤回恢复',
+    onConfirm: async () => {
+      try {
+        const res = await api.restoreUpgradeBackup(backup.id, true);
+        api.invalidateCache?.();
+        state.searchCache = null;
+        state.localLibraryIndex = null;
+        if (res?.track && res.track.id) {
+          const restoredTrack = { ...res.track, audioLocked: Boolean(res.audioLocked ?? res.track.audioLocked ?? true) };
+          for (let i = 0; i < player.queue.length; i += 1) {
+            if (player.queue[i]?.id === restoredTrack.id || player.queue[i]?.id === backup.trackId) {
+              player.queue[i] = { ...player.queue[i], ...restoredTrack };
+            }
+          }
+          const cur = player.currentTrack();
+          if (cur && (cur.id === restoredTrack.id || cur.id === backup.trackId)) {
+            Object.assign(cur, restoredTrack);
+            syncQualityBadge();
+            renderNowPlaying();
+            if (state.stageOpen) renderStage();
+          }
+        }
+        await refreshUpgradeBackupsCache().catch(() => {});
+        showToast(res?.message || `已将「${backup.title || '该曲目'}」恢复为原版 ${oldLabel} 并锁定音源`, 'success');
+        if (typeof opts.onRestored === 'function') {
+          opts.onRestored(res);
+        } else if (state.view === 'playlist' && state.params?.id) {
+          renderPlaylistDetail(state.params.id, { preserveScroll: true });
+        } else if (['album', 'artist', 'tracks', 'search', 'home'].includes(state.view)) {
+          navigate(state.view, state.params || {}, { replaceState: true, preserveScroll: true });
+        } else if (state.view === 'settings' && typeof state._refreshSettingsBackups === 'function') {
+          state._refreshSettingsBackups();
+        }
+      } catch (err) {
+        showToast(`撤回恢复失败: ${err.message}`, 'error');
+      }
+    },
+  });
+}
+
+async function openAudioQualityModal(track) {
+  if (!track || !track.id) return;
+  const specHead = formatUpgradeBackupFormat(track.suffix, track.bitRate);
+  openModal(`
+    <div class="aq-modal-head">
+      <div style="min-width:0">
+        <h3 style="margin:0 0 4px">音频质检报告</h3>
+        <div class="source-meta aq-modal-sub">${escapeHtml(track.title || '未知歌曲')}${track.artist ? ` · ${escapeHtml(track.artist)}` : ''}${specHead ? ` · ${escapeHtml(specHead)}` : ''}</div>
+      </div>
+    </div>
+    <div id="audioQualityModalBody" class="aq-modal-body">
+      <div class="aq-loading-box">
+        <span class="scan-pulse-dot" aria-hidden="true"></span>
+        <span>正在分析频谱高频截止、综合响度与削波相位，请稍候…</span>
+      </div>
+    </div>
+    <div class="modal-actions" id="audioQualityModalActions" style="margin-top:16px">
+      <button type="button" class="btn btn-secondary" id="aqCloseBtn">关闭</button>
+    </div>
+  `);
+  $('aqCloseBtn')?.addEventListener('click', closeModal);
+
+  const runInspect = async () => {
+    const bodyEl = $('audioQualityModalBody');
+    const actionsEl = $('audioQualityModalActions');
+    if (!bodyEl) return;
+    bodyEl.innerHTML = `
+      <div class="aq-loading-box">
+        <span class="scan-pulse-dot" aria-hidden="true"></span>
+        <span>正在分析频谱高频截止、综合响度与削波相位，请稍候…</span>
+      </div>`;
+    try {
+      const res = await api.analyzeTrackQuality(track.id);
+      if (!bodyEl.isConnected) return;
+      const r = res?.report || {};
+      const verdict = String(r.verdict || 'good').toLowerCase();
+      const verdictMeta = verdict === 'reject'
+        ? { cls: 'is-reject', dot: '🔴', label: '异常' }
+        : verdict === 'warn'
+          ? { cls: 'is-warn', dot: '🟡', label: '注意' }
+          : { cls: 'is-good', dot: '🟢', label: '正常' };
+      const cutoffText = Number(r.cutoffHz) > 0 ? `${(Number(r.cutoffHz) / 1000).toFixed(1)} kHz` : '—';
+      const lufsText = Number.isFinite(Number(r.integratedLufs)) ? `${Number(r.integratedLufs).toFixed(1)} LUFS` : '—';
+      const lraText = Number.isFinite(Number(r.lra)) ? `${Number(r.lra).toFixed(1)} LU` : '—';
+      const truePeakText = Number.isFinite(Number(r.truePeakDbfs))
+        ? `${Number(r.truePeakDbfs).toFixed(1)} dBTP`
+        : (Number.isFinite(Number(r.peakDbfs)) ? `${Number(r.peakDbfs).toFixed(1)} dBFS` : '—');
+      const peakSub = Number.isFinite(Number(r.peakDbfs)) && Number.isFinite(Number(r.truePeakDbfs))
+        ? `峰值 ${Number(r.peakDbfs).toFixed(1)} dBFS`
+        : '';
+      const clipRatio = Number(r.clippingRatio);
+      const clipText = Number.isFinite(clipRatio) ? `${(clipRatio * 100).toFixed(clipRatio > 0 && clipRatio < 0.0001 ? 4 : 2)}%` : '—';
+      const lrVal = Number(r.lrCorrelation);
+      const lrText = Number.isFinite(lrVal) ? `${lrVal >= 0 ? '+' : ''}${lrVal.toFixed(2)}` : '—';
+      const lrHint = r.phaseInverted ? '反相异常' : (Number.isFinite(lrVal) ? (lrVal < 0 ? '偏反相' : '同相正常') : '');
+
+      const flags = [];
+      if (r.suspectFakeLossless) flags.push('<span class="badge badge-danger">疑似假无损</span>');
+      if (r.severeClipping) flags.push('<span class="badge badge-danger">严重削波</span>');
+      if (r.phaseInverted) flags.push('<span class="badge badge-danger">声道反相</span>');
+
+      const techParts = [];
+      if (res?.suffix) techParts.push(String(res.suffix).toUpperCase());
+      if (Number(res?.bitRate) > 0) techParts.push(`${Number(res.bitRate)} kbps`);
+      if (Number(r.sampleRate) > 0) techParts.push(`${(Number(r.sampleRate) / 1000).toFixed(r.sampleRate % 1000 === 0 ? 0 : 1)} kHz`);
+      if (Number(r.channels) > 0) techParts.push(`${Number(r.channels)} 声道`);
+      if (Number(r.durationSec) > 0) techParts.push(formatTime(r.durationSec));
+
+      bodyEl.innerHTML = `
+        <div class="aq-verdict-banner ${verdictMeta.cls}">
+          <div class="aq-verdict-top">
+            <span class="aq-verdict-pill">${verdictMeta.dot} ${verdictMeta.label}</span>
+            ${flags.length ? `<div class="aq-flag-row">${flags.join('')}</div>` : ''}
+          </div>
+          ${r.summary ? `<div class="aq-verdict-summary">${escapeHtml(r.summary)}</div>` : ''}
+        </div>
+        <div class="aq-metrics-grid">
+          <div class="aq-metric-card ${r.suspectFakeLossless ? 'is-alert' : ''}">
+            <div class="aq-metric-label">频谱有效高频</div>
+            <div class="aq-metric-value">${escapeHtml(cutoffText)}</div>
+          </div>
+          <div class="aq-metric-card">
+            <div class="aq-metric-label">综合响度</div>
+            <div class="aq-metric-value">${escapeHtml(lufsText)}</div>
+          </div>
+          <div class="aq-metric-card">
+            <div class="aq-metric-label">动态范围 (LRA)</div>
+            <div class="aq-metric-value">${escapeHtml(lraText)}</div>
+          </div>
+          <div class="aq-metric-card">
+            <div class="aq-metric-label">真实峰值</div>
+            <div class="aq-metric-value">${escapeHtml(truePeakText)}</div>
+            ${peakSub ? `<div class="aq-metric-sub">${escapeHtml(peakSub)}</div>` : ''}
+          </div>
+          <div class="aq-metric-card ${r.severeClipping ? 'is-alert' : ''}">
+            <div class="aq-metric-label">削波比例</div>
+            <div class="aq-metric-value">${escapeHtml(clipText)}</div>
+          </div>
+          <div class="aq-metric-card ${r.phaseInverted ? 'is-alert' : ''}">
+            <div class="aq-metric-label">声道相关性</div>
+            <div class="aq-metric-value">${escapeHtml(lrText)}</div>
+            ${lrHint ? `<div class="aq-metric-sub">${escapeHtml(lrHint)}</div>` : ''}
+          </div>
+        </div>
+        ${techParts.length ? `<div class="source-meta aq-tech-foot">${escapeHtml(techParts.join(' · '))}</div>` : ''}
+      `;
+
+      if (actionsEl && actionsEl.isConnected) {
+        const backup = state.upgradeBackupsByTrack?.get(track.id) || null;
+        const canRestore = Boolean(isAdminUser() && backup && !backup.restored);
+        const canReplace = Boolean(isAdminUser() && (verdict === 'warn' || verdict === 'reject'));
+        actionsEl.innerHTML = `
+          ${canRestore ? `<button type="button" class="btn btn-secondary" id="aqRestoreBtn">${icon('undo', 14)} 撤回升级</button>` : ''}
+          ${canReplace ? `<button type="button" class="btn btn-secondary" id="aqReplaceBtn">更换音源</button>` : ''}
+          <button type="button" class="btn btn-primary" id="aqCloseBtn">关闭</button>
+        `;
+        $('aqCloseBtn')?.addEventListener('click', closeModal);
+        $('aqReplaceBtn')?.addEventListener('click', () => {
+          closeModal();
+          enterReplaceTrackSourceMode(track);
+        });
+        $('aqRestoreBtn')?.addEventListener('click', () => {
+          closeModal();
+          confirmAndRestoreUpgradeBackup(backup);
+        });
+      }
+    } catch (err) {
+      if (!bodyEl.isConnected) return;
+      const isAuthErr = err?.status === 401;
+      const msg = isAuthErr
+        ? '当前登录会话已过期或未授权，请重新登录后重试音频质检。'
+        : (err?.message || '音频质检失败，请稍后重试');
+      bodyEl.innerHTML = `<div class="aq-error-box">${escapeHtml(msg)}</div>`;
+      if (actionsEl && actionsEl.isConnected) {
+        actionsEl.innerHTML = `
+          ${!isAuthErr ? '<button type="button" class="btn btn-secondary" id="aqRetryBtn">重试</button>' : ''}
+          <button type="button" class="btn btn-primary" id="aqCloseBtn">关闭</button>
+        `;
+        $('aqCloseBtn')?.addEventListener('click', closeModal);
+        $('aqRetryBtn')?.addEventListener('click', runInspect);
+      }
+    }
+  };
+
+  runInspect();
+}
+
 function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
   if (!els.contextMenu || !track) return;
   const isStarred = state.starredIds.has(track.id) || Boolean(track.starred);
@@ -10061,6 +10729,11 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
   const unavailable = Boolean(track.unavailable);
   const canManageTrack = isAdminUser() && !unavailable && track.sourceType !== 'lx';
   const canManageMissing = unavailable && Boolean(opts.playlistId) && isAdminUser();
+  const isAudioLocked = Boolean(track.audioLocked);
+  const trackBackup = canManageTrack ? (state.upgradeBackupsByTrack?.get(track.id) || null) : null;
+  const backupOrigLabel = trackBackup && !trackBackup.restored
+    ? (formatUpgradeBackupFormat(trackBackup.oldSuffix, trackBackup.oldBitRate) || '原版')
+    : '';
   const itemsHtml = `
     ${unavailable ? `${canManageMissing ? `<button class="context-menu-item" data-cm="auto-backfill" type="button">${icon('download', 14)} 自动下载此曲</button>` : ''}
     <button class="context-menu-item" data-cm="refind" type="button">${icon('search', 14)} 在线重寻匹配</button>
@@ -10079,6 +10752,9 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
     <button class="context-menu-item" data-cm="cache" type="button">${isCached ? `${icon('close', 14)} 移除离线缓存` : `${icon('cache', 14)} 离线缓存（${escapeHtml(shortUnifiedQuality(offline.getCacheQuality()))}）`}</button>
     <button class="context-menu-item" data-cm="download" type="button">${icon('download', 14)} ${track.sourceType === 'lx' ? `下载在线音频（${escapeHtml(shortUnifiedQuality(player.downloadQuality))}）` : '下载原文件'}</button>` : ''}
     ${canManageTrack ? `<div class="context-menu-sep"></div>
+    <button class="context-menu-item" data-cm="analyze-quality" type="button">${icon('waveform', 14)} 音频质检</button>
+    <button class="context-menu-item" data-cm="toggle-audio-lock" type="button">${icon(isAudioLocked ? 'unlock' : 'lock', 14)} ${isAudioLocked ? '取消锁定音源' : '锁定音源'}</button>
+    ${backupOrigLabel ? `<button class="context-menu-item" data-cm="restore-upgrade-backup" type="button">${icon('undo', 14)} 撤回升级（恢复为原版 ${escapeHtml(backupOrigLabel)}）</button>` : ''}
     <button class="context-menu-item" data-cm="identify" type="button">${icon('search', 14)} 识别并补全</button>
     <button class="context-menu-item" data-cm="replaygain" type="button">${icon('music', 14)} 测量响度</button>
     <button class="context-menu-item" data-cm="replace-source" type="button">${icon('search', 14)} 更换音源（替换文件）</button>
@@ -10173,6 +10849,17 @@ function openTrackContextMenu(track, tracks, idx, x, y, opts = {}) {
           renderNowPlaying();
         } else if (action === 'download') {
           triggerTrackDownload(track);
+        } else if (action === 'analyze-quality') {
+          openAudioQualityModal(track);
+        } else if (action === 'toggle-audio-lock') {
+          const nextLocked = !Boolean(track.audioLocked);
+          const res = await api.setTrackAudioLock(track.id, nextLocked);
+          const locked = Boolean(res?.audioLocked ?? nextLocked);
+          track.audioLocked = locked;
+          applyTrackAudioLockLocally(track.id, locked);
+          showToast(locked ? `已锁定「${track.title}」音源（一键升级将跳过）` : `已取消锁定「${track.title}」音源`, 'success');
+        } else if (action === 'restore-upgrade-backup' && trackBackup) {
+          confirmAndRestoreUpgradeBackup(trackBackup);
         } else if (action === 'identify') {
           await identifyAndComplete(track);
         } else if (action === 'replaygain') {
@@ -12506,6 +13193,9 @@ function clearSessionUI() {
   state.searchCache = null;
   state.selectedTrackIds.clear();
   state.currentTrackList = [];
+  state.upgradeBackupsByTrack.clear();
+  state.upgradeBackupsData = null;
+  state._refreshSettingsBackups = null;
   if (els.sidebarPlaylists) els.sidebarPlaylists.innerHTML = '';
   if (els.viewContainer) els.viewContainer.innerHTML = '';
 }
@@ -12538,6 +13228,7 @@ async function loadAuthenticatedApp() {
         if (st?.running) startScanStatusPolling({ notifyOnFinish: true });
       }).catch(() => {});
       refreshDownloadJobs().catch(() => {});
+      refreshUpgradeBackupsCache().catch(() => {});
     }
   }
   await Promise.all([

@@ -190,3 +190,81 @@ func BenchmarkSQLiteStoreSearch50k(b *testing.B) {
 		}
 	}
 }
+
+func TestSQLiteAudioLockedAndUpgradeBackupsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	sq, err := NewSQLiteStore(dir)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+
+	src, err := sq.SaveSource(model.Source{Name: "Local", Type: model.SourceLocal, Path: "/music", Enabled: true})
+	if err != nil {
+		t.Fatalf("SaveSource: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := sq.UpsertTrack(model.Track{
+		ID: "tr-p1", Title: "Persist Track", Artist: "Artist", ArtistID: "ar-1",
+		Album: "Album", AlbumID: "al-1", SourceID: src.ID, SourceType: model.SourceLocal,
+		Location: "/music/persist.flac", AddedAt: now, ModifiedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertTrack: %v", err)
+	}
+	if err := sq.SetTrackAudioLocked("tr-p1", true); err != nil {
+		t.Fatalf("SetTrackAudioLocked: %v", err)
+	}
+	// Upsert with a new track ID at the SAME source_id + location must still preserve audio_locked.
+	if err := sq.UpsertTrack(model.Track{
+		ID: "tr-p1-reloc", Title: "Persist Track", Artist: "Artist", ArtistID: "ar-1",
+		Album: "Album", AlbumID: "al-1", SourceID: src.ID, SourceType: model.SourceLocal,
+		Location: "/music/persist.flac", AddedAt: now, ModifiedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertTrack same location: %v", err)
+	}
+	if trLoc, err := sq.GetTrack("tr-p1-reloc"); err != nil || !trLoc.AudioLocked {
+		t.Fatalf("expected same-location UpsertTrack to inherit audio_locked=true, got %+v err=%v", trLoc, err)
+	}
+
+	if err := sq.SaveUpgradeBackup(model.UpgradeBackup{
+		ID: "ub-persist", TrackID: "tr-p1", OldTrackID: "tr-old", Title: "Persist Track", Artist: "Artist",
+		OldSuffix: "mp3", OldBitRate: 320, OldSize: 4096, OldLocation: "/music/persist.mp3",
+		OldSourceID: src.ID, OldSourceType: model.SourceLocal, NewSuffix: "flac", NewBitRate: 1024, NewSize: 16384,
+		BackupFile: "ub-persist.mp3", FingerprintSim: 0.91, CutoffHz: 21000, QualityNote: "高频延伸至 21.0 kHz",
+		Reason: "auto_lossless_upgrade", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveUpgradeBackup: %v", err)
+	}
+	if err := sq.SetUpgradeSafetyConfig(model.UpgradeSafetyConfig{
+		FingerprintGate:     true,
+		SpectralGate:        false,
+		DefectGate:          true,
+		BackupEnabled:       true,
+		BackupRetentionDays: 30,
+		BackupMaxMB:         4096,
+	}); err != nil {
+		t.Fatalf("SetUpgradeSafetyConfig: %v", err)
+	}
+	if err := sq.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen DB and verify schema migrations are idempotent and all data persisted.
+	sq2, err := NewSQLiteStore(dir)
+	if err != nil {
+		t.Fatalf("reopen NewSQLiteStore: %v", err)
+	}
+	defer sq2.Close()
+
+	tr, err := sq2.GetTrack("tr-p1")
+	if err != nil || !tr.AudioLocked {
+		t.Fatalf("after reopen GetTrack(tr-p1) = %+v err=%v, want AudioLocked=true", tr, err)
+	}
+	b, ok := sq2.GetUpgradeBackup("ub-persist")
+	if !ok || b.BackupFile != "ub-persist.mp3" || b.FingerprintSim != 0.91 || b.CutoffHz != 21000 || b.Reason != "auto_lossless_upgrade" {
+		t.Fatalf("after reopen GetUpgradeBackup = %+v ok=%v", b, ok)
+	}
+	cfg := sq2.GetUpgradeSafetyConfig()
+	if cfg.SpectralGate || !cfg.FingerprintGate || cfg.BackupRetentionDays != 30 || cfg.BackupMaxMB != 4096 {
+		t.Fatalf("after reopen GetUpgradeSafetyConfig = %+v", cfg)
+	}
+}

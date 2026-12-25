@@ -488,6 +488,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/enrich-all", s.requireAdmin(s.handleEnrichAll))
 	mux.HandleFunc("/api/library/cleanup-genres", s.requireAdmin(s.handleCleanupGenres))
 	mux.HandleFunc("/api/library/upgrade-lossless", s.requireAdmin(s.handleLibraryUpgradeLossless))
+	mux.HandleFunc("/api/library/upgrade-backups", s.requireAdmin(s.handleUpgradeBackups))
+	mux.HandleFunc("/api/library/upgrade-backups/", s.requireAdmin(s.handleUpgradeBackupByID))
 	mux.HandleFunc("/api/library/audit", s.requireAdmin(s.handleLibraryAudit))
 	mux.HandleFunc("/api/library/audit/repair", s.requireAdmin(s.handleLibraryAuditRepair))
 	mux.HandleFunc("/api/library/maintenance/summary", s.requireAdmin(s.handleMaintenanceSummary))
@@ -495,6 +497,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/maintenance/replaygain", s.requireAdmin(s.handleBatchReplayGain))
 	mux.HandleFunc("/api/library/cleanup-orphans", s.requireAdmin(s.handleCleanupOrphans))
 	mux.HandleFunc("/api/settings/bootstrap", s.protect(s.handleSettingsBootstrap))
+	mux.HandleFunc("/api/settings/upgrade-safety", s.requireAdmin(s.handleUpgradeSafetySettings))
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
 	mux.HandleFunc("/api/settings/ext-sources", s.requireAdmin(s.handleExtSourcesSettings))
@@ -2282,6 +2285,14 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[1] == "replaygain" {
 		s.handleReplayGain(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "audio-lock" {
+		s.handleTrackAudioLock(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "analyze-quality" {
+		s.handleTrackAnalyzeQuality(w, r, id)
 		return
 	}
 
@@ -4133,6 +4144,7 @@ func (s *Server) handleSettingsBootstrap(w http.ResponseWriter, r *http.Request)
 		"client":  "",
 		"fromEnv": false,
 	}
+	upgradeSafety := store.DefaultUpgradeSafetyConfig()
 
 	if isAdmin {
 		rawSources := s.Store.ListSources()
@@ -4167,6 +4179,7 @@ func (s *Server) handleSettingsBootstrap(w http.ResponseWriter, r *http.Request)
 			"client":  storedAcoustid,
 			"fromEnv": strings.TrimSpace(os.Getenv("ACOUSTID_CLIENT")) != "",
 		}
+		upgradeSafety = s.Store.GetUpgradeSafetyConfig()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -4179,6 +4192,7 @@ func (s *Server) handleSettingsBootstrap(w http.ResponseWriter, r *http.Request)
 		"extSources":     extSources,
 		"youtubeCookies": youtubeCookies,
 		"acoustid":       acoustid,
+		"upgradeSafety":  upgradeSafety,
 	})
 }
 

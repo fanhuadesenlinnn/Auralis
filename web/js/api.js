@@ -154,6 +154,38 @@ export const api = {
     request('/api/library/cleanup-genres', { method: 'POST', body: '{}' }),
   upgradeLibraryLossless: (payload = {}) =>
     request('/api/library/upgrade-lossless', { method: 'POST', body: JSON.stringify(payload) }),
+  setTrackAudioLock: (trackId, locked) =>
+    request(`/api/tracks/${encodeURIComponent(trackId)}/audio-lock`, {
+      method: 'PUT',
+      body: JSON.stringify({ locked: Boolean(locked) }),
+    }),
+  analyzeTrackQuality: (trackId) =>
+    request(`/api/tracks/${encodeURIComponent(trackId)}/analyze-quality`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  getUpgradeBackups: (limit = 50) =>
+    request(`/api/library/upgrade-backups?limit=${encodeURIComponent(limit)}`),
+  restoreUpgradeBackup: (backupId, lockAudio = true) =>
+    request(`/api/library/upgrade-backups/${encodeURIComponent(backupId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ lockAudio: Boolean(lockAudio) }),
+    }),
+  deleteUpgradeBackup: (backupId) =>
+    request(`/api/library/upgrade-backups/${encodeURIComponent(backupId)}`, {
+      method: 'DELETE',
+    }),
+  clearUpgradeBackups: () =>
+    request('/api/library/upgrade-backups', {
+      method: 'DELETE',
+    }),
+  getUpgradeSafetySettings: () =>
+    request('/api/settings/upgrade-safety'),
+  saveUpgradeSafetySettings: (cfg = {}) =>
+    request('/api/settings/upgrade-safety', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
   libraryAudit: () => request('/api/library/audit'),
   repairLibraryAudit: (payload = {}) =>
     request('/api/library/audit/repair', { method: 'POST', body: JSON.stringify(payload) }),

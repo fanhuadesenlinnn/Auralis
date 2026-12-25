@@ -687,6 +687,7 @@ type saveToLibraryParams struct {
 	AllowShortClip        bool   `json:"allowShortClip,omitempty"`
 	KeepCover             bool   `json:"keepCover,omitempty"`
 	LosslessOnly          bool   `json:"losslessOnly,omitempty"`
+	StrictFingerprint     bool   `json:"strictFingerprint,omitempty"`
 	StrictMatchTitle      string `json:"-"`
 	StrictMatchArtist     string `json:"-"`
 	StrictMatchDuration   int    `json:"-"`
@@ -1062,6 +1063,9 @@ func (s *Server) executeSaveFromExternalURL(
 			}
 			hasReplace = true
 			hasOldLibraryTrack = true
+			if body.LosslessOnly && body.StrictFingerprint && tr.AudioLocked {
+				return saveToLibraryResult{}, http.StatusConflict, errAudioLocked
+			}
 			if strings.TrimSpace(body.SourceID) == "" && tr.SourceID != "" {
 				body.SourceID = tr.SourceID
 			}
@@ -1331,6 +1335,11 @@ func (s *Server) executeSaveFromExternalURL(
 				return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
 			}
 		}
+		safetyRun, safetyStatus, safetyErr := s.beginUpgradeSafety(ctx, body, oldTrack, hasOldLibraryTrack, tmpPath, ext)
+		if safetyErr != nil {
+			return saveToLibraryResult{}, safetyStatus, safetyErr
+		}
+		defer safetyRun.Close()
 		if onProgress != nil {
 			onProgress("uploading", 0, written, 70)
 		}
@@ -1525,6 +1534,7 @@ func (s *Server) executeSaveFromExternalURL(
 		if hasReplace {
 			_ = s.Store.RebindTrackReferences(oldTrackID, oldCanonKey, tr)
 			if hasOldLibraryTrack {
+				safetyRun.Commit(tr)
 				s.cleanupReplacedTrack(ctx, oldTrack, tr, body.KeepCover)
 				if updated, err := s.Store.GetTrack(tr.ID); err == nil {
 					tr = updated
@@ -1631,6 +1641,11 @@ func (s *Server) executeSaveFromExternalURL(
 			return saveToLibraryResult{}, http.StatusUnprocessableEntity, err
 		}
 	}
+	safetyRun, safetyStatus, safetyErr := s.beginUpgradeSafety(ctx, body, oldTrack, hasOldLibraryTrack, tmpPath, ext)
+	if safetyErr != nil {
+		return saveToLibraryResult{}, safetyStatus, safetyErr
+	}
+	defer safetyRun.Close()
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		// Non-fatal on some filesystems
 	}
@@ -1751,6 +1766,7 @@ func (s *Server) executeSaveFromExternalURL(
 	if hasReplace {
 		_ = s.Store.RebindTrackReferences(oldTrackID, oldCanonKey, tr)
 		if hasOldLibraryTrack {
+			safetyRun.Commit(tr)
 			s.cleanupReplacedTrack(ctx, oldTrack, tr, body.KeepCover)
 			if updated, err := s.Store.GetTrack(tr.ID); err == nil {
 				tr = updated

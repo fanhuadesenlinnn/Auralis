@@ -36,6 +36,7 @@ type Store interface {
 	ReplaceSourceTracks(sourceID string, tracks []model.Track) error
 	SyncSourceTracks(sourceID string, tracks []model.Track) error
 	UpsertTrack(tr model.Track) error
+	SetTrackAudioLocked(trackID string, locked bool) error
 	SaveTrackOverride(ov model.TrackOverride) (model.Track, error)
 	DeleteTrack(id string) error
 	ListTracks(q model.TrackQuery) []model.Track
@@ -94,6 +95,17 @@ type Store interface {
 	SaveUser(u model.User) (model.User, error)
 	DeleteUser(username string) error
 
+	// Upgrade Safety & Rollback Backups
+	SaveUpgradeBackup(b model.UpgradeBackup) error
+	GetUpgradeBackup(id string) (model.UpgradeBackup, bool)
+	GetLatestUpgradeBackupForTrack(trackID string) (model.UpgradeBackup, bool)
+	ListUpgradeBackups(limit int) []model.UpgradeBackup
+	MarkUpgradeBackupRestored(id string) error
+	DeleteUpgradeBackup(id string) error
+	PruneUpgradeBackups(maxAge time.Duration, maxBytes int64) (removedFiles []string, err error)
+	GetUpgradeSafetyConfig() model.UpgradeSafetyConfig
+	SetUpgradeSafetyConfig(cfg model.UpgradeSafetyConfig) error
+
 	// Metadata flags & Backup
 	GetMeta(key string) (string, bool)
 	SetMeta(key, value string) error
@@ -147,19 +159,55 @@ type downloadJobsFile struct {
 	Jobs []model.DownloadJob `json:"jobs"`
 }
 
+type upgradeBackupsFile struct {
+	Items []model.UpgradeBackup `json:"items"`
+}
+
+const upgradeSafetyConfigMetaKey = "upgrade_safety_config"
+
+// DefaultUpgradeSafetyConfig returns the default lossless upgrade safety gate & backup policy.
+func DefaultUpgradeSafetyConfig() model.UpgradeSafetyConfig {
+	return model.UpgradeSafetyConfig{
+		FingerprintGate:     true,
+		SpectralGate:        true,
+		DefectGate:          true,
+		BackupEnabled:       true,
+		BackupRetentionDays: 14,
+		BackupMaxMB:         2048,
+	}
+}
+
+func decodeUpgradeSafetyConfig(raw string, ok bool) model.UpgradeSafetyConfig {
+	cfg := DefaultUpgradeSafetyConfig()
+	if !ok || strings.TrimSpace(raw) == "" {
+		return cfg
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return DefaultUpgradeSafetyConfig()
+	}
+	if cfg.BackupRetentionDays < 0 {
+		cfg.BackupRetentionDays = 0
+	}
+	if cfg.BackupMaxMB < 0 {
+		cfg.BackupMaxMB = 0
+	}
+	return cfg
+}
+
 // JSONStore is a thread-safe, atomically persisted JSON file store.
 type JSONStore struct {
-	mu           sync.RWMutex
-	dataDir      string
-	sources      map[string]model.Source
-	tracks       map[string]model.Track
-	overrides    map[string]model.TrackOverride
-	playlists    map[string]model.Playlist
-	starred      map[string]map[string]starredEntry // username -> trackID -> starredEntry
-	history      []model.PlayEvent
-	users        map[string]model.User
-	downloadJobs map[string]model.DownloadJob
-	meta         map[string]string
+	mu             sync.RWMutex
+	dataDir        string
+	sources        map[string]model.Source
+	tracks         map[string]model.Track
+	overrides      map[string]model.TrackOverride
+	playlists      map[string]model.Playlist
+	starred        map[string]map[string]starredEntry // username -> trackID -> starredEntry
+	history        []model.PlayEvent
+	users          map[string]model.User
+	downloadJobs   map[string]model.DownloadJob
+	upgradeBackups map[string]model.UpgradeBackup
+	meta           map[string]string
 }
 
 // NewJSONStore initializes the store directory and loads persisted files.
@@ -168,15 +216,16 @@ func NewJSONStore(dataDir string) (*JSONStore, error) {
 		return nil, err
 	}
 	s := &JSONStore{
-		dataDir:      dataDir,
-		sources:      make(map[string]model.Source),
-		tracks:       make(map[string]model.Track),
-		overrides:    make(map[string]model.TrackOverride),
-		playlists:    make(map[string]model.Playlist),
-		starred:      make(map[string]map[string]starredEntry),
-		users:        make(map[string]model.User),
-		downloadJobs: make(map[string]model.DownloadJob),
-		meta:         make(map[string]string),
+		dataDir:        dataDir,
+		sources:        make(map[string]model.Source),
+		tracks:         make(map[string]model.Track),
+		overrides:      make(map[string]model.TrackOverride),
+		playlists:      make(map[string]model.Playlist),
+		starred:        make(map[string]map[string]starredEntry),
+		users:          make(map[string]model.User),
+		downloadJobs:   make(map[string]model.DownloadJob),
+		upgradeBackups: make(map[string]model.UpgradeBackup),
+		meta:           make(map[string]string),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -302,6 +351,16 @@ func (s *JSONStore) load() error {
 			s.downloadJobs[job.ID] = job
 		}
 	}
+	var ubf upgradeBackupsFile
+	if err := readJSON(filepath.Join(s.dataDir, "upgrade_backups.json"), &ubf); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		for _, b := range ubf.Items {
+			s.upgradeBackups[b.ID] = b
+		}
+	}
 	return nil
 }
 
@@ -389,6 +448,17 @@ func (s *JSONStore) saveDownloadJobsLocked() error {
 		return list[i].CreatedAt.After(list[j].CreatedAt)
 	})
 	return writeJSONAtomic(filepath.Join(s.dataDir, "download_jobs.json"), downloadJobsFile{Jobs: list}, 0o644)
+}
+
+func (s *JSONStore) saveUpgradeBackupsLocked() error {
+	list := make([]model.UpgradeBackup, 0, len(s.upgradeBackups))
+	for _, b := range s.upgradeBackups {
+		list = append(list, b)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+	return writeJSONAtomic(filepath.Join(s.dataDir, "upgrade_backups.json"), upgradeBackupsFile{Items: list}, 0o644)
 }
 
 func normalizeUser(username string) string {
@@ -479,12 +549,23 @@ func (s *JSONStore) DeleteSource(id string) error {
 func (s *JSONStore) ReplaceSourceTracks(sourceID string, tracks []model.Track) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	lockedByID := make(map[string]bool)
+	lockedByLoc := make(map[string]bool)
 	for tid, tr := range s.tracks {
 		if tr.SourceID == sourceID {
+			if tr.AudioLocked {
+				lockedByID[tid] = true
+				if tr.Location != "" {
+					lockedByLoc[tr.Location] = true
+				}
+			}
 			delete(s.tracks, tid)
 		}
 	}
 	for _, tr := range tracks {
+		if lockedByID[tr.ID] || (tr.Location != "" && lockedByLoc[tr.Location]) {
+			tr.AudioLocked = true
+		}
 		if ov, hasOv := s.overrides[tr.ID]; hasOv {
 			ApplyTrackOverride(&tr, ov)
 		}
@@ -510,9 +591,17 @@ func (s *JSONStore) SyncSourceTracks(sourceID string, tracks []model.Track) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existingAddedAt := make(map[string]time.Time)
+	lockedByID := make(map[string]bool)
+	lockedByLoc := make(map[string]bool)
 	for tid, tr := range s.tracks {
 		if tr.SourceID == sourceID {
 			existingAddedAt[tid] = tr.AddedAt
+			if tr.AudioLocked {
+				lockedByID[tid] = true
+				if tr.Location != "" {
+					lockedByLoc[tr.Location] = true
+				}
+			}
 		}
 	}
 	incomingIDs := make(map[string]bool, len(tracks))
@@ -520,6 +609,9 @@ func (s *JSONStore) SyncSourceTracks(sourceID string, tracks []model.Track) erro
 		incomingIDs[tr.ID] = true
 		if prevAdded, ok := existingAddedAt[tr.ID]; ok && !prevAdded.IsZero() {
 			tr.AddedAt = prevAdded
+		}
+		if lockedByID[tr.ID] || (tr.Location != "" && lockedByLoc[tr.Location]) {
+			tr.AudioLocked = true
 		}
 		if ov, hasOv := s.overrides[tr.ID]; hasOv {
 			ApplyTrackOverride(&tr, ov)
@@ -550,8 +642,20 @@ func (s *JSONStore) SyncSourceTracks(sourceID string, tracks []model.Track) erro
 func (s *JSONStore) UpsertTrack(tr model.Track) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if prev, ok := s.tracks[tr.ID]; ok && !prev.AddedAt.IsZero() && tr.AddedAt.IsZero() {
-		tr.AddedAt = prev.AddedAt
+	if prev, ok := s.tracks[tr.ID]; ok {
+		if !prev.AddedAt.IsZero() && tr.AddedAt.IsZero() {
+			tr.AddedAt = prev.AddedAt
+		}
+		if prev.AudioLocked {
+			tr.AudioLocked = true
+		}
+	} else if !tr.AudioLocked && tr.Location != "" {
+		for _, existing := range s.tracks {
+			if existing.SourceID == tr.SourceID && existing.Location == tr.Location && existing.AudioLocked {
+				tr.AudioLocked = true
+				break
+			}
+		}
 	}
 	if ov, hasOv := s.overrides[tr.ID]; hasOv {
 		ApplyTrackOverride(&tr, ov)
@@ -575,6 +679,18 @@ func (s *JSONStore) UpsertTrack(tr model.Track) error {
 			return err
 		}
 	}
+	return s.saveLibraryLocked()
+}
+
+func (s *JSONStore) SetTrackAudioLocked(trackID string, locked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tr, ok := s.tracks[trackID]
+	if !ok {
+		return ErrNotFound
+	}
+	tr.AudioLocked = locked
+	s.tracks[trackID] = tr
 	return s.saveLibraryLocked()
 }
 
@@ -2325,6 +2441,181 @@ func (s *JSONStore) DeleteUser(username string) error {
 	}
 	delete(s.users, key)
 	return s.saveUsersLocked()
+}
+
+// --- Upgrade Safety & Rollback Backups ---
+
+func (s *JSONStore) SaveUpgradeBackup(b model.UpgradeBackup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.upgradeBackups == nil {
+		s.upgradeBackups = make(map[string]model.UpgradeBackup)
+	}
+	if b.ID == "" {
+		b.ID = "ub-" + randID(6)
+	}
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = time.Now()
+	}
+	s.upgradeBackups[b.ID] = b
+	return s.saveUpgradeBackupsLocked()
+}
+
+func (s *JSONStore) GetUpgradeBackup(id string) (model.UpgradeBackup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, ok := s.upgradeBackups[id]
+	return b, ok
+}
+
+func (s *JSONStore) GetLatestUpgradeBackupForTrack(trackID string) (model.UpgradeBackup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best model.UpgradeBackup
+	found := false
+	for _, b := range s.upgradeBackups {
+		if b.TrackID != trackID {
+			continue
+		}
+		if !found || b.CreatedAt.After(best.CreatedAt) || (b.CreatedAt.Equal(best.CreatedAt) && b.ID > best.ID) {
+			best = b
+			found = true
+		}
+	}
+	return best, found
+}
+
+func (s *JSONStore) ListUpgradeBackups(limit int) []model.UpgradeBackup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.UpgradeBackup, 0, len(s.upgradeBackups))
+	for _, b := range s.upgradeBackups {
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (s *JSONStore) MarkUpgradeBackupRestored(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.upgradeBackups[id]
+	if !ok {
+		return ErrNotFound
+	}
+	b.Restored = true
+	s.upgradeBackups[id] = b
+	return s.saveUpgradeBackupsLocked()
+}
+
+func (s *JSONStore) DeleteUpgradeBackup(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.upgradeBackups[id]; !ok {
+		return ErrNotFound
+	}
+	delete(s.upgradeBackups, id)
+	return s.saveUpgradeBackupsLocked()
+}
+
+func (s *JSONStore) PruneUpgradeBackups(maxAge time.Duration, maxBytes int64) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.upgradeBackups) == 0 {
+		return nil, nil
+	}
+
+	now := time.Now()
+	var removedIDs []string
+	var removedFiles []string
+	seenFiles := make(map[string]bool)
+	recordRemoved := func(b model.UpgradeBackup) {
+		removedIDs = append(removedIDs, b.ID)
+		if b.BackupFile != "" && !seenFiles[b.BackupFile] {
+			seenFiles[b.BackupFile] = true
+			removedFiles = append(removedFiles, b.BackupFile)
+		}
+	}
+
+	var remaining []model.UpgradeBackup
+	if maxAge > 0 {
+		cutoff := now.Add(-maxAge)
+		for _, b := range s.upgradeBackups {
+			if b.CreatedAt.Before(cutoff) {
+				recordRemoved(b)
+			} else {
+				remaining = append(remaining, b)
+			}
+		}
+	} else {
+		remaining = make([]model.UpgradeBackup, 0, len(s.upgradeBackups))
+		for _, b := range s.upgradeBackups {
+			remaining = append(remaining, b)
+		}
+	}
+
+	if maxBytes > 0 && len(remaining) > 0 {
+		// Sort oldest first so we evict oldest backups until total size fits within maxBytes.
+		sort.Slice(remaining, func(i, j int) bool {
+			if !remaining[i].CreatedAt.Equal(remaining[j].CreatedAt) {
+				return remaining[i].CreatedAt.Before(remaining[j].CreatedAt)
+			}
+			return remaining[i].ID < remaining[j].ID
+		})
+		var totalBytes int64
+		for _, b := range remaining {
+			if b.OldSize > 0 {
+				totalBytes += b.OldSize
+			}
+		}
+		for _, b := range remaining {
+			if totalBytes <= maxBytes {
+				break
+			}
+			recordRemoved(b)
+			if b.OldSize > 0 {
+				totalBytes -= b.OldSize
+			}
+		}
+	}
+
+	if len(removedIDs) == 0 {
+		return nil, nil
+	}
+	for _, id := range removedIDs {
+		delete(s.upgradeBackups, id)
+	}
+	if err := s.saveUpgradeBackupsLocked(); err != nil {
+		return nil, err
+	}
+	return removedFiles, nil
+}
+
+func (s *JSONStore) GetUpgradeSafetyConfig() model.UpgradeSafetyConfig {
+	raw, ok := s.GetMeta(upgradeSafetyConfigMetaKey)
+	return decodeUpgradeSafetyConfig(raw, ok)
+}
+
+func (s *JSONStore) SetUpgradeSafetyConfig(cfg model.UpgradeSafetyConfig) error {
+	if cfg.BackupRetentionDays < 0 {
+		cfg.BackupRetentionDays = 0
+	}
+	if cfg.BackupMaxMB < 0 {
+		cfg.BackupMaxMB = 0
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return s.SetMeta(upgradeSafetyConfigMetaKey, string(b))
 }
 
 func (s *JSONStore) GetMeta(key string) (string, bool) {

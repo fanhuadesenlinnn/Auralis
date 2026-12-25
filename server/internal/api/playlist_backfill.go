@@ -136,16 +136,21 @@ func (s *Server) handlePlaylistBackfill(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	resp := map[string]any{
 		"rebound":          rebound,
 		"queued":           res.Queued,
 		"queuedMissing":    res.QueuedMissing,
 		"queuedUpgrade":    res.QueuedUpgrade,
 		"skipped":          res.Skipped,
+		"skippedLocked":    res.SkippedLocked,
 		"totalMissing":     res.TotalMissing,
 		"totalUpgradeable": res.TotalUpgradeable,
 		"jobs":             res.Jobs,
-	})
+	}
+	if res.SkippedLocked > 0 {
+		resp["skippedReason"] = errAudioLockedMsg
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }
 
 type playlistBackfillEnqueueResult struct {
@@ -153,6 +158,7 @@ type playlistBackfillEnqueueResult struct {
 	QueuedMissing    int
 	QueuedUpgrade    int
 	Skipped          int
+	SkippedLocked    int
 	TotalMissing     int
 	TotalUpgradeable int
 	Jobs             []model.DownloadJob
@@ -279,6 +285,11 @@ func (s *Server) enqueuePlaylistBackfillEx(
 			if len(trackIDFilter) > 0 && !trackIDFilter[tr.ID] {
 				continue
 			}
+			if tr.AudioLocked {
+				out.Skipped++
+				out.SkippedLocked++
+				continue
+			}
 			out.TotalUpgradeable++
 			enqueueOne(tr, true, tr.HasCover)
 		}
@@ -317,13 +328,18 @@ func (s *Server) handleLibraryUpgradeLossless(w http.ResponseWriter, r *http.Req
 	}
 
 	allTracks := s.Store.ListTracks(model.TrackQuery{})
-	queued, skipped, totalUpgradeable := 0, 0, 0
+	queued, skipped, skippedLocked, totalUpgradeable := 0, 0, 0, 0
 	now := time.Now()
 	for _, tr := range allTracks {
 		if tr.Unavailable || store.IsLosslessTrack(tr) {
 			continue
 		}
 		if body.MaxBitRate > 0 && tr.BitRate > body.MaxBitRate {
+			continue
+		}
+		if tr.AudioLocked {
+			skipped++
+			skippedLocked++
 			continue
 		}
 		totalUpgradeable++
@@ -364,11 +380,16 @@ func (s *Server) handleLibraryUpgradeLossless(w http.ResponseWriter, r *http.Req
 		}
 		queued++
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	resp := map[string]any{
 		"queued":           queued,
 		"skipped":          skipped,
+		"skippedLocked":    skippedLocked,
 		"totalUpgradeable": totalUpgradeable,
-	})
+	}
+	if skippedLocked > 0 {
+		resp["skippedReason"] = errAudioLockedMsg
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }
 
 var reBackfillQueryPunct = regexp.MustCompile(`[《》「」『』\.·•—–]`)
@@ -482,6 +503,11 @@ func (m *downloadManager) runAutoResolveDownload(
 	hasTier1 := m.srv.LX != nil && m.srv.LX.Snapshot().Enabled
 	if job.LosslessOnly && !hasTier1 {
 		return saveToLibraryResult{}, errors.New("未启用可用的 LX 音源")
+	}
+	if job.LosslessOnly && strings.TrimSpace(job.ReplaceTrackID) != "" && m.srv.Store != nil {
+		if tr, err := m.srv.Store.GetTrack(strings.TrimSpace(job.ReplaceTrackID)); err == nil && tr.AudioLocked {
+			return saveToLibraryResult{}, errAudioLocked
+		}
 	}
 	job.Status = "searching"
 	job.Progress = 5
@@ -611,7 +637,7 @@ func (m *downloadManager) runAutoResolveDownload(
 						return saveToLibraryResult{}, false, ctx.Err(), false
 					}
 				}
-				var last error
+				var last, lastGateErr error
 				allNoLL := job.LosslessOnly && len(downloadQueue) > 0
 				for _, cand := range downloadQueue {
 					if ctx.Err() != nil {
@@ -619,6 +645,7 @@ func (m *downloadManager) runAutoResolveDownload(
 					}
 					p := baseParams
 					p.Token = cand.res.Token
+					p.StrictFingerprint = job.LosslessOnly
 					p.StrictMatchTitle = job.Title
 					p.StrictMatchArtist = effectiveArtist
 					p.StrictMatchDuration = job.Duration
@@ -644,10 +671,19 @@ func (m *downloadManager) runAutoResolveDownload(
 						}
 						return r, false, nil, true
 					}
+					if errors.Is(err, errAudioLocked) {
+						return saveToLibraryResult{}, false, err, false
+					}
 					if !errors.Is(err, lxsource.ErrNoLosslessSource) {
 						allNoLL = false
 					}
+					if errors.Is(err, errUpgradeGateRejected) {
+						lastGateErr = err
+					}
 					last = err
+				}
+				if lastGateErr != nil && (last == nil || errors.Is(last, lxsource.ErrNoLosslessSource)) {
+					last = lastGateErr
 				}
 				return saveToLibraryResult{}, allNoLL, last, false
 			}()

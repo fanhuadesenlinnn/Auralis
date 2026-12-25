@@ -221,7 +221,7 @@ func (s *Server) computeMaintenanceSummaryBase() map[string]any {
 		if tr.ReplayGainTrack != 0 || tr.ReplayGainAlbum != 0 {
 			replayGainCount++
 		}
-		if !store.IsLosslessTrack(tr) {
+		if !store.IsLosslessTrack(tr) && !tr.AudioLocked {
 			nonLossless++
 		}
 		if kind, _ := classifyTrackIssue(tr); kind != "" {
@@ -243,6 +243,7 @@ func (s *Server) computeMaintenanceSummaryBase() map[string]any {
 		"coverCacheBytes":     dirSizeBytes(filepath.Join(s.Cfg.DataDir, "cover_cache")),
 		"transcodeCacheBytes": dirSizeBytes(filepath.Join(s.Cfg.DataDir, "transcode_cache")),
 		"ytdlpCacheBytes":     dirSizeBytes(filepath.Join(s.Cfg.DataDir, "ytdlp_cache")),
+		"upgradeBackupBytes":  dirFilesBytes(s.upgradeBackupDir()),
 	}
 	return map[string]any{
 		"totalTracks":     len(tracks),

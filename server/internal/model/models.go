@@ -121,6 +121,7 @@ type Track struct {
 	ReplayGainTrack float64    `json:"replayGainTrack,omitempty"` // dB
 	ReplayGainAlbum float64    `json:"replayGainAlbum,omitempty"` // dB
 	CanonicalKey    string     `json:"canonicalKey,omitempty"`
+	AudioLocked     bool       `json:"audioLocked,omitempty"`
 	Unavailable     bool       `json:"unavailable,omitempty"`
 	Starred         bool       `json:"starred,omitempty"`
 	StarredAt       *time.Time `json:"starredAt,omitempty"`
@@ -327,4 +328,42 @@ type ListeningStats struct {
 	TopArtists         []ArtistStat `json:"topArtists"`
 	TopAlbums          []AlbumStat  `json:"topAlbums"`
 	HourlyDistribution [24]int      `json:"hourlyDistribution"`
+}
+
+// UpgradeBackup records a pre-upgrade audio backup so an automated lossless
+// replacement can be inspected or rolled back.
+type UpgradeBackup struct {
+	ID             string     `json:"id"`
+	TrackID        string     `json:"trackId"`
+	OldTrackID     string     `json:"oldTrackId"`
+	Title          string     `json:"title"`
+	Artist         string     `json:"artist"`
+	Album          string     `json:"album"`
+	OldSuffix      string     `json:"oldSuffix"`
+	OldBitRate     int        `json:"oldBitRate"`
+	OldSize        int64      `json:"oldSize"`
+	OldLocation    string     `json:"oldLocation"`
+	OldSourceID    string     `json:"oldSourceId"`
+	OldSourceType  SourceType `json:"oldSourceType"`
+	NewSuffix      string     `json:"newSuffix"`
+	NewBitRate     int        `json:"newBitRate"`
+	NewSize        int64      `json:"newSize"`
+	BackupFile     string     `json:"-"`
+	FingerprintSim float64    `json:"fingerprintSim,omitempty"`
+	CutoffHz       int        `json:"cutoffHz,omitempty"`
+	QualityNote    string     `json:"qualityNote,omitempty"`
+	Reason         string     `json:"reason,omitempty"`
+	Restored       bool       `json:"restored"`
+	CreatedAt      time.Time  `json:"createdAt"`
+}
+
+// UpgradeSafetyConfig controls quality/fingerprint gates and rollback backups
+// for automated lossless upgrades.
+type UpgradeSafetyConfig struct {
+	FingerprintGate     bool `json:"fingerprintGate"`
+	SpectralGate        bool `json:"spectralGate"`
+	DefectGate          bool `json:"defectGate"`
+	BackupEnabled       bool `json:"backupEnabled"`
+	BackupRetentionDays int  `json:"backupRetentionDays"`
+	BackupMaxMB         int  `json:"backupMaxMB"`
 }

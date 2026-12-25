@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -148,6 +149,7 @@ CREATE TABLE IF NOT EXISTS tracks (
 	has_lyrics INTEGER NOT NULL DEFAULT 0,
 	replay_gain_track REAL NOT NULL DEFAULT 0,
 	replay_gain_album REAL NOT NULL DEFAULT 0,
+	audio_locked INTEGER NOT NULL DEFAULT 0,
 	added_at TEXT NOT NULL,
 	modified_at TEXT NOT NULL
 );
@@ -261,6 +263,33 @@ CREATE TABLE IF NOT EXISTS artist_aliases (
 	source TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS upgrade_backups (
+	id TEXT PRIMARY KEY,
+	track_id TEXT NOT NULL,
+	old_track_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	artist TEXT NOT NULL DEFAULT '',
+	album TEXT NOT NULL DEFAULT '',
+	old_suffix TEXT NOT NULL DEFAULT '',
+	old_bit_rate INTEGER NOT NULL DEFAULT 0,
+	old_size INTEGER NOT NULL DEFAULT 0,
+	old_location TEXT NOT NULL DEFAULT '',
+	old_source_id TEXT NOT NULL DEFAULT '',
+	old_source_type TEXT NOT NULL DEFAULT '',
+	new_suffix TEXT NOT NULL DEFAULT '',
+	new_bit_rate INTEGER NOT NULL DEFAULT 0,
+	new_size INTEGER NOT NULL DEFAULT 0,
+	backup_file TEXT NOT NULL DEFAULT '',
+	fingerprint_sim REAL NOT NULL DEFAULT 0,
+	cutoff_hz INTEGER NOT NULL DEFAULT 0,
+	quality_note TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	restored INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_upgrade_backups_track ON upgrade_backups(track_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_upgrade_backups_created ON upgrade_backups(created_at DESC);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -299,6 +328,7 @@ CREATE TABLE IF NOT EXISTS artist_aliases (
 		`ALTER TABLE download_jobs ADD COLUMN replace_playlist_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE download_jobs ADD COLUMN lossless_only INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE download_jobs ADD COLUMN keep_cover INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE tracks ADD COLUMN audio_locked INTEGER NOT NULL DEFAULT 0`,
 	}
 	for _, stmt := range migrations {
 		_, _ = s.db.Exec(stmt)
@@ -784,6 +814,21 @@ func (s *SQLiteStore) ReplaceSourceTracks(sourceID string, tracks []model.Track)
 
 	overrides := loadOverridesTx(tx)
 
+	lockedByID := make(map[string]bool)
+	lockedByLoc := make(map[string]bool)
+	if lockRows, err := tx.Query(`SELECT id, location FROM tracks WHERE source_id = ? AND audio_locked = 1`, sourceID); err == nil {
+		for lockRows.Next() {
+			var id, loc string
+			if lockRows.Scan(&id, &loc) == nil {
+				lockedByID[id] = true
+				if loc != "" {
+					lockedByLoc[loc] = true
+				}
+			}
+		}
+		_ = lockRows.Close()
+	}
+
 	if s.hasFTS5 {
 		_, _ = tx.Exec(`DELETE FROM tracks_fts WHERE track_id IN (SELECT id FROM tracks WHERE source_id = ?)`, sourceID)
 	}
@@ -797,8 +842,8 @@ INSERT OR REPLACE INTO tracks (
 	id, title, artist, artist_id, album_artist, album, album_id, genre, year, track_number, disc_number,
 	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
 	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
-	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	replay_gain_track, replay_gain_album, canonical_key, audio_locked, added_at, modified_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -819,6 +864,9 @@ INSERT OR REPLACE INTO tracks (
 	}
 
 	for _, tr := range tracks {
+		if lockedByID[tr.ID] || (tr.Location != "" && lockedByLoc[tr.Location]) {
+			tr.AudioLocked = true
+		}
 		if ov, hasOv := overrides[tr.ID]; hasOv {
 			ApplyTrackOverride(&tr, ov)
 		}
@@ -831,7 +879,7 @@ INSERT OR REPLACE INTO tracks (
 			tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
 			tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
 			tr.LyricsPath, boolToInt(tr.HasLyrics), tr.ReplayGainTrack, tr.ReplayGainAlbum,
-			tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
+			tr.CanonicalKey, boolToInt(tr.AudioLocked), formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
 		); err != nil {
 			return err
 		}
@@ -857,14 +905,23 @@ func (s *SQLiteStore) SyncSourceTracks(sourceID string, tracks []model.Track) er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Load existing track IDs & added_at timestamps for this source.
+	// Load existing track IDs, added_at timestamps & audio_locked flags for this source.
 	existingAddedAt := make(map[string]time.Time)
-	rows, err := tx.Query(`SELECT id, added_at FROM tracks WHERE source_id = ?`, sourceID)
+	lockedByID := make(map[string]bool)
+	lockedByLoc := make(map[string]bool)
+	rows, err := tx.Query(`SELECT id, location, added_at, audio_locked FROM tracks WHERE source_id = ?`, sourceID)
 	if err == nil {
 		for rows.Next() {
-			var id, addedStr string
-			if rows.Scan(&id, &addedStr) == nil {
+			var id, loc, addedStr string
+			var lockedInt int
+			if rows.Scan(&id, &loc, &addedStr, &lockedInt) == nil {
 				existingAddedAt[id] = parseTime(addedStr)
+				if lockedInt != 0 {
+					lockedByID[id] = true
+					if loc != "" {
+						lockedByLoc[loc] = true
+					}
+				}
 			}
 		}
 		_ = rows.Close()
@@ -893,8 +950,8 @@ INSERT OR REPLACE INTO tracks (
 	id, title, artist, artist_id, album_artist, album, album_id, genre, year, track_number, disc_number,
 	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
 	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
-	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	replay_gain_track, replay_gain_album, canonical_key, audio_locked, added_at, modified_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -928,6 +985,9 @@ INSERT OR REPLACE INTO tracks (
 		if prevAdded, existed := existingAddedAt[tr.ID]; existed && !prevAdded.IsZero() {
 			tr.AddedAt = prevAdded
 		}
+		if lockedByID[tr.ID] || (tr.Location != "" && lockedByLoc[tr.Location]) {
+			tr.AudioLocked = true
+		}
 		if ov, hasOv := overrides[tr.ID]; hasOv {
 			ApplyTrackOverride(&tr, ov)
 		}
@@ -940,7 +1000,7 @@ INSERT OR REPLACE INTO tracks (
 			tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
 			tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
 			tr.LyricsPath, boolToInt(tr.HasLyrics), tr.ReplayGainTrack, tr.ReplayGainAlbum,
-			tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
+			tr.CanonicalKey, boolToInt(tr.AudioLocked), formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
 		); err != nil {
 			return err
 		}
@@ -968,12 +1028,21 @@ func (s *SQLiteStore) UpsertTrack(tr model.Track) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if tr.AddedAt.IsZero() {
-		var prevAdded string
-		if err := tx.QueryRow(`SELECT added_at FROM tracks WHERE id = ?`, tr.ID).Scan(&prevAdded); err == nil {
+	var prevAdded string
+	var prevLocked int
+	if err := tx.QueryRow(`SELECT added_at, audio_locked FROM tracks WHERE id = ?`, tr.ID).Scan(&prevAdded, &prevLocked); err == nil {
+		if tr.AddedAt.IsZero() {
 			if t := parseTime(prevAdded); !t.IsZero() {
 				tr.AddedAt = t
 			}
+		}
+		if prevLocked != 0 {
+			tr.AudioLocked = true
+		}
+	} else if !tr.AudioLocked && tr.Location != "" {
+		var locLocked int
+		if err := tx.QueryRow(`SELECT audio_locked FROM tracks WHERE source_id = ? AND location = ? LIMIT 1`, tr.SourceID, tr.Location).Scan(&locLocked); err == nil && locLocked != 0 {
+			tr.AudioLocked = true
 		}
 	}
 	if ov, hasOv := loadOverrideTx(tx, tr.ID); hasOv {
@@ -988,14 +1057,14 @@ INSERT OR REPLACE INTO tracks (
 	id, title, artist, artist_id, album_artist, album, album_id, genre, year, track_number, disc_number,
 	duration, size, bit_rate, suffix, content_type, source_id, source_type, location,
 	cover_path, embedded_cover, has_cover, lyrics_path, has_lyrics,
-	replay_gain_track, replay_gain_album, canonical_key, added_at, modified_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	replay_gain_track, replay_gain_album, canonical_key, audio_locked, added_at, modified_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tr.ID, tr.Title, tr.Artist, tr.ArtistID, tr.AlbumArtist, tr.Album, tr.AlbumID, tr.Genre,
 		tr.Year, tr.TrackNumber, tr.DiscNumber, tr.Duration, tr.Size, tr.BitRate,
 		tr.Suffix, tr.ContentType, tr.SourceID, string(tr.SourceType), tr.Location,
 		tr.CoverPath, boolToInt(tr.EmbeddedCover), boolToInt(tr.HasCover),
 		tr.LyricsPath, boolToInt(tr.HasLyrics), tr.ReplayGainTrack, tr.ReplayGainAlbum,
-		tr.CanonicalKey, formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
+		tr.CanonicalKey, boolToInt(tr.AudioLocked), formatTime(tr.AddedAt), formatTime(tr.ModifiedAt),
 	); err != nil {
 		return err
 	}
@@ -1013,6 +1082,20 @@ INSERT OR REPLACE INTO tracks (
 	now := formatTime(time.Now())
 	_, _ = tx.Exec(`UPDATE sources SET track_count = ?, updated_at = ? WHERE id = ?`, count, now, tr.SourceID)
 	return tx.Commit()
+}
+
+func (s *SQLiteStore) SetTrackAudioLocked(trackID string, locked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`UPDATE tracks SET audio_locked = ? WHERE id = ?`, boolToInt(locked), trackID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *SQLiteStore) SaveTrackOverride(ov model.TrackOverride) (model.Track, error) {
@@ -1224,7 +1307,7 @@ func buildFTSPrefixQuery(q string) string {
 	return strings.Join(parts, " ")
 }
 
-const trackSelectCols = `t.id, t.title, t.artist, t.artist_id, t.album_artist, t.album, t.album_id, t.genre, t.year, t.track_number, t.disc_number, t.duration, t.size, t.bit_rate, t.suffix, t.content_type, t.source_id, t.source_type, t.location, t.cover_path, t.embedded_cover, t.has_cover, t.lyrics_path, t.has_lyrics, t.replay_gain_track, t.replay_gain_album, t.canonical_key, t.added_at, t.modified_at`
+const trackSelectCols = `t.id, t.title, t.artist, t.artist_id, t.album_artist, t.album, t.album_id, t.genre, t.year, t.track_number, t.disc_number, t.duration, t.size, t.bit_rate, t.suffix, t.content_type, t.source_id, t.source_type, t.location, t.cover_path, t.embedded_cover, t.has_cover, t.lyrics_path, t.has_lyrics, t.replay_gain_track, t.replay_gain_album, t.canonical_key, t.audio_locked, t.added_at, t.modified_at`
 
 func (s *SQLiteStore) ListTracks(q model.TrackQuery) []model.Track {
 	s.mu.RLock()
@@ -2886,6 +2969,245 @@ func (s *SQLiteStore) DeleteUser(username string) error {
 	return nil
 }
 
+// --- Upgrade Safety & Rollback Backups ---
+
+const upgradeBackupSelectCols = `id, track_id, old_track_id, title, artist, album, old_suffix, old_bit_rate, old_size, old_location, old_source_id, old_source_type, new_suffix, new_bit_rate, new_size, backup_file, fingerprint_sim, cutoff_hz, quality_note, reason, restored, created_at`
+
+func scanUpgradeBackup(r rowScanner) (model.UpgradeBackup, error) {
+	var b model.UpgradeBackup
+	var oldSrcType, createdAt string
+	var restored int
+	err := r.Scan(
+		&b.ID, &b.TrackID, &b.OldTrackID, &b.Title, &b.Artist, &b.Album,
+		&b.OldSuffix, &b.OldBitRate, &b.OldSize, &b.OldLocation, &b.OldSourceID, &oldSrcType,
+		&b.NewSuffix, &b.NewBitRate, &b.NewSize, &b.BackupFile,
+		&b.FingerprintSim, &b.CutoffHz, &b.QualityNote, &b.Reason, &restored, &createdAt,
+	)
+	if err != nil {
+		return model.UpgradeBackup{}, err
+	}
+	b.OldSourceType = model.SourceType(oldSrcType)
+	b.Restored = restored != 0
+	b.CreatedAt = parseTime(createdAt)
+	return b, nil
+}
+
+func (s *SQLiteStore) SaveUpgradeBackup(b model.UpgradeBackup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b.ID == "" {
+		b.ID = "ub-" + randID(6)
+	}
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = time.Now()
+	}
+	_, err := s.db.Exec(`
+INSERT INTO upgrade_backups (
+	id, track_id, old_track_id, title, artist, album,
+	old_suffix, old_bit_rate, old_size, old_location, old_source_id, old_source_type,
+	new_suffix, new_bit_rate, new_size, backup_file,
+	fingerprint_sim, cutoff_hz, quality_note, reason, restored, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	track_id=excluded.track_id, old_track_id=excluded.old_track_id,
+	title=excluded.title, artist=excluded.artist, album=excluded.album,
+	old_suffix=excluded.old_suffix, old_bit_rate=excluded.old_bit_rate, old_size=excluded.old_size,
+	old_location=excluded.old_location, old_source_id=excluded.old_source_id, old_source_type=excluded.old_source_type,
+	new_suffix=excluded.new_suffix, new_bit_rate=excluded.new_bit_rate, new_size=excluded.new_size,
+	backup_file=excluded.backup_file, fingerprint_sim=excluded.fingerprint_sim,
+	cutoff_hz=excluded.cutoff_hz, quality_note=excluded.quality_note, reason=excluded.reason,
+	restored=excluded.restored, created_at=excluded.created_at`,
+		b.ID, b.TrackID, b.OldTrackID, b.Title, b.Artist, b.Album,
+		b.OldSuffix, b.OldBitRate, b.OldSize, b.OldLocation, b.OldSourceID, string(b.OldSourceType),
+		b.NewSuffix, b.NewBitRate, b.NewSize, b.BackupFile,
+		b.FingerprintSim, b.CutoffHz, b.QualityNote, b.Reason, boolToInt(b.Restored), formatTime(b.CreatedAt),
+	)
+	return err
+}
+
+func (s *SQLiteStore) GetUpgradeBackup(id string) (model.UpgradeBackup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	row := s.reader().QueryRow(`SELECT `+upgradeBackupSelectCols+` FROM upgrade_backups WHERE id = ?`, id)
+	b, err := scanUpgradeBackup(row)
+	if err != nil {
+		return model.UpgradeBackup{}, false
+	}
+	return b, true
+}
+
+func (s *SQLiteStore) GetLatestUpgradeBackupForTrack(trackID string) (model.UpgradeBackup, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	row := s.reader().QueryRow(`SELECT `+upgradeBackupSelectCols+` FROM upgrade_backups WHERE track_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, trackID)
+	b, err := scanUpgradeBackup(row)
+	if err != nil {
+		return model.UpgradeBackup{}, false
+	}
+	return b, true
+}
+
+func (s *SQLiteStore) ListUpgradeBackups(limit int) []model.UpgradeBackup {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	query := `SELECT ` + upgradeBackupSelectCols + ` FROM upgrade_backups ORDER BY created_at DESC, id DESC`
+	var rows *sql.Rows
+	var err error
+	if limit > 0 {
+		rows, err = s.reader().Query(query+` LIMIT ?`, limit)
+	} else {
+		rows, err = s.reader().Query(query)
+	}
+	if err != nil {
+		return []model.UpgradeBackup{}
+	}
+	defer rows.Close()
+	out := make([]model.UpgradeBackup, 0)
+	for rows.Next() {
+		if b, err := scanUpgradeBackup(rows); err == nil {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func (s *SQLiteStore) MarkUpgradeBackupRestored(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`UPDATE upgrade_backups SET restored = 1 WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) DeleteUpgradeBackup(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM upgrade_backups WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) PruneUpgradeBackups(maxAge time.Duration, maxBytes int64) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(`SELECT id, old_size, backup_file, created_at FROM upgrade_backups ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	type item struct {
+		id         string
+		oldSize    int64
+		backupFile string
+		createdAt  time.Time
+	}
+	var all []item
+	for rows.Next() {
+		var it item
+		var ts string
+		if rows.Scan(&it.id, &it.oldSize, &it.backupFile, &ts) == nil {
+			it.createdAt = parseTime(ts)
+			all = append(all, it)
+		}
+	}
+	_ = rows.Close()
+	if len(all) == 0 {
+		return nil, nil
+	}
+
+	var removedIDs []string
+	var removedFiles []string
+	seenFiles := make(map[string]bool)
+	recordRemoved := func(it item) {
+		removedIDs = append(removedIDs, it.id)
+		if it.backupFile != "" && !seenFiles[it.backupFile] {
+			seenFiles[it.backupFile] = true
+			removedFiles = append(removedFiles, it.backupFile)
+		}
+	}
+
+	var remaining []item
+	if maxAge > 0 {
+		cutoff := time.Now().Add(-maxAge)
+		for _, it := range all {
+			if it.createdAt.Before(cutoff) {
+				recordRemoved(it)
+			} else {
+				remaining = append(remaining, it)
+			}
+		}
+	} else {
+		remaining = all
+	}
+
+	if maxBytes > 0 && len(remaining) > 0 {
+		var totalBytes int64
+		for _, it := range remaining {
+			if it.oldSize > 0 {
+				totalBytes += it.oldSize
+			}
+		}
+		for _, it := range remaining {
+			if totalBytes <= maxBytes {
+				break
+			}
+			recordRemoved(it)
+			if it.oldSize > 0 {
+				totalBytes -= it.oldSize
+			}
+		}
+	}
+
+	if len(removedIDs) == 0 {
+		return nil, nil
+	}
+	for _, id := range removedIDs {
+		if _, err := tx.Exec(`DELETE FROM upgrade_backups WHERE id = ?`, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return removedFiles, nil
+}
+
+func (s *SQLiteStore) GetUpgradeSafetyConfig() model.UpgradeSafetyConfig {
+	raw, ok := s.GetMeta(upgradeSafetyConfigMetaKey)
+	return decodeUpgradeSafetyConfig(raw, ok)
+}
+
+func (s *SQLiteStore) SetUpgradeSafetyConfig(cfg model.UpgradeSafetyConfig) error {
+	if cfg.BackupRetentionDays < 0 {
+		cfg.BackupRetentionDays = 0
+	}
+	if cfg.BackupMaxMB < 0 {
+		cfg.BackupMaxMB = 0
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return s.SetMeta(upgradeSafetyConfigMetaKey, string(b))
+}
+
 func (s *SQLiteStore) GetMeta(key string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -2955,13 +3277,13 @@ func scanSourceRow(r *sql.Row) (model.Source, error) {
 func scanTrack(r rowScanner) (model.Track, error) {
 	var tr model.Track
 	var srcType, addedAt, modifiedAt string
-	var embeddedCover, hasCover, hasLyrics int
+	var embeddedCover, hasCover, hasLyrics, audioLocked int
 	err := r.Scan(
 		&tr.ID, &tr.Title, &tr.Artist, &tr.ArtistID, &tr.AlbumArtist, &tr.Album, &tr.AlbumID, &tr.Genre,
 		&tr.Year, &tr.TrackNumber, &tr.DiscNumber, &tr.Duration, &tr.Size, &tr.BitRate,
 		&tr.Suffix, &tr.ContentType, &tr.SourceID, &srcType, &tr.Location,
 		&tr.CoverPath, &embeddedCover, &hasCover, &tr.LyricsPath, &hasLyrics,
-		&tr.ReplayGainTrack, &tr.ReplayGainAlbum, &tr.CanonicalKey, &addedAt, &modifiedAt,
+		&tr.ReplayGainTrack, &tr.ReplayGainAlbum, &tr.CanonicalKey, &audioLocked, &addedAt, &modifiedAt,
 	)
 	if err != nil {
 		return model.Track{}, err
@@ -2970,6 +3292,7 @@ func scanTrack(r rowScanner) (model.Track, error) {
 	tr.EmbeddedCover = embeddedCover != 0
 	tr.HasCover = hasCover != 0
 	tr.HasLyrics = hasLyrics != 0
+	tr.AudioLocked = audioLocked != 0
 	tr.AddedAt = parseTime(addedAt)
 	tr.ModifiedAt = parseTime(modifiedAt)
 	return tr, nil

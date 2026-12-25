@@ -861,7 +861,8 @@ export async function mountLxSearch(query, isStale, opts = {}) {
         openMenuForHit(hit, e);
       });
     });
-    listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async () => {
+    listEl.querySelectorAll('[data-lx-play]').forEach((btn) => btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
       const hit = findHitByToken(btn.dataset.lxPlay); if (!hit) return;
       const wantedQ = toLxQuality(playUnifiedQ());
       const r = await resolveHit(hit, btn, wantedQ); if (!r) return;
@@ -878,7 +879,8 @@ export async function mountLxSearch(query, isStale, opts = {}) {
         b.disabled = disabled;
       });
     };
-    listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async () => {
+    listEl.querySelectorAll('[data-lx-download]').forEach((btn) => btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
       if (opts.replaceMode && replaceInFlight) return;
       const hit = findHitByToken(btn.dataset.lxDownload); if (!hit) return;
       const wantedDlQ = toLxQuality(dlUnifiedQ());
@@ -905,7 +907,7 @@ export async function mountLxSearch(query, isStale, opts = {}) {
           await opts.onDownload(hit, r, actualQ, btn);
           return;
         }
-        const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
+        const a = document.createElement('a'); a.href = r.streamUrl + '&download=1'; a.download = ''; a.addEventListener('click', (ev) => ev.stopPropagation(), { once: true }); document.body.appendChild(a); a.click(); a.remove();
         opts.toast?.(`已开始下载（${lxQualityLabel(actualQ)}）`, 'success');
       } finally {
         if (opts.replaceMode) {

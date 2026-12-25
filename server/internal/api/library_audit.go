@@ -139,6 +139,10 @@ func (s *Server) handleLibraryAuditRepair(w http.ResponseWriter, r *http.Request
 				continue
 			}
 		} else {
+			if tr.AudioLocked {
+				skipped++
+				continue
+			}
 			if kind, _ := classifyTrackIssue(tr); kind == "" {
 				continue
 			}
