@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'auralis-shell-v41';
+const SHELL_CACHE = 'auralis-shell-v42';
 const OFFLINE_CACHE = 'openmusic-offline-v1';
 const AUTO_MEDIA_CACHE = 'auralis-media-cache-v1';
 const COVER_CACHE = 'auralis-cover-cache-v1';
@@ -10,9 +10,14 @@ const SHELL_ASSETS = [
   '/index.html',
   '/styles.css',
   '/manifest.json',
+  '/favicon.ico',
+  '/apple-touch-icon.png',
   '/icons/icon.svg',
+  '/icons/apple-touch-icon.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/icons/icon-maskable-192.png',
+  '/icons/icon-maskable-512.png',
   '/js/api.js',
   '/js/color.js',
   '/js/connect.js',
