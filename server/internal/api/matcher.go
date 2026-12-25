@@ -24,20 +24,50 @@ type parsedTitle struct {
 
 var (
 	reParenDecorative = regexp.MustCompile(`(?i)[\(（\[【][^\)）\]】]*(?:《[^》]+》|插曲|主题曲|主題曲|片尾曲|片头曲|片頭曲|宣传曲|宣傳曲|推广曲|推廣曲|原声|原聲|ost|soundtrack|from\s+["“]|motion\s+picture|remaster|mono|stereo|explicit|deluxe|bonus|single\s+version|album\s+version|radio\s+edit|feat\.?|ft\.?|with\s+|电影|電影|电视剧|電視劇|戏剧|戲劇|动画|動畫|动漫|動漫|网剧|網劇|综艺|綜藝|游戏|遊戲|第一支|第二支)[^\)）\]】]*[\)）\]】]`)
-	reDashDecorative  = regexp.MustCompile(`(?i)\s+[-—–]\s+(?:(?:电影|電影|电视剧|電視劇|戏剧|戲劇|动画|動畫|网剧|網劇)?《[^》]+》.*|from\s+["“].*|remaster.*|original\s+motion\s+picture.*|soundtrack.*|ost\b.*|mono\b.*|stereo\b.*|single\s+version.*|album\s+version.*|radio\s+edit.*)$`)
+	reParenYearStudio = regexp.MustCompile(`(?i)[\(（\[【]\s*(?:\d{4}\s*(?:年|版|studio(?:\s+(?:version|ver\.?))?|remaster(?:ed)?|version|ver\.?|mix)?|studio(?:\s+(?:version|ver\.?))?|录音室版?|錄音室版?|无损[^\)）\]】]*|無損[^\)）\]】]*|纯享版?|純享版?|官方版?|完整版|原版|正式版|mv|official\s*(?:mv|video|audio|lyric(?:s)?\s*video)?|audio|hd|hq|4k)\s*[\)）\]】]`)
+	reDashDecorative  = regexp.MustCompile(`(?i)\s+[-—–]\s+(?:(?:电影|電影|电视剧|電視劇|戏剧|戲劇|动画|動畫|网剧|網劇)?《[^》]+》.*|from\s+["“].*|remaster.*|original\s+motion\s+picture.*|soundtrack.*|ost\b.*|mono\b.*|stereo\b.*|single\s+version.*|album\s+version.*|radio\s+edit.*|studio(?:\s+(?:version|ver\.?))?.*)$`)
 	reFeatSuffix      = regexp.MustCompile(`(?i)\s+[\(\[]?(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]?$`)
-	reVersionParen    = regexp.MustCompile(`(?i)[\(（\[【]\s*(?:live[^\)）\]】]*|现场[^\)）\]】]*|現場[^\)）\]】]*|摇滚版|搖滾版|dj[^\)）\]】]*|remix[^\)）\]】]*|acoustic[^\)）\]】]*|unplugged[^\)）\]】]*|伴奏|纯音乐|純音樂|instrumental)\s*[\)）\]】]`)
-	reVersionDash     = regexp.MustCompile(`(?i)\s+[-—–]\s+(?:live.*|现场.*|現場.*|dj.*|remix.*|acoustic.*|unplugged.*|摇滚版.*|搖滾版.*|伴奏.*|纯音乐.*|純音樂.*|instrumental.*)$`)
+	reVersionParen    = regexp.MustCompile(`(?i)[\(（\[【]\s*(?:live[^\)）\]】]*|现场[^\)）\]】]*|現場[^\)）\]】]*|(?:\d{4}\s*)?跨年[^\)）\]】]*|演唱会[^\)）\]】]*|演唱會[^\)）\]】]*|摇滚版|搖滾版|dj[^\)）\]】]*|remix[^\)）\]】]*|acoustic[^\)）\]】]*|unplugged[^\)）\]】]*|伴奏|纯音乐|純音樂|instrumental)\s*[\)）\]】]`)
+	reVersionDash     = regexp.MustCompile(`(?i)\s+[-—–]\s+(?:live.*|现场.*|現場.*|(?:\d{4}\s*)?跨年.*|演唱会.*|演唱會.*|dj.*|remix.*|acoustic.*|unplugged.*|摇滚版.*|搖滾版.*|伴奏.*|纯音乐.*|純音樂.*|instrumental.*)$`)
+	reCJKDashLatin    = regexp.MustCompile(`\s*[-—–/|]\s*([A-Za-z0-9][A-Za-z0-9\s'".,!?&:;()\-]*)$`)
 	reArtistParenDual = regexp.MustCompile(`^(.+?)\s*[\(（]([^\)）]+)[\)）]\s*$`)
 	reGroupSuffix     = regexp.MustCompile(`(?i)(?:乐队|樂隊|组合|組合|合唱团|合唱團|乐团|樂團|band|trio|quartet|orchestra)$`)
 )
 
+// foldMatchText applies search-text normalization plus Japanese "の" -> "之" folding
+// so titles like "天空の城" and "天空之城" compare equivalently across matching paths.
+func foldMatchText(s string) string {
+	return store.NormalizeSearchText(strings.ReplaceAll(s, "の", "之"))
+}
+
+// normalizeTitleForMatch extracts the core title (stripping studio/year/OST/version
+// decorations and English subtitles after CJK titles) and folds it for matching.
+func normalizeTitleForMatch(raw string) string {
+	return foldMatchText(splitTitleAndIntent(raw).CoreTitle)
+}
+
+func stripEnglishSubtitleAfterCJK(s string) string {
+	idx := reCJKDashLatin.FindStringSubmatchIndex(s)
+	if len(idx) < 4 {
+		return s
+	}
+	prefix := strings.TrimSpace(s[:idx[0]])
+	suffix := strings.TrimSpace(s[idx[2]:idx[3]])
+	if prefix == "" || suffix == "" {
+		return s
+	}
+	if hasCJKChars(prefix) && isMostlyLatin(suffix) {
+		return prefix
+	}
+	return s
+}
+
 func splitTitleAndIntent(raw string) parsedTitle {
 	raw = strings.TrimSpace(raw)
-	norm := store.NormalizeSearchText(raw)
+	norm := foldMatchText(raw)
 	pt := parsedTitle{
 		Raw:              raw,
-		WantLive:         containsWordOrCJK(norm, "live") || strings.Contains(norm, "现场"),
+		WantLive:         containsWordOrCJK(norm, "live") || strings.Contains(norm, "现场") || strings.Contains(norm, "跨年") || strings.Contains(norm, "演唱会"),
 		WantDJ:           containsWordOrCJK(norm, "dj") || strings.Contains(norm, "dj版"),
 		WantRemix:        containsWordOrCJK(norm, "remix"),
 		WantAcoustic:     containsWordOrCJK(norm, "acoustic") || containsWordOrCJK(norm, "unplugged") || strings.Contains(norm, "木吉他"),
@@ -47,12 +77,14 @@ func splitTitleAndIntent(raw string) parsedTitle {
 	}
 
 	core := raw
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		next := reParenDecorative.ReplaceAllString(core, " ")
+		next = reParenYearStudio.ReplaceAllString(next, " ")
 		next = reDashDecorative.ReplaceAllString(next, " ")
 		next = reFeatSuffix.ReplaceAllString(next, " ")
 		next = reVersionParen.ReplaceAllString(next, " ")
 		next = reVersionDash.ReplaceAllString(next, " ")
+		next = stripEnglishSubtitleAfterCJK(strings.TrimSpace(next))
 		next = strings.TrimSpace(next)
 		if next == core || next == "" {
 			break
@@ -63,6 +95,7 @@ func splitTitleAndIntent(raw string) parsedTitle {
 	if core == "" {
 		core = raw
 	}
+	core = strings.ReplaceAll(core, "の", "之")
 	pt.CoreTitle = core
 	return pt
 }

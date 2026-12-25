@@ -24,6 +24,7 @@ var audioExts = map[string]string{
 	".ogg":  "audio/ogg",
 	".aac":  "audio/aac",
 	".opus": "audio/opus",
+	".webm": "audio/webm",
 }
 
 var coverPriority = []string{

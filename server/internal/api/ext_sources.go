@@ -32,9 +32,15 @@ var (
 	bilibiliAPIBase = "https://api.bilibili.com"
 	ytmAPIBase      = "https://music.youtube.com"
 
-	reExtHTMLTag  = regexp.MustCompile(`<[^>]*>`)
-	reExtDuration = regexp.MustCompile(`^\d{1,2}:\d{2}(?::\d{2})?$`)
-	reYTMVideoID  = regexp.MustCompile(`^[A-Za-z0-9_-]{6,20}$`)
+	reExtHTMLTag      = regexp.MustCompile(`<[^>]*>`)
+	reExtDuration     = regexp.MustCompile(`^\d{1,2}:\d{2}(?::\d{2})?$`)
+	reYTMVideoID      = regexp.MustCompile(`^[A-Za-z0-9_-]{6,20}$`)
+	reGoogleCoverSize = regexp.MustCompile(`=w\d+-h\d+[^\s?#]*`)
+)
+
+const (
+	ytmSearchParamsSongs  = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+	ytmSearchParamsVideos = "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
 )
 
 // extSourcesConfig controls built-in Tier 2 fallback sources and metadata enhancers.
@@ -197,6 +203,27 @@ func normalizeExtCoverURL(u string) string {
 		return "https:" + u
 	}
 	return u
+}
+
+// upgradeYTMCoverURL rewrites googleusercontent.com =w...-h... size suffixes
+// (e.g. =w60-h60-l90-rj, =w120-h120-s-l90-rj) to =w600-h600-l90-rj for crisp square covers.
+func upgradeYTMCoverURL(rawURL string) string {
+	u := normalizeExtCoverURL(rawURL)
+	if u == "" {
+		return ""
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return u
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host != "googleusercontent.com" && !strings.HasSuffix(host, ".googleusercontent.com") {
+		return u
+	}
+	if !reGoogleCoverSize.MatchString(u) {
+		return u
+	}
+	return reGoogleCoverSize.ReplaceAllString(u, "=w600-h600-l90-rj")
 }
 
 // --- Bilibili pure-Go search & DASH audio stream resolver ---
@@ -409,7 +436,14 @@ func resolveBilibiliAudioURL(ctx context.Context, bvid string) (string, map[stri
 
 // --- YouTube Music search & yt-dlp stream resolver ---
 
-func searchYouTubeMusic(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
+func ytmLocaleForQuery(query string) (hl, gl string) {
+	if hasCJKChars(query) {
+		return "zh-CN", "TW"
+	}
+	return "en", "US"
+}
+
+func searchYouTubeMusicWithParams(ctx context.Context, client *http.Client, query string, limit int, params, sourceName string) ([]extAudioHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
@@ -424,17 +458,20 @@ func searchYouTubeMusic(ctx context.Context, client *http.Client, query string, 
 		client = &http.Client{Timeout: 12 * time.Second}
 	}
 
+	hl, gl := ytmLocaleForQuery(query)
 	payload := map[string]any{
 		"context": map[string]any{
 			"client": map[string]any{
 				"clientName":    "WEB_REMIX",
 				"clientVersion": "1.20241201.01.00",
-				"hl":            "en",
-				"gl":            "US",
+				"hl":            hl,
+				"gl":            gl,
 			},
 		},
-		"query":  query,
-		"params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
+		"query": query,
+	}
+	if strings.TrimSpace(params) != "" {
+		payload["params"] = params
 	}
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
@@ -470,13 +507,119 @@ func searchYouTubeMusic(ctx context.Context, client *http.Client, query string, 
 		return nil, err
 	}
 
+	if strings.TrimSpace(sourceName) == "" {
+		sourceName = "YouTube Music"
+	}
 	var hits []extAudioHit
 	seen := make(map[string]bool)
-	extractYTMHits(root, &hits, seen, limit)
+	extractYTMHitsWithSource(root, &hits, seen, limit, sourceName)
 	return hits, nil
 }
 
+func searchYouTubeMusic(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
+	return searchYouTubeMusicWithParams(ctx, client, query, limit, ytmSearchParamsSongs, "YouTube Music")
+}
+
+// searchYouTubeVideos queries YouTube's innertube search using the Videos filter
+// so regular YouTube music uploads (live/indie/lossless-rip videos missing from official Songs)
+// are also discoverable without spawning yt-dlp.
+func searchYouTubeVideos(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
+	return searchYouTubeMusicWithParams(ctx, client, query, limit, ytmSearchParamsVideos, "YouTube")
+}
+
+// searchYouTubeCombined queries YouTube Music Official Songs first and supplements with
+// YouTube Videos, deduplicated by videoId (Songs always kept first).
+func searchYouTubeCombined(ctx context.Context, client *http.Client, query string, limit int) ([]extAudioHit, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 20 {
+		limit = 20
+	}
+
+	var (
+		wg        sync.WaitGroup
+		songs     []extAudioHit
+		songsErr  error
+		videos    []extAudioHit
+		videosErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		songs, songsErr = searchYouTubeMusic(ctx, client, query, limit)
+	}()
+	go func() {
+		defer wg.Done()
+		videos, videosErr = searchYouTubeVideos(ctx, client, query, limit)
+	}()
+	wg.Wait()
+
+	if songsErr != nil && videosErr != nil {
+		return nil, songsErr
+	}
+
+	seen := make(map[string]bool, limit)
+	out := make([]extAudioHit, 0, limit)
+
+	// Reserve a slice of slots for unique video hits when both sources returned results,
+	// while still keeping Songs first and filling remaining capacity from either pool.
+	songsCap := limit
+	if len(videos) > 0 && limit >= 3 {
+		reserveVideos := limit / 3
+		if reserveVideos < 2 {
+			reserveVideos = 2
+		}
+		if reserveVideos > len(videos) {
+			reserveVideos = len(videos)
+		}
+		songsCap = limit - reserveVideos
+	}
+
+	var overflowSongs []extAudioHit
+	for _, h := range songs {
+		if seen[h.ID] {
+			continue
+		}
+		if len(out) < songsCap {
+			seen[h.ID] = true
+			out = append(out, h)
+		} else {
+			overflowSongs = append(overflowSongs, h)
+		}
+	}
+	for _, h := range videos {
+		if len(out) >= limit {
+			break
+		}
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		out = append(out, h)
+	}
+	for _, h := range overflowSongs {
+		if len(out) >= limit {
+			break
+		}
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 func extractYTMHits(node any, out *[]extAudioHit, seen map[string]bool, limit int) {
+	extractYTMHitsWithSource(node, out, seen, limit, "YouTube Music")
+}
+
+func extractYTMHitsWithSource(node any, out *[]extAudioHit, seen map[string]bool, limit int, sourceName string) {
 	if len(*out) >= limit || node == nil {
 		return
 	}
@@ -484,6 +627,18 @@ func extractYTMHits(node any, out *[]extAudioHit, seen map[string]bool, limit in
 	case map[string]any:
 		if item, ok := v["musicResponsiveListItemRenderer"].(map[string]any); ok {
 			if hit, ok := parseYTMResponsiveItem(item); ok && !seen[hit.ID] {
+				if sourceName != "" {
+					hit.SourceName = sourceName
+				}
+				seen[hit.ID] = true
+				*out = append(*out, hit)
+				if len(*out) >= limit {
+					return
+				}
+			}
+		}
+		if item, ok := v["videoRenderer"].(map[string]any); ok {
+			if hit, ok := parseYTVideoRenderer(item, sourceName); ok && !seen[hit.ID] {
 				seen[hit.ID] = true
 				*out = append(*out, hit)
 				if len(*out) >= limit {
@@ -492,19 +647,76 @@ func extractYTMHits(node any, out *[]extAudioHit, seen map[string]bool, limit in
 			}
 		}
 		for _, child := range v {
-			extractYTMHits(child, out, seen, limit)
+			extractYTMHitsWithSource(child, out, seen, limit, sourceName)
 			if len(*out) >= limit {
 				return
 			}
 		}
 	case []any:
 		for _, child := range v {
-			extractYTMHits(child, out, seen, limit)
+			extractYTMHitsWithSource(child, out, seen, limit, sourceName)
 			if len(*out) >= limit {
 				return
 			}
 		}
 	}
+}
+
+func parseYTVideoRenderer(item map[string]any, sourceName string) (extAudioHit, bool) {
+	videoID := strings.TrimSpace(findNestedString(item, "videoId"))
+	if !reYTMVideoID.MatchString(videoID) {
+		return extAudioHit{}, false
+	}
+	title := ""
+	if runs, ok := findNestedSlice(item, "title", "runs"); ok {
+		var sb strings.Builder
+		for _, r := range runs {
+			if rm, ok := r.(map[string]any); ok {
+				if t, ok := rm["text"].(string); ok {
+					sb.WriteString(t)
+				}
+			}
+		}
+		title = strings.TrimSpace(sb.String())
+	}
+	if title == "" {
+		title = strings.TrimSpace(findNestedString(item, "title", "simpleText"))
+	}
+	if title == "" {
+		return extAudioHit{}, false
+	}
+	artist := ""
+	for _, ownerKey := range []string{"ownerText", "longBylineText", "shortBylineText"} {
+		if runs, ok := findNestedSlice(item, ownerKey, "runs"); ok && len(runs) > 0 {
+			if rm, ok := runs[0].(map[string]any); ok {
+				if t, ok := rm["text"].(string); ok && strings.TrimSpace(t) != "" {
+					artist = strings.TrimSpace(t)
+					break
+				}
+			}
+		}
+	}
+	durSec := parseExtDurationSec(findNestedString(item, "lengthText", "simpleText"))
+	cover := ""
+	if thumbs, ok := findNestedSlice(item, "thumbnail", "thumbnails"); ok && len(thumbs) > 0 {
+		if last, ok := thumbs[len(thumbs)-1].(map[string]any); ok {
+			if u, ok := last["url"].(string); ok {
+				cover = upgradeYTMCoverURL(u)
+			}
+		}
+	}
+	if strings.TrimSpace(sourceName) == "" {
+		sourceName = "YouTube"
+	}
+	return extAudioHit{
+		Source:     "ytm",
+		SourceName: sourceName,
+		ID:         videoID,
+		Title:      title,
+		Artist:     artist,
+		Duration:   durSec,
+		Cover:      cover,
+	}, true
 }
 
 func parseYTMResponsiveItem(item map[string]any) (extAudioHit, bool) {
@@ -537,7 +749,7 @@ func parseYTMResponsiveItem(item map[string]any) (extAudioHit, bool) {
 		var metaParts []string
 		for _, r := range runs {
 			t := strings.TrimSpace(r)
-			if t == "" || t == "•" || t == "·" || t == "Song" || t == "Video" || t == "歌曲" || t == "视频" {
+			if t == "" || t == "•" || t == "·" || t == "Song" || t == "Video" || t == "歌曲" || t == "视频" || t == "影片" || t == "单曲" || t == "單曲" {
 				continue
 			}
 			if reExtDuration.MatchString(t) {
@@ -545,7 +757,7 @@ func parseYTMResponsiveItem(item map[string]any) (extAudioHit, bool) {
 				continue
 			}
 			lower := strings.ToLower(t)
-			if strings.Contains(lower, "views") || strings.Contains(lower, "plays") || strings.Contains(t, "次播放") || strings.Contains(t, "次观看") {
+			if strings.Contains(lower, "views") || strings.Contains(lower, "plays") || strings.Contains(t, "次播放") || strings.Contains(t, "次观看") || strings.Contains(t, "次觀看") {
 				continue
 			}
 			metaParts = append(metaParts, t)
@@ -565,7 +777,7 @@ func parseYTMResponsiveItem(item map[string]any) (extAudioHit, bool) {
 	if thumbs, ok := findNestedSlice(item, "thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"); ok && len(thumbs) > 0 {
 		if last, ok := thumbs[len(thumbs)-1].(map[string]any); ok {
 			if u, ok := last["url"].(string); ok {
-				cover = normalizeExtCoverURL(u)
+				cover = upgradeYTMCoverURL(u)
 			}
 		}
 	}

@@ -545,16 +545,39 @@ func (m *downloadManager) runAutoResolveDownload(
 	}
 
 	// Tier 2 Fallback: ONLY when !job.LosslessOnly and Tier 1 yielded no downloadable candidate.
+	var tier2Err error
 	if !job.LosslessOnly {
-		if res, err := m.tryTier2FallbackDownload(ctx, job, coreTitle, effectiveArtist, baseParams, onProgress); err == nil {
+		res, err := m.tryTier2FallbackDownload(ctx, job, coreTitle, effectiveArtist, baseParams, onProgress)
+		if err == nil {
 			return res, nil
 		}
+		tier2Err = err
 	}
 
+	if tier1Err != nil && tier2Err != nil && !errors.Is(tier2Err, errTier2Disabled) {
+		return saveToLibraryResult{}, fmt.Errorf("%v；兜底源失败：%s", tier1Err, conciseBackfillErr(tier2Err))
+	}
 	if tier1Err != nil {
 		return saveToLibraryResult{}, tier1Err
 	}
+	if tier2Err != nil {
+		return saveToLibraryResult{}, tier2Err
+	}
 	return saveToLibraryResult{}, errors.New("未找到可下载的音频资源")
+}
+
+var errTier2Disabled = errors.New("tier 2 fallback sources disabled")
+
+func conciseBackfillErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " "))
+	runes := []rune(msg)
+	if len(runes) > 180 {
+		return string(runes[:180]) + "…"
+	}
+	return msg
 }
 
 func (m *downloadManager) tryTier2FallbackDownload(
@@ -569,7 +592,7 @@ func (m *downloadManager) tryTier2FallbackDownload(
 	}
 	extCfg := m.srv.getExtSourcesConfig()
 	if !extCfg.BilibiliEnabled && !extCfg.YTMEnabled {
-		return saveToLibraryResult{}, errors.New("tier 2 fallback sources disabled")
+		return saveToLibraryResult{}, errTier2Disabled
 	}
 
 	query := coreTitle
@@ -626,7 +649,8 @@ func (m *downloadManager) tryTier2FallbackDownload(
 		return res, err
 	}
 
-	var lastErr error
+	var downloadErr error
+	var searchErr error
 	if extCfg.BilibiliEnabled {
 		if hits, err := searchBilibiliAudio(ctx, query, 10); err == nil {
 			for _, cand := range rankExt(hits) {
@@ -635,46 +659,75 @@ func (m *downloadManager) tryTier2FallbackDownload(
 				}
 				rawURL, headers, rErr := resolveBilibiliAudioURL(ctx, cand.hit.ID)
 				if rErr != nil {
-					lastErr = rErr
+					downloadErr = rErr
 					continue
 				}
 				if res, dErr := tryDownload(rawURL, headers, cand.hit); dErr == nil {
 					return res, nil
 				} else {
-					lastErr = dErr
+					downloadErr = dErr
 				}
 			}
 		} else {
-			lastErr = err
+			searchErr = err
 		}
 	}
 
 	if extCfg.YTMEnabled {
+		triedYTIDs := make(map[string]bool)
 		if hits, err := searchYouTubeMusic(ctx, m.srv.overseasHTTPClient(12*time.Second), query, 8); err == nil {
 			for _, cand := range rankExt(hits) {
 				if ctx.Err() != nil {
 					return saveToLibraryResult{}, ctx.Err()
 				}
+				triedYTIDs[cand.hit.ID] = true
 				if res, dErr := tryDownload("https://music.youtube.com/watch?v="+cand.hit.ID, nil, cand.hit); dErr == nil {
 					return res, nil
 				} else {
-					lastErr = dErr
+					downloadErr = dErr
 				}
 			}
 		} else {
-			lastErr = err
+			searchErr = err
+		}
+
+		// Only supplement with YouTube Videos if YTM Official Songs yielded no downloadable match.
+		if ctx.Err() == nil {
+			if videoHits, err := searchYouTubeVideos(ctx, m.srv.overseasHTTPClient(12*time.Second), query, 8); err == nil {
+				filtered := make([]extAudioHit, 0, len(videoHits))
+				for _, vh := range videoHits {
+					if !triedYTIDs[vh.ID] {
+						filtered = append(filtered, vh)
+					}
+				}
+				for _, cand := range rankExt(filtered) {
+					if ctx.Err() != nil {
+						return saveToLibraryResult{}, ctx.Err()
+					}
+					if res, dErr := tryDownload("https://music.youtube.com/watch?v="+cand.hit.ID, nil, cand.hit); dErr == nil {
+						return res, nil
+					} else {
+						downloadErr = dErr
+					}
+				}
+			} else if searchErr == nil {
+				searchErr = err
+			}
 		}
 	}
 
-	if lastErr != nil {
-		return saveToLibraryResult{}, lastErr
+	if downloadErr != nil {
+		return saveToLibraryResult{}, downloadErr
+	}
+	if searchErr != nil {
+		return saveToLibraryResult{}, searchErr
 	}
 	return saveToLibraryResult{}, errors.New("tier 2 fallback found no matching candidate")
 }
 
-// scoreExtAudioCandidate scores a Tier 2 (Bilibili / YouTube Music) search hit
-// using core title matching, artist presence, unwanted-variant filtering, and
-// a strict <= 45s duration guardrail.
+// scoreExtAudioCandidate scores a Tier 2 (Bilibili / YouTube Music / YouTube Videos) search hit
+// using core title matching, artist/pinyin presence, unwanted-variant filtering, and
+// strict duration guardrails (<= 45s diff when target duration known; <= 12 min when unknown).
 func scoreExtAudioCandidate(hit extAudioHit, wantTitle, wantArtist string, wantDuration int) float64 {
 	if wantDuration > 0 && hit.Duration > 0 {
 		diff := hit.Duration - wantDuration
@@ -684,6 +737,9 @@ func scoreExtAudioCandidate(hit extAudioHit, wantTitle, wantArtist string, wantD
 		if diff > 45 {
 			return 0
 		}
+	} else if wantDuration == 0 && hit.Duration > 720 {
+		// Reject long compilations / 1-hour loops / full albums (> 12 min) when target duration is unknown.
+		return 0
 	}
 
 	wpt := splitTitleAndIntent(wantTitle)
@@ -696,7 +752,7 @@ func scoreExtAudioCandidate(hit extAudioHit, wantTitle, wantArtist string, wantD
 	if rawSim := lxTextSim(wantTitle, hit.Title); rawSim > tSim {
 		tSim = rawSim
 	}
-	normCoreWant := lxNormalize(coreWant)
+	normCoreWant := normalizeTitleForMatch(wantTitle)
 	normHitTitle := lxNormalize(hit.Title)
 	if tSim < 0.72 && normCoreWant != "" && strings.Contains(normHitTitle, normCoreWant) {
 		if len([]rune(normCoreWant)) >= 2 {
@@ -719,6 +775,16 @@ func scoreExtAudioCandidate(hit extAudioHit, wantTitle, wantArtist string, wantD
 					}
 					break
 				}
+				if hasCJKChars(part) {
+					pyTokens := hanToPinyinTokens(part)
+					if len(pyTokens) >= 2 {
+						pyPhrase := strings.Join(pyTokens, " ")
+						if strings.Contains(" "+normHitTitle+" ", " "+pyPhrase+" ") && aSim < 0.72 {
+							aSim = 0.72
+							break
+						}
+					}
+				}
 			}
 		}
 		if aSim < 0.45 {
@@ -736,13 +802,18 @@ func scoreExtAudioCandidate(hit extAudioHit, wantTitle, wantArtist string, wantD
 		"伴奏", "纯音乐", "instrumental", "karaoke", "dj版", "dj ", "翻唱", "cover",
 		"铃声", "高潮", "剪辑", "remix", "sped up", "slowed", "0.8x", "1.2x",
 		"钢琴版", "吉他版", "口琴", "女声版", "男声版", "烟嗓", "戏腔", "bgm", "和声", "demo", "片段",
+		"reaction", "解说", "合集", "1小时", "一小时", "1 hour", "串烧", "歌单", "full album", "全专辑", "教学",
 	} {
 		if hasUnwantedVariant(lowerCand, normHitTitle, bad) && !hasUnwantedVariant(lowerWant, normWant, bad) {
 			score -= 0.35
 		}
 	}
-	if hasUnwantedVariant(lowerCand, normHitTitle, "live") && !hasUnwantedVariant(lowerWant, normWant, "live") {
-		score -= 0.12
+	if cpt.WantLive != wpt.WantLive {
+		if cpt.WantLive {
+			score -= 0.12
+		} else {
+			score -= 0.08
+		}
 	}
 
 	if wantDuration > 0 && hit.Duration > 0 {
@@ -901,7 +972,7 @@ func hasWordToken(norm string, word string) bool {
 
 func hasUnwantedVariant(raw, norm, bad string) bool {
 	switch bad {
-	case "instrumental", "karaoke", "cover", "remix", "slowed", "bgm", "demo", "live":
+	case "instrumental", "karaoke", "cover", "remix", "slowed", "bgm", "demo", "live", "reaction":
 		return hasWordToken(norm, bad)
 	default:
 		return strings.Contains(raw, bad) || strings.Contains(norm, bad)
@@ -1000,7 +1071,7 @@ func parseLXIntervalSec(s string) int {
 }
 
 func lxNormalize(s string) string {
-	return store.NormalizeSearchText(s)
+	return foldMatchText(s)
 }
 
 func lxTextSim(a, b string) float64 {

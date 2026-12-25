@@ -1,9 +1,16 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"openmusic/server/internal/lxsource"
+	"openmusic/server/internal/model"
 	"openmusic/server/internal/scanner"
 )
 
@@ -231,5 +238,111 @@ func TestVerifyDownloadedAudioForAutoBackfill(t *testing.T) {
 		269,
 	); err != nil {
 		t.Fatalf("expected dirty embedded tag to be skipped rather than rejected, got %v", err)
+	}
+}
+
+func TestScoreExtAudioCandidateYouTubeMatchingAndGuardrails(t *testing.T) {
+	// YTM Song with Japanese の + Studio + English subtitle + Pinyin artist
+	ytmSong := extAudioHit{
+		Source:     "ytm",
+		SourceName: "YouTube Music",
+		ID:         "abc12345678",
+		Title:      "天空の城 (2009 Studio) - Sky City (2009 Studio)",
+		Artist:     "Li Zhi",
+		Duration:   256,
+	}
+	if sc := scoreExtAudioCandidate(ytmSong, "天空之城", "李志", 256); sc < 0.85 {
+		t.Fatalf("expected YTM Sky City / Li Zhi to pass strongly (>=0.85), got %.3f", sc)
+	}
+
+	// Regular YouTube music upload with channel name as Artist and artist in title
+	ytVideo := extAudioHit{
+		Source:     "ytm",
+		SourceName: "YouTube",
+		ID:         "vid12345678",
+		Title:      "《天空之城》—李志（无损纯享版）",
+		Artist:     "独立音乐馆",
+		Duration:   258,
+	}
+	if sc := scoreExtAudioCandidate(ytVideo, "天空之城", "李志", 256); sc < 0.72 {
+		t.Fatalf("expected YouTube video upload to pass (>=0.72), got %.3f", sc)
+	}
+
+	// Unknown target duration (0) must reject videos > 12 min (720s)
+	longLoop := extAudioHit{
+		Source:   "ytm",
+		ID:       "long1234567",
+		Title:    "天空之城 - 李志",
+		Artist:   "李志",
+		Duration: 721,
+	}
+	if sc := scoreExtAudioCandidate(longLoop, "天空之城", "李志", 0); sc != 0 {
+		t.Fatalf("expected >720s video with unknown target duration to be rejected (0), got %.3f", sc)
+	}
+
+	// Guardrail penalties for junk YouTube video titles
+	junkTitles := []string{
+		"听李志《天空之城》Reaction",
+		"李志 天空之城 歌曲解说",
+		"李志 天空之城 经典合集",
+		"天空之城 李志 1小时循环",
+		"天空之城 翻唱 - 李志",
+		"天空之城 钢琴版 - 李志",
+		"天空之城 纯音乐 - 李志",
+		"天空之城 伴奏 - 李志",
+	}
+	for _, jt := range junkTitles {
+		h := extAudioHit{Source: "ytm", ID: "junk1234567", Title: jt, Artist: "李志", Duration: 256}
+		if sc := scoreExtAudioCandidate(h, "天空之城", "李志", 256); sc >= 0.68 {
+			t.Errorf("expected junk video %q to score < 0.68, got %.3f", jt, sc)
+		}
+	}
+}
+
+func TestRunAutoResolveDownloadSurfacesTier2ErrorAndTriesVideos(t *testing.T) {
+	var songsCalls, videosCalls atomic.Int32
+	ytmTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Params string `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Params == ytmSearchParamsVideos {
+			videosCalls.Add(1)
+			http.Error(w, "upstream youtube bot check LOGIN_REQUIRED", http.StatusTooManyRequests)
+			return
+		}
+		songsCalls.Add(1)
+		// Empty Songs result -> must fall back to YouTube Videos
+		_ = json.NewEncoder(w).Encode(map[string]any{"contents": map[string]any{"items": []any{}}})
+	}))
+	defer ytmTS.Close()
+
+	origYTM := ytmAPIBase
+	ytmAPIBase = ytmTS.URL
+	defer func() { ytmAPIBase = origYTM }()
+
+	srv, cleanup := newExtSourcesTestServer(t, false)
+	defer cleanup()
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{
+		BilibiliEnabled: false,
+		YTMEnabled:      true,
+	})
+
+	dm := &downloadManager{srv: srv}
+	job := &model.DownloadJob{
+		ID:       "job-t2-err",
+		Title:    "天空之城",
+		Artist:   "李志",
+		Duration: 256,
+	}
+	_, err := dm.runAutoResolveDownload(context.Background(), job, saveToLibraryParams{Title: "天空之城", Artist: "李志"}, nil)
+	if err == nil {
+		t.Fatalf("expected error when both Tier 1 and Tier 2 fail")
+	}
+	if songsCalls.Load() != 1 || videosCalls.Load() != 1 {
+		t.Fatalf("expected 1 songs call and 1 videos fallback call, got songs=%d videos=%d", songsCalls.Load(), videosCalls.Load())
+	}
+	if !strings.Contains(err.Error(), "兜底源失败") || !strings.Contains(err.Error(), "HTTP 429") {
+		t.Fatalf("expected Tier 2 error to be surfaced (not swallowed), got: %v", err)
 	}
 }

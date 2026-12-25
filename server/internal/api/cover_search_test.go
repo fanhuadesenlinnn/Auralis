@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +94,10 @@ func TestIsOverseasCoverHost(t *testing.T) {
 		"i.scdn.co",
 		"image-cdn-ak.spotifycdn.com",
 		"open.spotify.com",
+		"lh3.googleusercontent.com",
+		"yt3.googleusercontent.com",
+		"i.ytimg.com",
+		"coverartarchive.org",
 	}
 	for _, h := range yes {
 		if !isOverseasCoverHost(h) {
@@ -164,6 +170,10 @@ func TestTrackCoverCandidates(t *testing.T) {
 		HTTPClient: itunesSrv.Client(),
 		Countries:  []string{"cn"},
 	}
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{
+		YTMEnabled:         false,
+		MusicBrainzEnabled: false,
+	})
 
 	now := time.Now()
 	if err := srv.Store.UpsertTrack(model.Track{
@@ -437,6 +447,10 @@ func TestTryAutoFetchITunesCover(t *testing.T) {
 		HTTPClient: itunesSrv.Client(),
 		Countries:  []string{"cn"},
 	}
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{
+		YTMEnabled:         false,
+		MusicBrainzEnabled: false,
+	})
 
 	ok := srv.tryAutoFetchITunesCover(context.Background(), model.Track{
 		ID:     "tr-auto-1",
@@ -458,5 +472,285 @@ func TestTryAutoFetchITunesCover(t *testing.T) {
 	})
 	if okLow {
 		t.Fatalf("expected tryAutoFetchITunesCover to skip low-confidence match")
+	}
+}
+
+func TestTrackCoverCandidatesIncludesYouTubeAndMusicBrainz(t *testing.T) {
+	srv, mux := newCoverTestServer(t, false)
+
+	itunesSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"resultCount": 1, "results": [{"wrapperType":"track","kind":"song","trackName":"天空之城","artistName":"李志","collectionName":"我爱南京","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg"}]}`))
+	}))
+	defer itunesSrv.Close()
+
+	ytmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"contents": map[string]any{
+				"items": []any{
+					map[string]any{
+						"musicResponsiveListItemRenderer": map[string]any{
+							"playlistItemData": map[string]any{"videoId": "skyCity1234"},
+							"thumbnail": map[string]any{
+								"musicThumbnailRenderer": map[string]any{
+									"thumbnail": map[string]any{
+										"thumbnails": []any{
+											map[string]any{"url": "https://lh3.googleusercontent.com/skycity=w120-h120-l90-rj"},
+										},
+									},
+								},
+							},
+							"flexColumns": []any{
+								map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "天空の城 (2009 Studio)"}}}}},
+								map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Song"}, map[string]any{"text": " • "}, map[string]any{"text": "Li Zhi"}, map[string]any{"text": " • "}, map[string]any{"text": "我爱南京"}}}}},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ytmSrv.Close()
+
+	mbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"recordings": []map[string]any{
+				{
+					"id":    "rec-sky",
+					"score": 99,
+					"title": "天空之城",
+					"artist-credit": []map[string]any{
+						{"name": "李志", "artist": map[string]any{"name": "李志"}},
+					},
+					"releases": []map[string]any{
+						{"id": "rel-sky-999", "title": "我爱南京", "status": "Official", "release-group": map[string]any{"primary-type": "Album"}},
+					},
+				},
+			},
+		})
+	}))
+	defer mbSrv.Close()
+
+	origYTM, origMB, origCAA, origGap := ytmAPIBase, musicBrainzAPIBase, coverArtArchiveBase, mbMinInterval
+	ytmAPIBase = ytmSrv.URL
+	musicBrainzAPIBase = mbSrv.URL
+	coverArtArchiveBase = "https://coverartarchive.org"
+	mbMinInterval = 0
+	defer func() {
+		ytmAPIBase = origYTM
+		musicBrainzAPIBase = origMB
+		coverArtArchiveBase = origCAA
+		mbMinInterval = origGap
+	}()
+
+	srv.Enricher = &metadata.Enricher{
+		BaseURL:    itunesSrv.URL,
+		HTTPClient: itunesSrv.Client(),
+		Countries:  []string{"cn"},
+	}
+	_ = srv.saveExtSourcesConfig(extSourcesConfig{
+		YTMEnabled:         true,
+		MusicBrainzEnabled: true,
+	})
+	now := time.Now()
+	_ = srv.Store.UpsertTrack(model.Track{ID: "tr-sky", Title: "天空之城", Artist: "李志", Album: "我爱南京", AlbumID: "al-sky", AddedAt: now, ModifiedAt: now})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/tracks/tr-sky/cover-candidates", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Candidates []coverCandidate `json:"candidates"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	seenSource := make(map[string]coverCandidate)
+	for _, c := range resp.Candidates {
+		seenSource[c.Source] = c
+	}
+	if _, ok := seenSource["itunes"]; !ok {
+		t.Fatalf("expected itunes candidate in %+v", resp.Candidates)
+	}
+	ytmCand, ok := seenSource["ytm"]
+	if !ok {
+		t.Fatalf("expected ytm candidate in %+v", resp.Candidates)
+	}
+	if ytmCand.URL != "https://lh3.googleusercontent.com/skycity=w600-h600-l90-rj" {
+		t.Fatalf("expected upgraded w600-h600 YTM cover URL, got %q", ytmCand.URL)
+	}
+	mbCand, ok := seenSource["musicbrainz"]
+	if !ok || !strings.Contains(mbCand.URL, "/release/rel-sky-999/front-500") {
+		t.Fatalf("expected musicbrainz candidate, got %+v", mbCand)
+	}
+}
+
+func TestHandleCoverProxyAuthSSRFAndContent(t *testing.T) {
+	srv, mux := newCoverTestServer(t, true)
+	_, _ = srv.Store.SaveUser(model.User{Username: "listener", Password: "pw", Role: model.RoleListener})
+
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cover.webp":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(testWebPBytes)
+		case "/bad.html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>nope</html>"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer imgSrv.Close()
+
+	// 1. Requires login
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/cover/proxy?url="+url.QueryEscape(imgSrv.URL+"/cover.webp"), nil)
+	recUnauth := httptest.NewRecorder()
+	mux.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", recUnauth.Code)
+	}
+
+	// 2. SSRF blocks loopback / private / non-http schemes
+	allowLoopbackCoverURLForTest = false
+	for _, blockedURL := range []string{
+		imgSrv.URL + "/cover.webp",
+		"http://127.0.0.1/secret.png",
+		"http://192.168.1.10/cover.jpg",
+		"file:///etc/passwd",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/cover/proxy?url="+url.QueryEscape(blockedURL), nil)
+		req.SetBasicAuth("listener", "pw")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected SSRF block (400) for %q, got %d: %s", blockedURL, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. With test loopback enabled: rejects non-image HTML and proxies valid WebP with security headers
+	allowLoopbackCoverURLForTest = true
+	t.Cleanup(func() { allowLoopbackCoverURLForTest = false })
+
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/cover/proxy?url="+url.QueryEscape(imgSrv.URL+"/bad.html"), nil)
+	reqBad.SetBasicAuth("listener", "pw")
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-image HTML, got %d", recBad.Code)
+	}
+
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/cover/proxy?url="+url.QueryEscape(imgSrv.URL+"/cover.webp"), nil)
+	reqOK.SetBasicAuth("listener", "pw")
+	recOK := httptest.NewRecorder()
+	mux.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid WebP proxy, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	if ct := recOK.Header().Get("Content-Type"); ct != "image/webp" {
+		t.Fatalf("expected Content-Type image/webp, got %q", ct)
+	}
+	if cc := recOK.Header().Get("Cache-Control"); cc != "private, max-age=3600" {
+		t.Fatalf("expected Cache-Control 'private, max-age=3600', got %q", cc)
+	}
+	if xcto := recOK.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options 'nosniff', got %q", xcto)
+	}
+	if !bytes.Equal(recOK.Body.Bytes(), testWebPBytes) {
+		t.Fatalf("proxied image bytes mismatch")
+	}
+}
+
+func TestTrackCoverUploadApplyToAlbum(t *testing.T) {
+	srv, mux := newCoverTestServer(t, false)
+	now := time.Now()
+	tracks := []model.Track{
+		{ID: "up-1", Title: "T1", Artist: "A", Album: "Alb", AlbumID: "al-up", AddedAt: now, ModifiedAt: now},
+		{ID: "up-2", Title: "T2", Artist: "A", Album: "Alb", AlbumID: "al-up", AddedAt: now, ModifiedAt: now},
+		{ID: "up-3", Title: "T3", Artist: "A", Album: "Alb", AlbumID: "al-up", AddedAt: now, ModifiedAt: now},
+		{ID: "other-1", Title: "O1", Artist: "B", Album: "Other", AlbumID: "al-other", AddedAt: now, ModifiedAt: now},
+	}
+	for _, tr := range tracks {
+		if err := srv.Store.UpsertTrack(tr); err != nil {
+			t.Fatalf("UpsertTrack: %v", err)
+		}
+	}
+
+	// 1. Multipart upload without applyToAlbum -> updatedCount=1
+	var buf1 bytes.Buffer
+	mw1 := multipart.NewWriter(&buf1)
+	fw1, _ := mw1.CreateFormFile("file", "cover.jpg")
+	_, _ = fw1.Write(testJPEGBytes)
+	_ = mw1.Close()
+
+	req1 := httptest.NewRequest(http.MethodPut, "/api/tracks/up-1/cover", &buf1)
+	req1.Header.Set("Content-Type", mw1.FormDataContentType())
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		OK           bool `json:"ok"`
+		UpdatedCount int  `json:"updatedCount"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+	if !resp1.OK || resp1.UpdatedCount != 1 {
+		t.Fatalf("expected ok=true updatedCount=1, got %+v", resp1)
+	}
+	if tr2, _ := srv.Store.GetTrack("up-2"); tr2.CoverPath != "" {
+		t.Fatalf("expected up-2 untouched when applyToAlbum=false, got %q", tr2.CoverPath)
+	}
+
+	// 2. Multipart upload with form field applyToAlbum=1 -> updatedCount=3
+	var buf2 bytes.Buffer
+	mw2 := multipart.NewWriter(&buf2)
+	_ = mw2.WriteField("applyToAlbum", "1")
+	fw2, _ := mw2.CreateFormFile("file", "cover.png")
+	_, _ = fw2.Write(testPNGBytes)
+	_ = mw2.Close()
+
+	req2 := httptest.NewRequest(http.MethodPut, "/api/tracks/up-1/cover", &buf2)
+	req2.Header.Set("Content-Type", mw2.FormDataContentType())
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 struct {
+		OK           bool `json:"ok"`
+		UpdatedCount int  `json:"updatedCount"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &resp2)
+	if !resp2.OK || resp2.UpdatedCount != 3 {
+		t.Fatalf("expected ok=true updatedCount=3, got %+v", resp2)
+	}
+	tr1, _ := srv.Store.GetTrack("up-1")
+	for _, id := range []string{"up-1", "up-2", "up-3"} {
+		tr, _ := srv.Store.GetTrack(id)
+		if !tr.HasCover || tr.CoverPath != tr1.CoverPath || !strings.HasSuffix(tr.CoverPath, ".png") {
+			t.Errorf("track %s expected PNG cover %q, got hasCover=%v path=%q", id, tr1.CoverPath, tr.HasCover, tr.CoverPath)
+		}
+	}
+	if trOther, _ := srv.Store.GetTrack("other-1"); trOther.CoverPath != "" {
+		t.Fatalf("unrelated album track should remain untouched, got %q", trOther.CoverPath)
+	}
+
+	// 3. Raw upload with query param applyToAlbum=true -> updatedCount=3
+	req3 := httptest.NewRequest(http.MethodPut, "/api/tracks/up-1/cover?applyToAlbum=true", bytes.NewReader(testWebPBytes))
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for query applyToAlbum=true, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var resp3 struct {
+		OK           bool `json:"ok"`
+		UpdatedCount int  `json:"updatedCount"`
+	}
+	_ = json.Unmarshal(rec3.Body.Bytes(), &resp3)
+	if !resp3.OK || resp3.UpdatedCount != 3 {
+		t.Fatalf("expected ok=true updatedCount=3 for query param, got %+v", resp3)
 	}
 }

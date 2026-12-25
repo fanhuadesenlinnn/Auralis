@@ -177,12 +177,36 @@ func TestBuildExtractFFmpegArgs(t *testing.T) {
 			wantArgs:    []string{"-c:a", "copy", "-movflags", "+faststart"},
 		},
 		{
-			name:        "best opus/webm keeps the original stream",
+			name:        "best mp3 copies",
+			qualityMode: "best",
+			srcExt:      ".mp3",
+			srcCodec:    "mp3",
+			wantExt:     ".mp3",
+			wantArgs:    []string{"-c:a", "copy"},
+		},
+		{
+			name:        "best opus/webm converts to universal m4a aac 256k",
 			qualityMode: "best",
 			srcExt:      ".webm",
 			srcCodec:    "opus",
-			wantExt:     ".webm",
-			wantArgs:    []string{"-c:a", "copy"},
+			wantExt:     ".m4a",
+			wantArgs:    []string{"-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"},
+		},
+		{
+			name:        "best ogg converts to universal m4a aac 256k",
+			qualityMode: "best",
+			srcExt:      ".ogg",
+			srcCodec:    "vorbis",
+			wantExt:     ".m4a",
+			wantArgs:    []string{"-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"},
+		},
+		{
+			name:        "best m4s converts to universal m4a aac 256k",
+			qualityMode: "best",
+			srcExt:      ".m4s",
+			srcCodec:    "aac",
+			wantExt:     ".m4a",
+			wantArgs:    []string{"-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"},
 		},
 		{
 			name:        "mp3-320 transcodes to libmp3lame 320k",
@@ -559,11 +583,14 @@ func TestTranslateYtdlpError(t *testing.T) {
 }
 
 func TestYtdlpDownloadFormatAndProxyAutoFallback(t *testing.T) {
-	// Verify download args include bestaudio/best[height<=480]/best
+	// Verify download args prefer universal M4A/AAC first
 	dlArgs := buildYtdlpDownloadArgs("https://v.douyin.com/abc/", "/tmp/raw.%(ext)s", "")
 	fIdx := slices.Index(dlArgs, "-f")
-	if fIdx < 0 || fIdx+1 >= len(dlArgs) || dlArgs[fIdx+1] != "bestaudio/best[height<=480]/best" {
-		t.Fatalf("expected -f bestaudio/best[height<=480]/best in %v", dlArgs)
+	if fIdx < 0 || fIdx+1 >= len(dlArgs) || dlArgs[fIdx+1] != ytdlpDownloadFormat {
+		t.Fatalf("expected -f %s in %v", ytdlpDownloadFormat, dlArgs)
+	}
+	if ytdlpDownloadFormat != "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[height<=480]/best" {
+		t.Fatalf("unexpected ytdlpDownloadFormat: %q", ytdlpDownloadFormat)
 	}
 
 	origLookPath := ytdlpLookPath
@@ -658,5 +685,120 @@ func TestYtdlpDownloadFormatAndProxyAutoFallback(t *testing.T) {
 	}
 	if !slices.Contains(dlCalls[1], "--proxy") {
 		t.Fatalf("expected 2nd CN download fallback call to use --proxy, got %v", dlCalls[1])
+	}
+}
+
+func TestYtdlpSocks5hNormalizationJSRuntimeAndScopedCookies(t *testing.T) {
+	// 1. socks5:// -> socks5h:// normalization
+	if got := normalizeYtdlpProxy("socks5://127.0.0.1:1080"); got != "socks5h://127.0.0.1:1080" {
+		t.Fatalf("normalizeYtdlpProxy(socks5) = %q, want socks5h://127.0.0.1:1080", got)
+	}
+	if got := normalizeYtdlpProxy("socks5://user:pass@10.0.0.2:1080"); got != "socks5h://user:pass@10.0.0.2:1080" {
+		t.Fatalf("normalizeYtdlpProxy(socks5 auth) = %q", got)
+	}
+	if got := normalizeYtdlpProxy("http://127.0.0.1:7890"); got != "http://127.0.0.1:7890" {
+		t.Fatalf("normalizeYtdlpProxy(http) = %q", got)
+	}
+
+	origLookPath := ytdlpLookPath
+	origExec := ytdlpExecCmd
+	defer func() {
+		ytdlpLookPath = origLookPath
+		ytdlpExecCmd = origExec
+	}()
+
+	// 2. JS runtime detection: prefers deno over node, falls back to node
+	ytdlpLookPath = func(file string) (string, error) {
+		switch file {
+		case "deno":
+			return "/usr/local/bin/deno", nil
+		case "node":
+			return "/usr/bin/node", nil
+		default:
+			return "", errors.New("not found")
+		}
+	}
+	if rt := detectYtdlpJSRuntime(); rt != "deno:/usr/local/bin/deno" {
+		t.Fatalf("expected deno preferred, got %q", rt)
+	}
+	ytdlpLookPath = func(file string) (string, error) {
+		if file == "node" {
+			return "/usr/bin/node", nil
+		}
+		if file == "yt-dlp" {
+			return "/usr/local/bin/yt-dlp", nil
+		}
+		return "", errors.New("not found")
+	}
+	if rt := detectYtdlpJSRuntime(); rt != "node:/usr/bin/node" {
+		t.Fatalf("expected node fallback, got %q", rt)
+	}
+
+	// 3. Cookies passed ONLY for YouTube URLs, never for Bilibili/non-YouTube
+	srv, cleanup := newYouTubeCookiesTestServer(t, false)
+	defer cleanup()
+	if err := writeYouTubeCookiesFileAtomic(srv.Cfg.DataDir, sampleValidYouTubeCookies); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.saveYouTubeCookiesMeta(youtubeCookiesMeta{Status: "ok", LineCount: 3})
+
+	ctx := withYtdlpServer(context.Background(), srv)
+
+	// Non-YouTube probe must NOT pass --cookies
+	var seenArgs []string
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		seenArgs = append([]string(nil), args...)
+		return []byte(`{"title":"bili"}`), nil, nil
+	}
+	if _, err := runYtdlpProbe(ctx, "https://www.bilibili.com/video/BV1test", "socks5://127.0.0.1:1080"); err != nil {
+		t.Fatalf("bili probe err: %v", err)
+	}
+	if slices.Contains(seenArgs, "--cookies") {
+		t.Fatalf("cookies leaked to non-YouTube URL: %v", seenArgs)
+	}
+	if !slices.Contains(seenArgs, "--js-runtimes") || !slices.Contains(seenArgs, "node:/usr/bin/node") {
+		t.Fatalf("expected --js-runtimes in probe args: %v", seenArgs)
+	}
+
+	// YouTube download MUST pass --cookies <tempCopy>, --proxy socks5h://..., --js-runtimes
+	tmpDir := t.TempDir()
+	var seenCookieFile string
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		seenArgs = append([]string(nil), args...)
+		if idx := slices.Index(args, "--cookies"); idx >= 0 && idx+1 < len(args) {
+			seenCookieFile = args[idx+1]
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "raw.m4a"), []byte("audio-data"), 0o644); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, nil
+	}
+	gotPath, err := runYtdlpDownload(ctx, "https://music.youtube.com/watch?v=dQw4w9WgXcQ", tmpDir, "socks5://127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("yt download err: %v", err)
+	}
+	if filepath.Base(gotPath) != "raw.m4a" {
+		t.Fatalf("unexpected downloaded file: %q", gotPath)
+	}
+	if !slices.Contains(seenArgs, "socks5h://127.0.0.1:1080") {
+		t.Fatalf("expected socks5h:// proxy in %v", seenArgs)
+	}
+	if seenCookieFile == "" || seenCookieFile == filepath.Join(srv.Cfg.DataDir, youtubeCookiesFilename) {
+		t.Fatalf("expected temp copy cookie path, got %q", seenCookieFile)
+	}
+	if _, err := os.Stat(seenCookieFile); !os.IsNotExist(err) {
+		t.Fatalf("expected temp cookie copy to be removed after runYtdlpDownload")
+	}
+
+	// Bot check failure on YouTube download marks cookies status "invalid"
+	ytdlpExecCmd = func(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+		return nil, []byte("ERROR: [youtube] Sign in to confirm you're not a bot"), errors.New("exit status 1")
+	}
+	_, err = runYtdlpDownload(ctx, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", t.TempDir(), "")
+	if err == nil {
+		t.Fatal("expected download failure")
+	}
+	if st := srv.getYouTubeCookiesStatus(); st.Status != "invalid" {
+		t.Fatalf("expected cookies status marked invalid after bot error, got %+v", st)
 	}
 }

@@ -254,7 +254,7 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hits, err := searchYouTubeMusic(r.Context(), s.overseasHTTPClient(12*time.Second), q, extLimit)
+			hits, err := searchYouTubeCombined(r.Context(), s.overseasHTTPClient(12*time.Second), q, extLimit)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -283,7 +283,8 @@ func (s *Server) handleLXSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 var searchVariantNoiseTerms = []string{
-	"dj", "remix", "伴奏", "翻唱", "cover", "铃声", "卡拉ok", "karaoke", "夜店", "慢摇", "加速版", "降调",
+	"dj", "remix", "伴奏", "纯音乐", "钢琴版", "翻唱", "cover", "铃声", "卡拉ok", "karaoke",
+	"夜店", "慢摇", "加速版", "降调", "reaction", "解说", "合集", "1小时",
 }
 
 func unifiedSearchQualityTieBreaker(qualitys []string) float64 {
@@ -326,8 +327,8 @@ func tokenCoverageRatio(queryTokens, targetTokens map[string]struct{}) float64 {
 }
 
 // scoreUnifiedSearchResult scores a combined search hit (LX, Bilibili, YouTube Music)
-// by query relevance (exact/normalized title + artist token match primary) with a small
-// lossless quality tie-breaker so exact Bili/YTM matches rank alongside exact LX matches.
+// by query relevance (exact/normalized core title + artist/pinyin token match primary)
+// with a small lossless quality tie-breaker so exact Bili/YTM matches rank alongside exact LX matches.
 func scoreUnifiedSearchResult(item lxsource.SearchResult, query string) float64 {
 	nq := lxNormalize(query)
 	if nq == "" {
@@ -335,13 +336,45 @@ func scoreUnifiedSearchResult(item lxsource.SearchResult, query string) float64 
 	}
 	nt := lxNormalize(item.Name)
 	ns := lxNormalize(item.Singer)
-	coreTitle := lxNormalize(splitTitleAndIntent(item.Name).CoreTitle)
+	coreTitle := normalizeTitleForMatch(item.Name)
 	combined := strings.TrimSpace(nt + " " + ns)
 
 	qTokens := lxTokens(nq)
 	titleTokens := lxTokens(nt)
 	artistTokens := lxTokens(ns)
 	combinedTokens := lxTokens(combined)
+
+	// Boost artist & combined token coverage when query contains a CJK/Latin artist name
+	// that matches item.Singer via pinyin or dual-name similarity (e.g. "李志" <-> "Li Zhi").
+	queryRemainder := ""
+	if coreTitle != "" && strings.Contains(nq, coreTitle) {
+		queryRemainder = strings.TrimSpace(strings.Replace(nq, coreTitle, " ", 1))
+	}
+	artistMatchSim := 0.0
+	if item.Singer != "" {
+		if queryRemainder != "" {
+			if sim := artistListSimV2(queryRemainder, item.Singer); sim > artistMatchSim {
+				artistMatchSim = sim
+			}
+		}
+		for _, field := range strings.Fields(nq) {
+			if sim := artistListSimV2(field, item.Singer); sim > artistMatchSim {
+				artistMatchSim = sim
+			}
+			if sim := artistListSimV2(field, item.Singer); sim >= 0.80 {
+				for tok := range lxTokens(field) {
+					artistTokens[tok] = struct{}{}
+					combinedTokens[tok] = struct{}{}
+				}
+			}
+		}
+		if queryRemainder != "" && artistMatchSim >= 0.80 {
+			for tok := range lxTokens(queryRemainder) {
+				artistTokens[tok] = struct{}{}
+				combinedTokens[tok] = struct{}{}
+			}
+		}
+	}
 
 	covCombined := tokenCoverageRatio(qTokens, combinedTokens)
 	covTitle := tokenCoverageRatio(qTokens, titleTokens)
@@ -366,13 +399,21 @@ func scoreUnifiedSearchResult(item lxsource.SearchResult, query string) float64 
 		if relevance < 96.0 {
 			relevance = 96.0
 		}
+	case coreTitle != "" && strings.Contains(nq, coreTitle) && queryRemainder != "" && artistMatchSim >= 0.80:
+		target := 96.0
+		if artistMatchSim < 0.90 {
+			target = 93.0
+		}
+		if relevance < target {
+			relevance = target
+		}
 	case nt != "" && nt == nq:
 		if relevance < 95.0 {
 			relevance = 95.0
 		}
 	case coreTitle != "" && coreTitle == nq:
-		if relevance < 89.0 {
-			relevance = 89.0
+		if relevance < 92.0 {
+			relevance = 92.0
 		}
 	case nt != "" && strings.Contains(nt, nq):
 		ratio := float64(len([]rune(nq))) / float64(len([]rune(nt)))
@@ -388,11 +429,11 @@ func scoreUnifiedSearchResult(item lxsource.SearchResult, query string) float64 
 		}
 	}
 
-	// Penalize remix/cover/instrumental noise unless explicitly requested in the query.
+	// Penalize remix/cover/instrumental/reaction noise unless explicitly requested in the query.
 	rawLowerTitle := strings.ToLower(item.Name)
 	rawLowerQuery := strings.ToLower(query)
 	for _, term := range searchVariantNoiseTerms {
-		if strings.Contains(rawLowerTitle, term) && !strings.Contains(rawLowerQuery, term) {
+		if hasUnwantedVariant(rawLowerTitle, nt, term) && !hasUnwantedVariant(rawLowerQuery, nq, term) {
 			relevance -= 12.0
 			break
 		}

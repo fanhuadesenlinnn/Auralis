@@ -6479,7 +6479,7 @@ async function renderSettings(opts = {}) {
   const isAdmin = isAdminUser();
   setViewTitle(isAdmin ? '媒体库与设置' : '偏好设置');
   applyAmbientColor(defaultAccentRGB());
-  const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes, netSettings, extSourcesRes] = await Promise.all([
+  const [sourcesRes, subInfo, usersRes, lxRes, health, dlTargetsRes, netSettings, extSourcesRes, ytCookiesRes] = await Promise.all([
     isAdmin ? api.sources().catch(() => ({ sources: [] })) : Promise.resolve({ sources: [] }),
     api.subsonicInfo(),
     isAdmin ? api.users().catch(() => ({ users: [] })) : Promise.resolve({ users: [] }),
@@ -6490,7 +6490,46 @@ async function renderSettings(opts = {}) {
     isAdmin
       ? api.extSourcesSettings().catch(() => ({ bilibiliEnabled: true, bilibiliSearch: false, ytmEnabled: true, ytmSearch: false, musicbrainzEnabled: true }))
       : Promise.resolve({ bilibiliEnabled: true, bilibiliSearch: false, ytmEnabled: true, ytmSearch: false, musicbrainzEnabled: true }),
+    isAdmin
+      ? api.youtubeCookiesSettings().catch(() => ({ configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' }))
+      : Promise.resolve({ configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' }),
   ]);
+  const ytCookiesInit = ytCookiesRes || { configured: false, status: 'unconfigured', lineCount: 0, updatedAt: '', lastError: '', lastCheckedAt: '' };
+  const formatYtCookiesView = (cfg = {}) => {
+    const configured = Boolean(cfg?.configured);
+    const st = String(cfg?.status || (configured ? 'ready' : 'unconfigured')).toLowerCase();
+    let label = '未配置';
+    let badgeClass = 'badge-muted';
+    if (st === 'ok') {
+      label = '验证通过';
+      badgeClass = 'badge-ok';
+    } else if (st === 'invalid') {
+      label = '可能已失效';
+      badgeClass = 'badge-danger';
+    } else if (st === 'ready' || configured) {
+      label = '已保存';
+      badgeClass = 'badge-accent';
+    }
+    const fmtTs = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return d.toLocaleString('zh-CN', { hour12: false });
+    };
+    const metaParts = [];
+    if (Number(cfg?.lineCount) > 0) metaParts.push(`共 ${Number(cfg.lineCount)} 条记录`);
+    if (cfg?.updatedAt) metaParts.push(`更新于 ${fmtTs(cfg.updatedAt)}`);
+    if (cfg?.lastCheckedAt) metaParts.push(`上次检测 ${fmtTs(cfg.lastCheckedAt)}`);
+    return {
+      configured,
+      status: st,
+      label,
+      badgeClass,
+      metaText: metaParts.join(' · '),
+      errorText: String(cfg?.lastError || '').trim(),
+    };
+  };
+  const ytCookiesView = formatYtCookiesView(ytCookiesInit);
   const lxStatus = lxRes || { enabled: false, scripts: [] };
   const extSources = {
     bilibiliEnabled: extSourcesRes?.bilibiliEnabled !== false,
@@ -6949,6 +6988,41 @@ async function renderSettings(opts = {}) {
           ${netSettings?.configured ? `<button class="btn btn-ghost btn-sm" id="clearOutboundProxyBtn" type="button">清空（恢复直连）</button>` : ''}
         </div>
         <div id="outboundProxyTestResult" class="source-meta" style="margin-top:8px"></div>
+      </div>
+
+      <div class="panel-card yt-cookies-card" data-settings-cat="account">
+        <div class="media-dir-head">
+          <div style="min-width:0">
+            <h3 style="margin:0 0 4px">YouTube Cookies（可选兜底）</h3>
+            <p class="panel-desc" style="margin:0">若代理出口为干净节点可免 Cookies 直接使用；仅当机房 IP 触发 YouTube 人机验证时才需配置。</p>
+          </div>
+          <div class="media-dir-head-actions">
+            <span class="badge ${ytCookiesView.badgeClass}" id="ytCookiesStatusPill">${escapeHtml(ytCookiesView.label)}</span>
+          </div>
+        </div>
+        <div id="ytCookiesMetaLine" class="source-meta yt-cookies-meta${ytCookiesView.metaText ? '' : ' hidden'}">${escapeHtml(ytCookiesView.metaText)}</div>
+        <div id="ytCookiesErrorBox" class="yt-cookies-error${ytCookiesView.errorText ? '' : ' hidden'}" role="alert">${escapeHtml(ytCookiesView.errorText)}</div>
+        <div class="yt-cookies-guide">
+          <div class="yt-cookies-guide-title">推荐获取步骤（防止失效）</div>
+          <p class="yt-cookies-guide-lead">强烈建议用浏览器<strong>无痕/隐私窗口</strong>登录专门的 YouTube 小号 → 用扩展（如 Get cookies.txt LOCALLY）导出 cookies.txt → <strong>导出后直接关闭无痕窗口（不要点退出登录）</strong>，避免日常浏览导致令牌轮换失效。</p>
+          <ol class="yt-cookies-steps">
+            <li>打开浏览器<strong>无痕/隐私窗口</strong>，登录专用 YouTube 小号并访问 <code>music.youtube.com</code>。</li>
+            <li>使用扩展（如 <strong>Get cookies.txt LOCALLY</strong>）导出 Netscape 格式的 <code>cookies.txt</code>。</li>
+            <li>导出后<strong>直接关闭无痕窗口（切勿点退出登录）</strong>，再在下方上传或粘贴保存。</li>
+          </ol>
+        </div>
+        <div class="field" style="margin-bottom:10px">
+          <label for="ytCookiesTextarea">粘贴 Netscape cookies.txt 内容（已保存的密钥不会回显）</label>
+          <textarea id="ytCookiesTextarea" class="yt-cookies-textarea" rows="4" spellcheck="false" autocomplete="off" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."></textarea>
+        </div>
+        <input type="file" id="ytCookiesFileInput" accept=".txt,text/plain" hidden />
+        <div class="modal-actions yt-cookies-actions">
+          <button class="btn btn-primary btn-sm" id="ytCookiesSaveBtn" type="button">保存 Cookies</button>
+          <button class="btn btn-secondary btn-sm" id="ytCookiesUploadBtn" type="button">上传 .txt 文件</button>
+          <button class="btn btn-secondary btn-sm" id="ytCookiesTestBtn" type="button">测试可用性</button>
+          <button class="btn btn-danger btn-sm${ytCookiesView.configured ? '' : ' hidden'}" id="ytCookiesClearBtn" type="button">清除 Cookies</button>
+        </div>
+        <div id="ytCookiesTestResult" class="yt-cookies-test-result hidden"></div>
       </div>` : ''}
 
       <div class="panel-card" data-settings-cat="account">
@@ -7067,6 +7141,146 @@ async function renderSettings(opts = {}) {
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = '测试 Spotify 连通性'; }
       }
+    });
+
+    const syncYtCookiesUI = (cfg) => {
+      const v = formatYtCookiesView(cfg);
+      const pill = $('ytCookiesStatusPill');
+      if (pill) {
+        pill.textContent = v.label;
+        pill.className = `badge ${v.badgeClass}`;
+      }
+      const metaEl = $('ytCookiesMetaLine');
+      if (metaEl) {
+        metaEl.textContent = v.metaText;
+        metaEl.classList.toggle('hidden', !v.metaText);
+      }
+      const errEl = $('ytCookiesErrorBox');
+      if (errEl) {
+        errEl.textContent = v.errorText;
+        errEl.classList.toggle('hidden', !v.errorText);
+      }
+      const clearBtn = $('ytCookiesClearBtn');
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !v.configured);
+      }
+    };
+
+    const submitYouTubeCookiesText = async (rawText, triggerBtn = null, idleLabel = '保存 Cookies') => {
+      const cookiesText = String(rawText || '').trim();
+      if (!cookiesText) {
+        showToast('请先粘贴或选择 cookies.txt 内容', 'info');
+        return;
+      }
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = '保存中…';
+      }
+      try {
+        const saved = await api.saveYouTubeCookies(cookiesText);
+        const ta = $('ytCookiesTextarea');
+        if (ta) ta.value = '';
+        const testResEl = $('ytCookiesTestResult');
+        if (testResEl) {
+          testResEl.textContent = '';
+          testResEl.className = 'yt-cookies-test-result hidden';
+        }
+        syncYtCookiesUI(saved);
+        showToast('YouTube Cookies 已安全保存', 'success');
+      } catch (err) {
+        showToast(`保存 Cookies 失败: ${err.message}`, 'error');
+      } finally {
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = idleLabel;
+        }
+      }
+    };
+
+    $('ytCookiesSaveBtn')?.addEventListener('click', () => {
+      submitYouTubeCookiesText($('ytCookiesTextarea')?.value || '', $('ytCookiesSaveBtn'), '保存 Cookies');
+    });
+
+    $('ytCookiesUploadBtn')?.addEventListener('click', () => {
+      $('ytCookiesFileInput')?.click();
+    });
+
+    $('ytCookiesFileInput')?.addEventListener('change', async (e) => {
+      const file = e.target?.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      if (file.size > 2 * 1024 * 1024) {
+        showToast('cookies.txt 文件超过 2MB 限制', 'error');
+        return;
+      }
+      try {
+        const text = await file.text();
+        const ta = $('ytCookiesTextarea');
+        if (ta) ta.value = text;
+        await submitYouTubeCookiesText(text, $('ytCookiesUploadBtn'), '上传 .txt 文件');
+      } catch (err) {
+        showToast(`读取文件失败: ${err.message}`, 'error');
+      }
+    });
+
+    $('ytCookiesTestBtn')?.addEventListener('click', async () => {
+      const btn = $('ytCookiesTestBtn');
+      const resEl = $('ytCookiesTestResult');
+      if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+      if (resEl) {
+        resEl.className = 'yt-cookies-test-result';
+        resEl.textContent = '正在通过 YouTube Music 探测可用性…';
+      }
+      try {
+        const res = await api.testYouTubeCookies();
+        const modeTag = res?.usedCookies ? '已使用 Cookies' : '免 Cookies（直连/代理）';
+        if (res?.ok) {
+          const detail = res.detail ? `：${res.detail}` : '';
+          if (resEl) {
+            resEl.className = 'yt-cookies-test-result is-ok';
+            resEl.textContent = `测试通过（${modeTag}）${detail}`;
+          }
+          showToast(`YouTube 可用性测试通过（${modeTag}）`, 'success');
+        } else {
+          const reason = res?.error || res?.detail || '探测失败';
+          if (resEl) {
+            resEl.className = 'yt-cookies-test-result is-fail';
+            resEl.textContent = `测试失败（${modeTag}）：${reason}`;
+          }
+          showToast(`YouTube 测试失败：${reason}`, 'error');
+        }
+        const latest = await api.youtubeCookiesSettings().catch(() => null);
+        if (latest) syncYtCookiesUI(latest);
+      } catch (err) {
+        if (resEl) {
+          resEl.className = 'yt-cookies-test-result is-fail';
+          resEl.textContent = `测试请求失败：${err.message}`;
+        }
+        showToast(`测试失败: ${err.message}`, 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '测试可用性'; }
+      }
+    });
+
+    $('ytCookiesClearBtn')?.addEventListener('click', () => {
+      openConfirmModal({
+        title: '清除 YouTube Cookies',
+        message: '确认删除已保存的 YouTube Cookies 文件？删除后将恢复免 Cookies 访问模式。',
+        confirmText: '确认清除',
+        danger: true,
+        onConfirm: async () => {
+          const cleared = await api.deleteYouTubeCookies();
+          const ta = $('ytCookiesTextarea');
+          if (ta) ta.value = '';
+          const resEl = $('ytCookiesTestResult');
+          if (resEl) {
+            resEl.textContent = '';
+            resEl.className = 'yt-cookies-test-result hidden';
+          }
+          syncYtCookiesUI(cleared || { configured: false, status: 'unconfigured' });
+          showToast('已清除 YouTube Cookies', 'success');
+        },
+      });
     });
   }
 
@@ -7952,7 +8166,26 @@ async function openDuplicatesModal() {
 
 function openEditTrackModal(track) {
   if (!track || !track.id) return;
-  openModal(`
+  let pendingCoverFile = null;
+  let previewObjectUrl = null;
+  let coverUploading = false;
+
+  const revokePreviewUrl = () => {
+    if (previewObjectUrl) {
+      try { URL.revokeObjectURL(previewObjectUrl); } catch {}
+      previewObjectUrl = null;
+    }
+  };
+  const formatCoverSize = (bytes) => {
+    const b = Number(bytes) || 0;
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  };
+  const currentCoverSrc = `${api.coverUrl(track.id)}?t=${Date.now()}`;
+
+  openModal(
+    `
     <h3 style="margin:0 0 6px">编辑曲目信息</h3>
     <p class="panel-desc" style="margin:0 0 14px">修改的元数据与自定义封面会作为覆盖记录保存在数据库中，重新扫描曲库时不会被覆盖。</p>
     <form id="editTrackForm">
@@ -7991,11 +8224,22 @@ function openEditTrackModal(track) {
         </div>
       </div>
       <div class="field" style="margin-bottom:12px">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
-          <label style="margin:0">替换封面图片（可选，JPEG / PNG / WebP，最大 8MB）</label>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <label style="margin:0">替换封面图片（JPEG / PNG / WebP，最大 8MB）</label>
           <button type="button" class="btn btn-secondary btn-sm" id="editTrackCoverPickerBtn">在线搜封面</button>
         </div>
-        <input type="file" id="editTrackCoverFile" accept="image/jpeg,image/png,image/webp" />
+        <div class="edit-cover-uploader">
+          <img id="editTrackCoverPreviewImg" class="edit-cover-preview-thumb" src="${escapeHtml(currentCoverSrc)}" alt="封面预览" />
+          <div class="edit-cover-preview-body">
+            <div id="editTrackCoverMeta" class="edit-cover-meta">当前封面 · 可选择本地图片即时预览并上传</div>
+            <div class="edit-cover-controls">
+              <button type="button" class="btn btn-secondary btn-sm" id="editTrackCoverPickBtn">选择本地图片</button>
+              <button type="button" class="btn btn-primary btn-sm hidden" id="editTrackCoverUploadBtn">立即上传封面</button>
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="editTrackCoverClearBtn">取消</button>
+            </div>
+          </div>
+          <input type="file" id="editTrackCoverFile" accept="image/jpeg,image/png,image/webp" hidden />
+        </div>
       </div>
       <div class="modal-actions" style="flex-wrap:wrap">
         <button type="button" class="btn btn-secondary" id="editTrackEnrichBtn" style="margin-right:auto">在线匹配元数据</button>
@@ -8003,9 +8247,96 @@ function openEditTrackModal(track) {
         <button type="submit" class="btn btn-primary" id="editTrackSaveBtn">保存修改</button>
       </div>
     </form>
-  `);
+  `,
+    { onClose: revokePreviewUrl }
+  );
+
+  const coverFileInput = $('editTrackCoverFile');
+  const coverPreviewImg = $('editTrackCoverPreviewImg');
+  const coverMetaEl = $('editTrackCoverMeta');
+  const coverPickBtn = $('editTrackCoverPickBtn');
+  const coverUploadBtn = $('editTrackCoverUploadBtn');
+  const coverClearBtn = $('editTrackCoverClearBtn');
+
+  const resetPendingCover = (newCoverUrl = null) => {
+    pendingCoverFile = null;
+    revokePreviewUrl();
+    if (coverFileInput) coverFileInput.value = '';
+    if (coverPreviewImg) {
+      delete coverPreviewImg.dataset.fallbackApplied;
+      coverPreviewImg.src = newCoverUrl || `${api.coverUrl(track.id)}?t=${Date.now()}`;
+    }
+    if (coverMetaEl) {
+      coverMetaEl.textContent = newCoverUrl
+        ? '封面已更新 · 可继续编辑信息或直接关闭'
+        : '当前封面 · 可选择本地图片即时预览并上传';
+    }
+    coverUploadBtn?.classList.add('hidden');
+    coverClearBtn?.classList.add('hidden');
+  };
+
+  coverPickBtn?.addEventListener('click', () => {
+    if (coverUploading) return;
+    coverFileInput?.click();
+  });
+
+  coverFileInput?.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0] || null;
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      showToast('封面图片超过 8MB 限制，请压缩后重试', 'error');
+      resetPendingCover();
+      return;
+    }
+    revokePreviewUrl();
+    pendingCoverFile = file;
+    previewObjectUrl = URL.createObjectURL(file);
+    if (coverPreviewImg) {
+      delete coverPreviewImg.dataset.fallbackApplied;
+      coverPreviewImg.src = previewObjectUrl;
+    }
+    if (coverMetaEl) {
+      coverMetaEl.textContent = `待上传：${file.name || '本地图片'}（${formatCoverSize(file.size)}）`;
+    }
+    coverUploadBtn?.classList.remove('hidden');
+    coverClearBtn?.classList.remove('hidden');
+  });
+
+  coverClearBtn?.addEventListener('click', () => {
+    if (coverUploading) return;
+    resetPendingCover();
+  });
+
+  coverUploadBtn?.addEventListener('click', async () => {
+    if (!pendingCoverFile || coverUploading) return;
+    coverUploading = true;
+    if (coverUploadBtn) {
+      coverUploadBtn.disabled = true;
+      coverUploadBtn.textContent = '上传中…';
+    }
+    if (coverPickBtn) coverPickBtn.disabled = true;
+    if (coverClearBtn) coverClearBtn.disabled = true;
+    try {
+      const res = await api.uploadTrackCover(track.id, pendingCoverFile);
+      refreshTrackCoverInUI(track.id, res);
+      resetPendingCover(`${api.coverUrl(track.id)}?t=${Date.now()}`);
+      showToast('封面已更新', 'success');
+    } catch (err) {
+      showToast(`上传封面失败: ${err.message}`, 'error');
+    } finally {
+      coverUploading = false;
+      if (coverUploadBtn) {
+        coverUploadBtn.disabled = false;
+        coverUploadBtn.textContent = '立即上传封面';
+      }
+      if (coverPickBtn) coverPickBtn.disabled = false;
+      if (coverClearBtn) coverClearBtn.disabled = false;
+    }
+  });
+
   $('modalCancelBtn')?.addEventListener('click', closeModal);
   $('editTrackCoverPickerBtn')?.addEventListener('click', () => {
+    revokePreviewUrl();
     openCoverPickerModal(track, {
       openModal,
       closeModal,
@@ -8061,9 +8392,10 @@ function openEditTrackModal(track) {
       if (Number.isFinite(dn) && dn > 0) patch.discNumber = Math.round(dn);
 
       await api.updateTrack(track.id, patch);
-      const coverFile = $('editTrackCoverFile')?.files?.[0];
+      const coverFile = pendingCoverFile || coverFileInput?.files?.[0];
       if (coverFile) {
-        await api.uploadTrackCover(track.id, coverFile);
+        const res = await api.uploadTrackCover(track.id, coverFile);
+        refreshTrackCoverInUI(track.id, res);
       }
       state.searchCache = null;
       closeModal();
@@ -8692,10 +9024,24 @@ function bindTrackRows(tracks, opts = {}, rootEl = els.viewContainer) {
   highlightPlayingRows();
 }
 
-function openModal(html) {
+let activeModalCleanup = null;
+
+function runActiveModalCleanup() {
+  const fn = activeModalCleanup;
+  activeModalCleanup = null;
+  if (typeof fn === 'function') {
+    try { fn(); } catch {}
+  }
+}
+
+function openModal(html, opts = {}) {
+  runActiveModalCleanup();
   if (els.modalBackdrop.classList.contains('hidden')) captureFocus();
   els.modalCard.innerHTML = html;
   els.modalBackdrop.classList.remove('hidden');
+  if (typeof opts?.onClose === 'function') {
+    activeModalCleanup = opts.onClose;
+  }
   const focusable = els.modalCard.querySelector('input:not([type="hidden"]), button, select, textarea');
   focusable?.focus({ preventScroll: true });
 }
@@ -8707,11 +9053,523 @@ function markWelcomeGuideSeen() {
 }
 
 function closeModal() {
+  runActiveModalCleanup();
   if (els.modalCard?.querySelector('.welcome-guide')) {
     markWelcomeGuideSeen();
   }
   els.modalBackdrop.classList.add('hidden');
   restoreFocus();
+}
+
+function pickRecorderMimeType() {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return { mimeType: '', ext: 'webm' };
+  }
+  const candidates = [
+    { mimeType: 'audio/webm;codecs=opus', ext: 'webm' },
+    { mimeType: 'audio/webm', ext: 'webm' },
+    { mimeType: 'audio/mp4', ext: 'm4a' },
+    { mimeType: 'audio/ogg;codecs=opus', ext: 'ogg' },
+    { mimeType: 'audio/ogg', ext: 'ogg' },
+  ];
+  for (const c of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(c.mimeType)) return c;
+    } catch {}
+  }
+  return { mimeType: '', ext: 'webm' };
+}
+
+function openIdentifyModal() {
+  const MAX_SEC = 10;
+  let isClosed = false;
+  let isRecording = false;
+  let isIdentifying = false;
+  let shouldSubmitOnStop = false;
+  let mediaStream = null;
+  let mediaRecorder = null;
+  let audioCtx = null;
+  let analyser = null;
+  let meterRaf = null;
+  let countdownTimer = null;
+  let autoStopTimer = null;
+  let chunks = [];
+  let chosenFormat = { mimeType: '', ext: 'webm' };
+
+  const stopMediaResources = () => {
+    if (countdownTimer) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+    if (autoStopTimer) {
+      clearTimeout(autoStopTimer);
+      autoStopTimer = null;
+    }
+    if (meterRaf) {
+      cancelAnimationFrame(meterRaf);
+      meterRaf = null;
+    }
+    if (mediaRecorder) {
+      const rec = mediaRecorder;
+      mediaRecorder = null;
+      try {
+        if (rec.state && rec.state !== 'inactive') rec.stop();
+      } catch {}
+    }
+    if (mediaStream) {
+      const stream = mediaStream;
+      mediaStream = null;
+      try {
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+      } catch {}
+    }
+    if (audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      analyser = null;
+      try {
+        if (ctx.state !== 'closed') ctx.close().catch(() => {});
+      } catch {}
+    }
+    isRecording = false;
+  };
+
+  openModal(
+    `
+    <div class="identify-modal">
+      <div class="cover-picker-head">
+        <div>
+          <h3 class="cover-picker-title">听歌识曲</h3>
+          <div class="cover-picker-sub">通过麦克风聆听 10 秒片段，或上传本地音视频文件识别</div>
+        </div>
+        <button type="button" class="icon-btn" id="identifyCloseBtn" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="identify-stage" id="identifyStage">
+        <div class="identify-orb-wrap" id="identifyOrbWrap">
+          <div class="identify-pulse-ring ring-1" aria-hidden="true"></div>
+          <div class="identify-pulse-ring ring-2" aria-hidden="true"></div>
+          <div class="identify-orb" id="identifyOrb" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="30" height="30"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
+          </div>
+        </div>
+
+        <div class="identify-meter" id="identifyMeter" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+        </div>
+
+        <div class="identify-status-text" id="identifyStatusText">正在请求麦克风权限…</div>
+        <div class="identify-countdown" id="identifyCountdown"></div>
+
+        <div class="identify-progress-track hidden" id="identifyProgressTrack">
+          <div class="identify-progress-fill" id="identifyProgressFill" style="width:0%"></div>
+        </div>
+
+        <div class="identify-primary-actions">
+          <button type="button" class="btn btn-primary hidden" id="identifyStopBtn">停止并识别</button>
+          <button type="button" class="btn btn-primary hidden" id="identifyRetryMicBtn">重新聆听</button>
+          <button type="button" class="btn btn-secondary" id="identifyUploadBtn">上传音视频文件识别</button>
+        </div>
+        <input type="file" id="identifyModalFileInput" accept="audio/*,video/*" hidden />
+      </div>
+
+      <div class="identify-hint hidden" id="identifyHintBox" role="status"></div>
+      <div class="identify-result hidden" id="identifyResultArea"></div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="identifyCancelBtn">关闭</button>
+      </div>
+    </div>
+  `,
+    {
+      onClose: () => {
+        isClosed = true;
+        shouldSubmitOnStop = false;
+        stopMediaResources();
+      },
+    }
+  );
+
+  const stageEl = $('identifyStage');
+  const orbWrapEl = $('identifyOrbWrap');
+  const meterEl = $('identifyMeter');
+  const statusEl = $('identifyStatusText');
+  const countdownEl = $('identifyCountdown');
+  const progressTrackEl = $('identifyProgressTrack');
+  const progressFillEl = $('identifyProgressFill');
+  const stopBtn = $('identifyStopBtn');
+  const retryMicBtn = $('identifyRetryMicBtn');
+  const uploadBtn = $('identifyUploadBtn');
+  const fileInput = $('identifyModalFileInput');
+  const hintBox = $('identifyHintBox');
+  const resultArea = $('identifyResultArea');
+
+  const setMeterLevel = (level) => {
+    const clamped = Math.max(0, Math.min(1, Number(level) || 0));
+    orbWrapEl?.style.setProperty('--mic-level', clamped.toFixed(3));
+    if (meterEl) {
+      const bars = meterEl.querySelectorAll('span');
+      const weights = [0.45, 0.72, 0.92, 1, 0.92, 0.72, 0.45];
+      bars.forEach((bar, i) => {
+        const h = Math.round(6 + clamped * 26 * (weights[i] || 0.7));
+        bar.style.height = `${h}px`;
+      });
+    }
+  };
+
+  const setUploadHighlighted = (highlighted) => {
+    if (!uploadBtn) return;
+    uploadBtn.classList.toggle('btn-primary', highlighted);
+    uploadBtn.classList.toggle('btn-secondary', !highlighted);
+    uploadBtn.classList.toggle('is-highlighted', highlighted);
+  };
+
+  const setUIState = (mode, statusText = '', hintText = '') => {
+    if (isClosed) return;
+    stageEl?.classList.toggle('is-listening', mode === 'listening');
+    stageEl?.classList.toggle('is-identifying', mode === 'identifying');
+    if (statusEl && statusText) statusEl.textContent = statusText;
+    if (hintBox) {
+      hintBox.textContent = hintText || '';
+      hintBox.classList.toggle('hidden', !hintText);
+    }
+    if (stopBtn) stopBtn.classList.toggle('hidden', mode !== 'listening');
+    if (retryMicBtn) retryMicBtn.classList.toggle('hidden', mode === 'listening' || mode === 'identifying');
+    if (progressTrackEl) progressTrackEl.classList.toggle('hidden', mode !== 'listening');
+    if (mode !== 'listening') {
+      if (countdownEl) countdownEl.textContent = '';
+      setMeterLevel(0);
+    }
+    if (uploadBtn) uploadBtn.disabled = mode === 'identifying';
+  };
+
+  const playMatchedTrack = async (trackId) => {
+    if (!trackId) return;
+    try {
+      const tr = await api.track(trackId);
+      const trackObj = tr?.track || tr;
+      if (trackObj && trackObj.id) {
+        closeModal();
+        player.playQueue([trackObj], 0);
+        showToast(`开始播放：${trackObj.title || '匹配曲目'}`, 'success');
+      } else {
+        showToast('未能加载曲库中的该曲目', 'error');
+      }
+    } catch (err) {
+      showToast(`播放失败: ${err.message}`, 'error');
+    }
+  };
+
+  const openOnlineSearchForQuery = (query) => {
+    const q = String(query || '').trim();
+    if (!q) return;
+    state.search = q;
+    saveSearchHistory(q);
+    state.searchTab = 'online';
+    state.searchCache = null;
+    closeModal();
+    navigate('search', { q }, { keepTab: true });
+  };
+
+  const renderIdentifyResult = (res) => {
+    if (isClosed || !resultArea) return;
+    const matches = Array.isArray(res?.matches) ? res.matches.filter((m) => m && m.trackId) : [];
+    const suggestion = res?.suggestion && (res.suggestion.title || res.suggestion.artist) ? res.suggestion : null;
+    const libraryHits = Array.isArray(res?.library) ? res.library.filter((t) => t && t.id) : [];
+    const parts = [];
+
+    if (matches.length) {
+      parts.push(`
+        <div class="identify-result-section">
+          <div class="identify-result-heading">曲库中匹配到以下录音</div>
+          ${matches
+            .slice(0, 4)
+            .map((m) => {
+              const pct = Number.isFinite(Number(m.score)) ? ` · 相似度 ${Math.round(Number(m.score) * 100)}%` : '';
+              return `
+                <div class="identify-match-card">
+                  <img class="identify-match-cover" src="${escapeHtml(api.coverUrl(m.trackId))}" alt="" />
+                  <div class="identify-match-meta">
+                    <div class="identify-match-title">${escapeHtml(m.title || '未知曲目')}</div>
+                    <div class="identify-match-sub">${escapeHtml(m.artist || '未知艺人')}${escapeHtml(pct)}</div>
+                  </div>
+                  <button type="button" class="btn btn-primary btn-sm" data-identify-play="${escapeHtml(m.trackId)}">立即播放</button>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `);
+    }
+
+    if (suggestion) {
+      const displayTitle = String(suggestion.title || '').trim() || '未知曲目';
+      const displayArtist = String(suggestion.artist || '').trim();
+      const extraMeta = [displayArtist, suggestion.album, suggestion.year ? String(suggestion.year) : ''].filter(Boolean).join(' · ');
+      const searchQuery = [displayTitle, displayArtist].filter(Boolean).join(' ');
+      parts.push(`
+        <div class="identify-result-section">
+          <div class="identify-result-heading">在线识别结果</div>
+          <div class="identify-match-card is-suggestion">
+            <div class="identify-match-meta">
+              <div class="identify-match-title">${escapeHtml(displayTitle)}</div>
+              ${extraMeta ? `<div class="identify-match-sub">${escapeHtml(extraMeta)}</div>` : ''}
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-identify-search="${escapeHtml(searchQuery)}">去在线搜索</button>
+          </div>
+        </div>
+      `);
+    }
+
+    if (!matches.length && libraryHits.length) {
+      parts.push(`
+        <div class="identify-result-section">
+          <div class="identify-result-heading">曲库中的相关曲目</div>
+          ${libraryHits
+            .slice(0, 3)
+            .map(
+              (tr) => `
+              <div class="identify-match-card">
+                <img class="identify-match-cover" src="${escapeHtml(api.coverUrl(tr.id))}" alt="" />
+                <div class="identify-match-meta">
+                  <div class="identify-match-title">${escapeHtml(tr.title || '未知曲目')}</div>
+                  <div class="identify-match-sub">${escapeHtml(tr.artist || '未知艺人')}${tr.album ? ` · ${escapeHtml(tr.album)}` : ''}</div>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" data-identify-play="${escapeHtml(tr.id)}">立即播放</button>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      `);
+    }
+
+    if (!parts.length) {
+      parts.push(`<div class="identify-empty-msg">${escapeHtml(res?.message || '未识别到匹配歌曲，请靠近音源重试或上传更清晰的片段。')}</div>`);
+    } else if (res?.message) {
+      parts.unshift(`<div class="identify-summary-note">${escapeHtml(res.message)}</div>`);
+    }
+
+    resultArea.innerHTML = parts.join('');
+    resultArea.classList.remove('hidden');
+
+    resultArea.querySelectorAll('[data-identify-play]').forEach((btn) => {
+      btn.addEventListener('click', () => playMatchedTrack(btn.dataset.identifyPlay));
+    });
+    resultArea.querySelectorAll('[data-identify-search]').forEach((btn) => {
+      btn.addEventListener('click', () => openOnlineSearchForQuery(btn.dataset.identifySearch));
+    });
+  };
+
+  const submitForIdentify = async (blobOrFile, filename = '') => {
+    if (isClosed || isIdentifying) return;
+    isIdentifying = true;
+    setUploadHighlighted(false);
+    setUIState('identifying', filename ? `正在识别「${filename}」…` : '正在识别音频指纹…');
+    if (resultArea) {
+      resultArea.innerHTML = '';
+      resultArea.classList.add('hidden');
+    }
+    try {
+      const res = await api.identifyClip(blobOrFile, filename);
+      if (isClosed) return;
+      isIdentifying = false;
+      const hasMatch = (Array.isArray(res?.matches) && res.matches.length > 0) || Boolean(res?.suggestion?.title);
+      setUIState('idle', hasMatch ? '识别完成' : '未匹配到歌曲');
+      renderIdentifyResult(res);
+    } catch (err) {
+      if (isClosed) return;
+      isIdentifying = false;
+      setUIState('error', '识别未能完成');
+      if (resultArea) {
+        resultArea.innerHTML = `<div class="extract-error-box">${escapeHtml(err?.message || '识别失败，请稍后重试')}</div>`;
+        resultArea.classList.remove('hidden');
+      }
+      showToast(err?.message || '识别失败', 'error');
+    }
+  };
+
+  const finishRecordingAndSubmit = () => {
+    if (!isRecording) return;
+    shouldSubmitOnStop = true;
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    if (autoStopTimer) { clearTimeout(autoStopTimer); autoStopTimer = null; }
+    if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
+    const rec = mediaRecorder;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        stopMediaResources();
+      }
+    } else {
+      stopMediaResources();
+    }
+  };
+
+  const startMicListening = async () => {
+    if (isClosed || isIdentifying) return;
+    stopMediaResources();
+    chunks = [];
+    shouldSubmitOnStop = false;
+    setUploadHighlighted(false);
+    if (resultArea) {
+      resultArea.innerHTML = '';
+      resultArea.classList.add('hidden');
+    }
+
+    const isSecure = typeof window !== 'undefined' && (window.isSecureContext || location.hostname === 'localhost' || location.hostname === '127.0.0.1');
+    if (!isSecure || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setUIState(
+        'fallback',
+        '当前环境不支持直接麦克风录音',
+        '浏览器仅在 HTTPS 或本机环境下允许访问麦克风。你可以直接上传音视频片段进行识别。'
+      );
+      setUploadHighlighted(true);
+      return;
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      setUIState(
+        'fallback',
+        '当前浏览器不支持直接录音',
+        '未检测到 MediaRecorder 接口，请直接点击下方按钮上传音视频文件识别。'
+      );
+      setUploadHighlighted(true);
+      return;
+    }
+
+    setUIState('idle', '正在请求麦克风权限…');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isClosed) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        return;
+      }
+      mediaStream = stream;
+      chosenFormat = pickRecorderMimeType();
+      const recorderOpts = chosenFormat.mimeType ? { mimeType: chosenFormat.mimeType } : undefined;
+      const recorder = recorderOpts ? new MediaRecorder(stream, recorderOpts) : new MediaRecorder(stream);
+      mediaRecorder = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      recorder.onerror = () => {
+        shouldSubmitOnStop = false;
+        stopMediaResources();
+        if (!isClosed) {
+          setUIState('fallback', '录音中断', '麦克风采集出错，请重试或直接上传音视频文件识别。');
+          setUploadHighlighted(true);
+        }
+      };
+
+      recorder.onstop = () => {
+        const doSubmit = shouldSubmitOnStop && !isClosed;
+        const recordedChunks = chunks.slice();
+        const recMime = recorder.mimeType || chosenFormat.mimeType || 'audio/webm';
+        shouldSubmitOnStop = false;
+        stopMediaResources();
+        if (!doSubmit) return;
+        if (!recordedChunks.length) {
+          setUIState('fallback', '未采集到有效音频', '请确认麦克风未静音后重试，或上传音视频文件识别。');
+          return;
+        }
+        const ext = recMime.includes('mp4') || recMime.includes('aac')
+          ? 'm4a'
+          : recMime.includes('ogg')
+            ? 'ogg'
+            : chosenFormat.ext || 'webm';
+        const blob = new Blob(recordedChunks, { type: recMime });
+        submitForIdentify(blob, `recording.${ext}`);
+      };
+
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          audioCtx = new AudioCtx();
+          const source = audioCtx.createMediaStreamSource(stream);
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          const dataArr = new Uint8Array(analyser.fftSize);
+          const tickMeter = () => {
+            if (!isRecording || !analyser || isClosed) return;
+            analyser.getByteTimeDomainData(dataArr);
+            let sum = 0;
+            for (let i = 0; i < dataArr.length; i++) {
+              const norm = (dataArr[i] - 128) / 128;
+              sum += norm * norm;
+            }
+            const rms = Math.sqrt(sum / dataArr.length);
+            setMeterLevel(Math.min(1, rms * 3.8));
+            meterRaf = requestAnimationFrame(tickMeter);
+          };
+          meterRaf = requestAnimationFrame(tickMeter);
+        }
+      } catch {
+        // AudioContext meter is purely visual; keep recording even if blocked.
+      }
+
+      isRecording = true;
+      recorder.start(250);
+      const startedAt = Date.now();
+      setUIState('listening', '正在聆听周围音乐…');
+      if (countdownEl) countdownEl.textContent = `剩余 ${MAX_SEC} 秒`;
+      if (progressFillEl) progressFillEl.style.width = '0%';
+
+      countdownTimer = setInterval(() => {
+        if (!isRecording || isClosed) return;
+        const elapsedMs = Date.now() - startedAt;
+        const remainSec = Math.max(0, Math.ceil((MAX_SEC * 1000 - elapsedMs) / 1000));
+        const pct = Math.min(100, (elapsedMs / (MAX_SEC * 1000)) * 100);
+        if (countdownEl) countdownEl.textContent = remainSec > 0 ? `剩余 ${remainSec} 秒` : '即将开始识别…';
+        if (progressFillEl) progressFillEl.style.width = `${pct.toFixed(1)}%`;
+      }, 150);
+
+      autoStopTimer = setTimeout(() => {
+        finishRecordingAndSubmit();
+      }, MAX_SEC * 1000);
+    } catch (err) {
+      stopMediaResources();
+      if (isClosed) return;
+      const errName = String(err?.name || '');
+      let hint = '无法启动麦克风录音，你可以直接上传音视频文件进行识别。';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        hint = '未获得麦克风权限，请在浏览器地址栏允许访问，或直接上传音视频文件识别。';
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        hint = '未检测到可用的麦克风设备，请直接上传音视频文件进行识别。';
+      } else if (errName === 'NotReadableError') {
+        hint = '麦克风正被其他应用占用，请稍后重试或上传音视频文件识别。';
+      }
+      setUIState('fallback', '无法开启麦克风', hint);
+      setUploadHighlighted(true);
+    }
+  };
+
+  $('identifyCloseBtn')?.addEventListener('click', closeModal);
+  $('identifyCancelBtn')?.addEventListener('click', closeModal);
+  stopBtn?.addEventListener('click', finishRecordingAndSubmit);
+  retryMicBtn?.addEventListener('click', startMicListening);
+  uploadBtn?.addEventListener('click', () => {
+    if (isIdentifying) return;
+    if (isRecording) {
+      shouldSubmitOnStop = false;
+      stopMediaResources();
+      setUIState('idle', '请选择要识别的音视频文件');
+    }
+    fileInput?.click();
+  });
+  fileInput?.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    submitForIdentify(file, file.name);
+  });
+
+  startMicListening();
 }
 
 function formatExtractSourceBadge(info = {}) {
@@ -9529,41 +10387,8 @@ function bindEvents() {
   };
   bindSearchInput(els.globalSearch);
   bindSearchInput(els.mobileSearchInput);
-  $('identifyClipBtn')?.addEventListener('click', () => $('identifyClipFile')?.click());
-  $('identifyClipFile')?.addEventListener('change', async (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = '';
-    if (!file) return;
-    const box = $('identifyClipResult');
-    if (box) {
-      box.classList.remove('hidden');
-      box.textContent = `正在识别「${file.name}」…`;
-    }
-    try {
-      const res = await api.identifyClip(file);
-      const match = Array.isArray(res?.matches) && res.matches[0];
-      const suggestion = res?.suggestion;
-      const text = res?.message || (suggestion ? `识别为 ${suggestion.artist || ''} - ${suggestion.title || ''}` : '没有识别结果');
-      if (box) {
-        box.textContent = text;
-        if (match?.trackId) {
-          const play = document.createElement('button');
-          play.type = 'button';
-          play.className = 'meta-link';
-          play.textContent = ' 播放曲库里的这首';
-          play.addEventListener('click', async () => {
-            const tr = await api.track(match.trackId);
-            if (tr) player.playQueue([tr.track || tr], 0);
-          });
-          box.appendChild(play);
-        }
-      }
-      showToast(text, match ? 'success' : 'info');
-    } catch (err) {
-      if (box) box.textContent = err.message;
-      showToast(err.message, 'error');
-    }
-  });
+  $('identifyClipBtn')?.addEventListener('click', openIdentifyModal);
+  $('mobileIdentifyClipBtn')?.addEventListener('click', openIdentifyModal);
 
   els.sidebarImportPlBtn?.addEventListener('click', openImportPlaylistModal);
   els.newPlaylistBtn?.addEventListener('click', openNewPlaylistModal);

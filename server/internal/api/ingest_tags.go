@@ -269,7 +269,7 @@ func withEmbeddedStreamArgs(base []string, opt copyTagOpts) []string {
 	args := []string{"-y", "-i", input}
 	if opt.CoverPath != "" {
 		args = append(args, "-i", opt.CoverPath, "-map", "0:a:0", "-map", "1:0", "-disposition:v:0", "attached_pic")
-		codec = promoteAudioCopyToStreamCopy(codec)
+		codec = attachCoverStreamCodecArgs(codec)
 	} else {
 		args = append(args, "-vn")
 	}
@@ -279,12 +279,24 @@ func withEmbeddedStreamArgs(base []string, opt copyTagOpts) []string {
 	return args
 }
 
-func promoteAudioCopyToStreamCopy(codec []string) []string {
+func attachCoverStreamCodecArgs(codec []string) []string {
 	out := append([]string{}, codec...)
+	hasStreamCopy := false
+	hasVideoCodec := false
 	for i := 0; i < len(out)-1; i++ {
 		if out[i] == "-c:a" && out[i+1] == "copy" {
 			out[i] = "-c"
+			hasStreamCopy = true
+		} else if out[i] == "-c" && out[i+1] == "copy" {
+			hasStreamCopy = true
+		} else if out[i] == "-c:v" || out[i] == "-vcodec" {
+			hasVideoCodec = true
 		}
+	}
+	// When re-encoding audio (e.g. -c:a aac or -c:a flac), keep the audio encoder
+	// intact and explicitly copy the attached_pic cover image stream.
+	if !hasStreamCopy && !hasVideoCodec {
+		out = append(out, "-c:v", "copy")
 	}
 	return out
 }

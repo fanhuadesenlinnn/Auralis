@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,11 @@ func isOverseasCoverHost(host string) bool {
 		"scdn.co",
 		"spotify.com",
 		"spotifycdn.com",
+		"googleusercontent.com",
+		"ytimg.com",
+		"coverartarchive.org",
+		"archive.org",
+		"musicbrainz.org",
 	} {
 		if h == suffix || strings.HasSuffix(h, "."+suffix) {
 			return true
@@ -210,10 +216,23 @@ func (s *Server) handleTrackCoverCandidates(w http.ResponseWriter, r *http.Reque
 		artist = strings.TrimSpace(tr.Artist)
 	}
 
+	query := title
+	if artist != "" && !strings.EqualFold(artist, "unknown artist") {
+		if query != "" {
+			query = query + " " + artist
+		} else {
+			query = artist
+		}
+	}
+	extCfg := s.getExtSourcesConfig()
+
 	var (
 		wg            sync.WaitGroup
 		itunesMatches []metadata.Match
 		lxResults     []lxsource.SearchResult
+		ytmHits       []extAudioHit
+		mbCoverURL    string
+		mbAlbum       string
 	)
 
 	wg.Add(1)
@@ -226,30 +245,45 @@ func (s *Server) handleTrackCoverCandidates(w http.ResponseWriter, r *http.Reque
 		}
 	}()
 
-	if s.LX != nil && s.LX.Snapshot().Enabled {
-		query := title
-		if artist != "" && !strings.EqualFold(artist, "unknown artist") {
-			if query != "" {
-				query = query + " " + artist
-			} else {
-				query = artist
+	if s.LX != nil && s.LX.Snapshot().Enabled && query != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			defer cancel()
+			res := s.LX.Search(ctx, query, "all", 1, 12)
+			lxResults = res.Results
+		}()
+	}
+
+	if extCfg.YTMEnabled && query != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+			defer cancel()
+			if hits, err := searchYouTubeMusic(ctx, s.overseasHTTPClient(6*time.Second), query, 8); err == nil {
+				ytmHits = hits
 			}
-		}
-		if query != "" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-				defer cancel()
-				res := s.LX.Search(ctx, query, "all", 1, 12)
-				lxResults = res.Results
-			}()
-		}
+		}()
+	}
+
+	if extCfg.MusicBrainzEnabled && title != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+			defer cancel()
+			if u, alb, ok := lookupMusicBrainzCover(ctx, s.overseasHTTPClient(6*time.Second), title, artist, tr.Album); ok {
+				mbCoverURL = u
+				mbAlbum = alb
+			}
+		}()
 	}
 
 	wg.Wait()
 
-	candidates := make([]coverCandidate, 0, len(itunesMatches)+len(lxResults))
+	candidates := make([]coverCandidate, 0, len(itunesMatches)+len(lxResults)+len(ytmHits)+1)
 	seen := make(map[string]struct{})
 
 	for _, m := range itunesMatches {
@@ -304,9 +338,126 @@ func (s *Server) handleTrackCoverCandidates(w http.ResponseWriter, r *http.Reque
 		})
 	}
 
+	for _, hit := range ytmHits {
+		u := upgradeYTMCoverURL(hit.Cover)
+		if u == "" {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		label := strings.TrimSpace(hit.SourceName)
+		if label == "" {
+			label = "YouTube Music"
+		}
+		candidates = append(candidates, coverCandidate{
+			URL:         u,
+			Source:      "ytm",
+			SourceLabel: label,
+			Title:       hit.Title,
+			Artist:      hit.Artist,
+			Album:       hit.Album,
+		})
+	}
+
+	if u := strings.TrimSpace(mbCoverURL); u != "" {
+		if _, dup := seen[u]; !dup {
+			seen[u] = struct{}{}
+			alb := strings.TrimSpace(mbAlbum)
+			if alb == "" {
+				alb = tr.Album
+			}
+			candidates = append(candidates, coverCandidate{
+				URL:         u,
+				Source:      "musicbrainz",
+				SourceLabel: "MusicBrainz",
+				Title:       title,
+				Artist:      artist,
+				Album:       alb,
+			})
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"candidates": candidates,
 	})
+}
+
+func coverContentTypeForExt(ext string) string {
+	switch ext {
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	default:
+		return "image/jpeg"
+	}
+}
+
+// GET /api/cover/proxy?url=... (authenticated)
+// Proxies external cover preview thumbnails through the server (and its outbound proxy
+// for overseas hosts) with strict SSRF protection, size cap, and image magic-byte validation.
+func (s *Server) handleCoverProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if err := validateExternalCoverURL(rawURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cover url"})
+		return
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Auralis cover proxy)")
+
+	client := s.coverHTTPClient(rawURL, 10*time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to fetch cover image: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("upstream cover host returned HTTP %d", resp.StatusCode)})
+		return
+	}
+
+	imgData, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteCoverBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to read cover image"})
+		return
+	}
+	if len(imgData) == 0 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "empty cover image"})
+		return
+	}
+	if len(imgData) > maxRemoteCoverBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "cover image exceeds 8 MiB limit"})
+		return
+	}
+
+	ext, ok := detectCoverImageExt(imgData)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported image format; use JPEG, PNG, or WebP"})
+		return
+	}
+
+	w.Header().Set("Content-Type", coverContentTypeForExt(ext))
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(imgData)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(imgData)
+	}
 }
 
 // POST /api/tracks/{id}/cover-url (admin only)

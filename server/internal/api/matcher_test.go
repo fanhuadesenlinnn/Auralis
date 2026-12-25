@@ -20,6 +20,9 @@ func TestSplitTitleAndIntent(t *testing.T) {
 		{"Zoo - From \"Zootopia 2\"", "Zoo", false},
 		{"凡人歌 - Live", "凡人歌", true},
 		{"赤裸裸（搖滾版）", "赤裸裸", false},
+		{"天空の城 (2009 Studio) - Sky City (2009 Studio)", "天空之城", false},
+		{"天空之城 (2017跨年版)", "天空之城", true},
+		{"《天空之城》—李志（无损纯享版）", "《天空之城》—李志", false},
 	}
 	for _, tc := range cases {
 		pt := splitTitleAndIntent(tc.raw)
@@ -108,5 +111,33 @@ func TestScoreLXCandidateV2CrossLangAnchorAndDirtyTags(t *testing.T) {
 	}
 	if err := verifyGenuineLosslessAudio(".flac", scanner.AudioMeta{BitRate: 920, Duration: 200}, true, 23*1024*1024); err != nil {
 		t.Fatalf("expected genuine .flac to pass verifyGenuineLosslessAudio, got: %v", err)
+	}
+}
+
+func TestSkyCityLiZhiMatching(t *testing.T) {
+	if got := normalizeTitleForMatch("天空の城 (2009 Studio) - Sky City (2009 Studio)"); got != "天空之城" {
+		t.Fatalf("normalizeTitleForMatch got %q, want %q", got, "天空之城")
+	}
+	if sim := artistListSimV2("李志", "Li Zhi"); sim < 0.90 {
+		t.Fatalf("expected artistListSimV2('李志', 'Li Zhi') >= 0.90, got %v", sim)
+	}
+	cand := lxsource.SearchResult{
+		Name:     "天空の城 (2009 Studio) - Sky City (2009 Studio)",
+		Singer:   "Li Zhi",
+		Interval: "04:16",
+	}
+	sc, _ := scoreLXCandidateV2(cand, "天空之城", "李志", "", 256, false)
+	if sc < 0.85 {
+		t.Fatalf("expected high scoreLXCandidateV2 for Sky City / Li Zhi, got %.3f", sc)
+	}
+	// Live/跨年 intent mismatch should score lower than studio
+	liveCand := lxsource.SearchResult{
+		Name:     "天空之城 (2017跨年版)",
+		Singer:   "李志",
+		Interval: "04:16",
+	}
+	scLive, _ := scoreLXCandidateV2(liveCand, "天空之城", "李志", "", 256, false)
+	if scLive >= sc {
+		t.Fatalf("expected studio match (%.3f) to beat unintended 跨年版 live match (%.3f)", sc, scLive)
 	}
 }

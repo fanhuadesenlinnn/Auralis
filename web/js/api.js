@@ -138,14 +138,18 @@ export const api = {
   acoustidSettings: () => request('/api/settings/acoustid'),
   saveAcoustidSettings: (payload = {}) =>
     request('/api/settings/acoustid', { method: 'PUT', body: JSON.stringify(payload) }),
-  identifyClip: async (file) => {
+  identifyClip: async (file, filename = '') => {
     const fd = new FormData();
-    fd.append('file', file);
+    if (filename) fd.append('file', file, filename);
+    else fd.append('file', file);
     const res = await fetch('/api/identify', { method: 'POST', credentials: 'same-origin', body: fd });
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
     if (!res.ok) {
+      if (res.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('auralis-auth-required'));
+      }
       const err = new Error((data && data.error) || `HTTP ${res.status}`);
       err.status = res.status;
       throw err;
@@ -168,9 +172,19 @@ export const api = {
   extSourcesSettings: () => request('/api/settings/ext-sources'),
   saveExtSourcesSettings: (payload = {}) =>
     request('/api/settings/ext-sources', { method: 'PUT', body: JSON.stringify(payload) }),
-  uploadTrackCover: async (id, file) => {
+  youtubeCookiesSettings: () => request('/api/settings/youtube-cookies'),
+  saveYouTubeCookies: (cookies) =>
+    request('/api/settings/youtube-cookies', { method: 'PUT', body: JSON.stringify({ cookies: String(cookies ?? '') }) }),
+  deleteYouTubeCookies: () =>
+    request('/api/settings/youtube-cookies', { method: 'DELETE' }),
+  testYouTubeCookies: () =>
+    request('/api/settings/youtube-cookies/test', { method: 'POST', body: '{}' }),
+  uploadTrackCover: async (id, file, { applyToAlbum = false } = {}) => {
     const fd = new FormData();
     fd.append('file', file);
+    if (applyToAlbum) {
+      fd.append('applyToAlbum', '1');
+    }
     const res = await fetch(`/api/tracks/${encodeURIComponent(id)}/cover`, {
       method: 'PUT',
       credentials: 'same-origin',
@@ -187,6 +201,7 @@ export const api = {
       err.status = res.status;
       throw err;
     }
+    swrCache.clear();
     return data;
   },
   deleteTrack: (id, deleteFile = false) =>
@@ -323,6 +338,7 @@ export const api = {
   connectDevices: () => request('/api/connect/devices'),
   subsonicInfo: () => request('/api/subsonic/info'),
   coverUrl: (id) => `/api/cover/${encodeURIComponent(id || '')}`,
+  coverProxyUrl: (rawUrl) => `/api/cover/proxy?url=${encodeURIComponent(String(rawUrl || '').trim())}`,
   streamUrl: (id, quality = 'original') => {
     const base = `/api/stream/${encodeURIComponent(id)}`;
     if (!quality || quality === 'original') return base;

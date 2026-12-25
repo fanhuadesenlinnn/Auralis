@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -623,3 +627,329 @@ func TestHandleLXSearchSourceFilterYTMAndBili(t *testing.T) {
 		t.Fatalf("expected only bili result for source=bili, got %+v", biliResp.Results)
 	}
 }
+
+func TestUpgradeYTMCoverURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{
+			"https://lh3.googleusercontent.com/abcXYZ=w60-h60-l90-rj",
+			"https://lh3.googleusercontent.com/abcXYZ=w600-h600-l90-rj",
+		},
+		{
+			"https://yt3.googleusercontent.com/def123=w120-h120-s-l90-rj",
+			"https://yt3.googleusercontent.com/def123=w600-h600-l90-rj",
+		},
+		{
+			"//lh3.googleusercontent.com/protoRel=w226-h226-l90-rj",
+			"https://lh3.googleusercontent.com/protoRel=w600-h600-l90-rj",
+		},
+		{
+			"https://lh3.googleusercontent.com/large.jpg",
+			"https://lh3.googleusercontent.com/large.jpg",
+		},
+		{
+			"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+			"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+		},
+	}
+	for _, tc := range cases {
+		if got := upgradeYTMCoverURL(tc.in); got != tc.want {
+			t.Errorf("upgradeYTMCoverURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestYouTubeLocaleAndCombinedVideoSearch(t *testing.T) {
+	var seenCJKHL, seenCJKGL, seenENHL, seenENGL atomic.Value
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Context struct {
+				Client struct {
+					HL string `json:"hl"`
+					GL string `json:"gl"`
+				} `json:"client"`
+			} `json:"context"`
+			Query  string `json:"query"`
+			Params string `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if hasCJKChars(body.Query) {
+			seenCJKHL.Store(body.Context.Client.HL)
+			seenCJKGL.Store(body.Context.Client.GL)
+		} else {
+			seenENHL.Store(body.Context.Client.HL)
+			seenENGL.Store(body.Context.Client.GL)
+		}
+
+		if body.Params == ytmSearchParamsVideos {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"contents": map[string]any{
+					"items": []any{
+						// Duplicate videoId with songs — should be deduplicated in combined search
+						map[string]any{
+							"musicResponsiveListItemRenderer": map[string]any{
+								"playlistItemData": map[string]any{"videoId": "songDup1111"},
+								"flexColumns": []any{
+									map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "天空の城 (2009 Studio)"}}}}},
+									map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Li Zhi"}, map[string]any{"text": " • "}, map[string]any{"text": "4:16"}}}}},
+								},
+							},
+						},
+						// Unique YouTube video upload
+						map[string]any{
+							"videoRenderer": map[string]any{
+								"videoId":    "vidOnly2222",
+								"title":      map[string]any{"runs": []any{map[string]any{"text": "《天空之城》—李志（无损纯享版）"}}},
+								"ownerText":  map[string]any{"runs": []any{map[string]any{"text": "独立音乐馆"}}},
+								"lengthText": map[string]any{"simpleText": "4:18"},
+								"thumbnail": map[string]any{
+									"thumbnails": []any{
+										map[string]any{"url": "https://lh3.googleusercontent.com/vidcov=w120-h120-l90-rj"},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"contents": map[string]any{
+				"items": []any{
+					map[string]any{
+						"musicResponsiveListItemRenderer": map[string]any{
+							"playlistItemData": map[string]any{"videoId": "songDup1111"},
+							"thumbnail": map[string]any{
+								"musicThumbnailRenderer": map[string]any{
+									"thumbnail": map[string]any{
+										"thumbnails": []any{
+											map[string]any{"url": "https://lh3.googleusercontent.com/songcov=w60-h60-l90-rj"},
+										},
+									},
+								},
+							},
+							"flexColumns": []any{
+								map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "天空の城 (2009 Studio) - Sky City (2009 Studio)"}}}}},
+								map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "歌曲"}, map[string]any{"text": " • "}, map[string]any{"text": "Li Zhi"}, map[string]any{"text": " • "}, map[string]any{"text": "我爱南京"}, map[string]any{"text": " • "}, map[string]any{"text": "4:16"}}}}},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	origYTM := ytmAPIBase
+	ytmAPIBase = ts.URL
+	defer func() { ytmAPIBase = origYTM }()
+
+	hits, err := searchYouTubeCombined(context.Background(), ts.Client(), "天空之城 李志", 10)
+	if err != nil {
+		t.Fatalf("searchYouTubeCombined: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 deduplicated hits (1 song + 1 video), got %d: %+v", len(hits), hits)
+	}
+	if hits[0].ID != "songDup1111" || hits[0].SourceName != "YouTube Music" {
+		t.Fatalf("expected Song first with SourceName='YouTube Music', got %+v", hits[0])
+	}
+	if hits[0].Cover != "https://lh3.googleusercontent.com/songcov=w600-h600-l90-rj" {
+		t.Fatalf("expected upgraded w600-h600 cover, got %q", hits[0].Cover)
+	}
+	if hits[1].ID != "vidOnly2222" || hits[1].Source != "ytm" || hits[1].SourceName != "YouTube" || hits[1].Duration != 258 {
+		t.Fatalf("expected Video second with Source='ytm', SourceName='YouTube', dur=258, got %+v", hits[1])
+	}
+	if hits[1].Cover != "https://lh3.googleusercontent.com/vidcov=w600-h600-l90-rj" {
+		t.Fatalf("expected upgraded video cover, got %q", hits[1].Cover)
+	}
+	if hl, _ := seenCJKHL.Load().(string); hl != "zh-CN" {
+		t.Fatalf("expected CJK query hl='zh-CN', got %q", hl)
+	}
+	if gl, _ := seenCJKGL.Load().(string); gl != "TW" {
+		t.Fatalf("expected CJK query gl='TW', got %q", gl)
+	}
+
+	// Non-CJK query must keep en/US locale
+	_, err = searchYouTubeMusic(context.Background(), ts.Client(), "Never Gonna Give You Up", 5)
+	if err != nil {
+		t.Fatalf("searchYouTubeMusic non-CJK: %v", err)
+	}
+	if hl, _ := seenENHL.Load().(string); hl != "en" {
+		t.Fatalf("expected non-CJK query hl='en', got %q", hl)
+	}
+	if gl, _ := seenENGL.Load().(string); gl != "US" {
+		t.Fatalf("expected non-CJK query gl='US', got %q", gl)
+	}
+}
+
+func TestUnifiedSearchPinyinAndCoreTitleRanking(t *testing.T) {
+	results := []lxsource.SearchResult{
+		{Token: "lx:piano", Source: "wy", Name: "天空之城 (钢琴版)", Singer: "纯音乐合集", Qualitys: []string{"flac24bit"}},
+		{Token: "lx:cover", Source: "tx", Name: "天空之城 (翻唱)", Singer: "吉他路人", Qualitys: []string{"flac"}},
+		{Token: "ytm:reaction", Source: "ytm", Name: "天空之城 李志 Reaction 解说", Singer: "乐评人", Qualitys: []string{"128k"}},
+		{Token: "ytm:lizhi-studio", Source: "ytm", Name: "天空の城 (2009 Studio) - Sky City (2009 Studio)", Singer: "Li Zhi", Qualitys: []string{"128k"}},
+	}
+
+	rankUnifiedSearchResults(results, "天空之城 李志")
+
+	if results[0].Token != "ytm:lizhi-studio" {
+		t.Fatalf("expected YTM '天空の城 (2009 Studio) - Sky City (2009 Studio) / Li Zhi' to rank #1 for '天空之城 李志', got order: %+v", results)
+	}
+}
+
+func TestAcoustIDUsesPassedClientAndIdentifyWAVFallback(t *testing.T) {
+	// 1. Verify lookupAcoustID uses the passed *http.Client (so outbound proxy works)
+	var calledWithCustomTransport atomic.Bool
+	acoustSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "ok",
+			"results": []map[string]any{
+				{
+					"recordings": []map[string]any{
+						{
+							"title":   "天空之城",
+							"artists": []map[string]any{{"name": "李志"}},
+							"releases": []map[string]any{
+								{"title": "我爱南京", "date": map[string]any{"year": 2009}},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer acoustSrv.Close()
+
+	origURL := acoustidLookupURL
+	origComp := fpcalcCompressedFunc
+	acoustidLookupURL = acoustSrv.URL
+	var fpcalcLookupPath atomic.Value
+	fpcalcCompressedFunc = func(ctx context.Context, path string) (string, int, error) {
+		fpcalcLookupPath.Store(path)
+		return "AQADtMmy", 25, nil
+	}
+	defer func() {
+		acoustidLookupURL = origURL
+		fpcalcCompressedFunc = origComp
+	}()
+
+	customClient := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			calledWithCustomTransport.Store(true)
+			return acoustSrv.Client().Transport.RoundTrip(req)
+		}),
+	}
+	hit, err := lookupAcoustID(context.Background(), customClient, "test-client-key", "/tmp/sample.wav")
+	if err != nil {
+		t.Fatalf("lookupAcoustID: %v", err)
+	}
+	if !calledWithCustomTransport.Load() {
+		t.Fatalf("expected lookupAcoustID to use passed *http.Client instead of http.DefaultClient")
+	}
+	if hit.Title != "天空之城" || hit.Artist != "李志" || hit.Album != "我爱南京" || hit.Year != 2009 {
+		t.Fatalf("unexpected acoustid hit: %+v", hit)
+	}
+
+	// 2. Verify handleIdentifyUpload transcodes browser audio/webm to WAV and runs fpcalc + AcoustID on WAV
+	srv, cleanup := newExtSourcesTestServer(t, false)
+	defer cleanup()
+	_ = srv.Store.SetMeta("acoustid_client", "test-key")
+
+	origRaw := fpcalcRawFunc
+	origTrans := identifyTranscodeFunc
+	defer func() {
+		fpcalcRawFunc = origRaw
+		identifyTranscodeFunc = origTrans
+	}()
+
+	var transcodedCount atomic.Int32
+	var createdWavPath atomic.Value
+	var rawFPPath atomic.Value
+	identifyTranscodeFunc = func(ctx context.Context, ffmpegPath, srcPath string) (string, error) {
+		transcodedCount.Add(1)
+		f, err := os.CreateTemp("", "test-identify-*.wav")
+		if err != nil {
+			return "", err
+		}
+		_, _ = f.Write(make([]byte, 128))
+		p := f.Name()
+		_ = f.Close()
+		createdWavPath.Store(p)
+		return p, nil
+	}
+	fpcalcRawFunc = func(ctx context.Context, path string) ([]uint32, error) {
+		rawFPPath.Store(path)
+		return []uint32{1, 2, 3, 4}, nil
+	}
+
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", `form-data; name="file"; filename="recording.webm"`)
+	h.Set("Content-Type", "audio/webm;codecs=opus")
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		t.Fatalf("CreatePart: %v", err)
+	}
+	_, _ = part.Write([]byte("fake-webm-bytes"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/identify", &mpBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rr := httptest.NewRecorder()
+	srv.handleIdentifyUpload(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("handleIdentifyUpload webm expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if transcodedCount.Load() != 1 {
+		t.Fatalf("expected ffmpeg WAV transcode to run once for audio/webm, got %d", transcodedCount.Load())
+	}
+	wavPath, _ := createdWavPath.Load().(string)
+	if p, _ := rawFPPath.Load().(string); p != wavPath {
+		t.Fatalf("expected fpcalc raw to run on WAV %q, got %q", wavPath, p)
+	}
+	if p, _ := fpcalcLookupPath.Load().(string); p != wavPath {
+		t.Fatalf("expected lookupAcoustID to run on WAV %q, got %q", wavPath, p)
+	}
+	if _, statErr := os.Stat(wavPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp WAV %q to be cleaned up via defer os.Remove", wavPath)
+	}
+
+	// 3. Verify fallback WAV transcode when raw fpcalc fails on a regular .mp3 upload
+	transcodedCount.Store(0)
+	fpcalcRawFunc = func(ctx context.Context, path string) ([]uint32, error) {
+		if !strings.HasSuffix(path, ".wav") {
+			return nil, errors.New("unsupported codec in raw fpcalc")
+		}
+		rawFPPath.Store(path)
+		return []uint32{5, 6, 7, 8}, nil
+	}
+	var mpBuf2 bytes.Buffer
+	mw2 := multipart.NewWriter(&mpBuf2)
+	fw, err := mw2.CreateFormFile("file", "clip.mp3")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	_, _ = fw.Write([]byte("fake-mp3-bytes"))
+	_ = mw2.Close()
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/identify", &mpBuf2)
+	req2.Header.Set("Content-Type", mw2.FormDataContentType())
+	rr2 := httptest.NewRecorder()
+	srv.handleIdentifyUpload(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("handleIdentifyUpload fallback expected 200, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+	if transcodedCount.Load() != 1 {
+		t.Fatalf("expected fallback WAV transcode after raw fpcalc failure, got %d", transcodedCount.Load())
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -254,8 +254,37 @@ func (s *Server) tryAutoFetchBestCover(ctx context.Context, tr model.Track) bool
 		}
 	}
 
-	// Tier 2c: MusicBrainz + Cover Art Archive (500px lightweight cover)
+	// Tier 2c: YouTube Music square covers (600x600 upgraded) for tracks missing from iTunes/LX
 	extCfg := s.getExtSourcesConfig()
+	if extCfg.YTMEnabled {
+		bestSoFar := 0.0
+		for _, c := range cands {
+			if c.Score > bestSoFar {
+				bestSoFar = c.Score
+			}
+		}
+		if bestSoFar < 0.88 {
+			q := coreTitle
+			if strings.TrimSpace(tr.Artist) != "" && !strings.EqualFold(strings.TrimSpace(tr.Artist), "unknown artist") {
+				q = coreTitle + " " + strings.TrimSpace(tr.Artist)
+			}
+			ytmCtx, ytmCancel := context.WithTimeout(lookupCtx, 6*time.Second)
+			hits, err := searchYouTubeMusic(ytmCtx, s.overseasHTTPClient(6*time.Second), q, 6)
+			ytmCancel()
+			if err == nil {
+				for _, h := range hits {
+					u := upgradeYTMCoverURL(h.Cover)
+					if u == "" {
+						continue
+					}
+					sc := scoreCoverCandidate(tr.Title, tr.Artist, tr.Album, tr.Duration, h.Title, h.Artist, h.Album, h.Duration, 0)
+					addCand(u, sc)
+				}
+			}
+		}
+	}
+
+	// Tier 2d: MusicBrainz + Cover Art Archive (500px lightweight cover)
 	if extCfg.MusicBrainzEnabled {
 		bestSoFar := 0.0
 		for _, c := range cands {

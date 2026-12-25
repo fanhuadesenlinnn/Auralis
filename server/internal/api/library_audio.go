@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -171,7 +172,7 @@ func (s *Server) handleIdentifyTrack(w http.ResponseWriter, r *http.Request, id 
 	if s.acoustidClient() == "" {
 		acoustidNote = "未配置 AcoustID client，不能从网上查出歌名。可在设置里保存，或设置环境变量 ACOUSTID_CLIENT"
 	} else {
-		found, aErr := lookupAcoustID(ctx, s.acoustidClient(), path)
+		found, aErr := lookupAcoustID(ctx, s.overseasHTTPClient(15*time.Second), s.acoustidClient(), path)
 		suggestion = found
 		if aErr != nil {
 			acoustidNote = "AcoustID 查询失败：" + aErr.Error()
@@ -240,15 +241,22 @@ type acoustidHit struct {
 	Year   int    `json:"year,omitempty"`
 }
 
-func lookupAcoustID(ctx context.Context, clientKey, path string) (acoustidHit, error) {
+var (
+	acoustidLookupURL     = "https://api.acoustid.org/v2/lookup"
+	fpcalcRawFunc         = fingerprint.RawFromFile
+	fpcalcCompressedFunc  = runFpcalcCompressed
+	identifyTranscodeFunc = transcodeIdentifySampleToWAV
+)
+
+func runFpcalcCompressed(ctx context.Context, path string) (string, int, error) {
 	fpcalc, err := exec.LookPath("fpcalc")
 	if err != nil {
-		return acoustidHit{}, fmt.Errorf("未安装 fpcalc")
+		return "", 0, fmt.Errorf("未安装 fpcalc")
 	}
 	cmd := exec.CommandContext(ctx, fpcalc, "-length", "90", path)
 	out, err := cmd.Output()
 	if err != nil {
-		return acoustidHit{}, fmt.Errorf("fpcalc 失败：%w", err)
+		return "", 0, fmt.Errorf("fpcalc 失败：%w", err)
 	}
 	var compressed string
 	var duration int
@@ -262,19 +270,30 @@ func lookupAcoustID(ctx context.Context, clientKey, path string) (acoustidHit, e
 		}
 	}
 	if compressed == "" {
-		return acoustidHit{}, fmt.Errorf("fpcalc 没有返回压缩指纹")
+		return "", 0, fmt.Errorf("fpcalc 没有返回压缩指纹")
+	}
+	return compressed, duration, nil
+}
+
+func lookupAcoustID(ctx context.Context, client *http.Client, clientKey, path string) (acoustidHit, error) {
+	compressed, duration, err := fpcalcCompressedFunc(ctx, path)
+	if err != nil {
+		return acoustidHit{}, err
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	form := url.Values{}
 	form.Set("client", clientKey)
 	form.Set("duration", strconv.Itoa(duration))
 	form.Set("fingerprint", compressed)
 	form.Set("meta", "recordings releasegroups releases")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.acoustid.org/v2/lookup", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acoustidLookupURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return acoustidHit{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return acoustidHit{}, err
 	}
@@ -437,6 +456,74 @@ func (s *Server) handleAcoustidSettings(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+func needsIdentifyWAVTranscode(filename, contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	switch ct {
+	case "audio/webm", "video/webm", "audio/mp4", "video/mp4", "audio/x-m4a", "audio/ogg", "audio/opus":
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(filename))) {
+	case ".webm", ".mp4", ".m4a", ".ogg", ".opus":
+		return true
+	}
+	return false
+}
+
+func safeIdentifyTempExt(filename string) string {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".webm", ".mp4", ".m4a", ".ogg", ".opus", ".mp3", ".wav", ".flac", ".aac":
+		return ext
+	default:
+		return ""
+	}
+}
+
+func transcodeIdentifySampleToWAV(ctx context.Context, ffmpegPath, srcPath string) (string, error) {
+	if strings.TrimSpace(ffmpegPath) == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	outFile, err := os.CreateTemp("", "auralis-identify-*.wav")
+	if err != nil {
+		return "", fmt.Errorf("创建临时 WAV 文件失败：%w", err)
+	}
+	wavPath := outFile.Name()
+	_ = outFile.Close()
+
+	ffCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, stderr, err := runCmdWithPgid(ffCtx, ffmpegPath,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-i", srcPath,
+		"-t", "30",
+		"-vn",
+		"-ac", "1",
+		"-ar", "22050",
+		"-f", "wav",
+		wavPath,
+	)
+	if err != nil {
+		_ = os.Remove(wavPath)
+		detail := strings.TrimSpace(string(stderr))
+		if len(detail) > 240 {
+			detail = detail[len(detail)-240:]
+		}
+		if detail != "" {
+			return "", fmt.Errorf("ffmpeg 转码失败：%s", detail)
+		}
+		return "", fmt.Errorf("ffmpeg 转码失败：%w", err)
+	}
+	info, statErr := os.Stat(wavPath)
+	if statErr != nil || info.Size() <= 44 {
+		_ = os.Remove(wavPath)
+		return "", fmt.Errorf("ffmpeg 转码输出为空")
+	}
+	return wavPath, nil
+}
+
 func (s *Server) handleIdentifyUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -446,13 +533,25 @@ func (s *Server) handleIdentifyUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "上传的音频无法读取：" + err.Error()})
 		return
 	}
-	file, _, err := r.FormFile("file")
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	file, hdr, err := r.FormFile("file")
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请选择一段音频文件"})
 		return
 	}
 	defer file.Close()
-	tmp, err := os.CreateTemp("", "auralis-identify-*")
+	filename := ""
+	uploadCT := ""
+	if hdr != nil {
+		filename = hdr.Filename
+		uploadCT = hdr.Header.Get("Content-Type")
+	}
+	tmpPattern := "auralis-identify-*" + safeIdentifyTempExt(filename)
+	tmp, err := os.CreateTemp("", tmpPattern)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建临时文件失败：" + err.Error()})
 		return
@@ -467,7 +566,32 @@ func (s *Server) handleIdentifyUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	fp, err := fingerprint.RawFromFile(ctx, tmpPath)
+
+	samplePath := tmpPath
+	var fp []uint32
+	if needsIdentifyWAVTranscode(filename, uploadCT) {
+		if wavPath, tErr := identifyTranscodeFunc(ctx, s.ffmpegBinaryPath(), tmpPath); tErr == nil {
+			defer os.Remove(wavPath)
+			samplePath = wavPath
+			fp, err = fpcalcRawFunc(ctx, samplePath)
+		} else {
+			fp, err = fpcalcRawFunc(ctx, tmpPath)
+			if err != nil {
+				err = fmt.Errorf("音频转码失败（%v），且直接计算指纹失败：%w", tErr, err)
+			}
+		}
+	} else {
+		fp, err = fpcalcRawFunc(ctx, tmpPath)
+		if err != nil {
+			if wavPath, tErr := identifyTranscodeFunc(ctx, s.ffmpegBinaryPath(), tmpPath); tErr == nil {
+				defer os.Remove(wavPath)
+				samplePath = wavPath
+				fp, err = fpcalcRawFunc(ctx, samplePath)
+			} else {
+				err = fmt.Errorf("%w（ffmpeg 转码兜底失败：%v）", err, tErr)
+			}
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -509,7 +633,7 @@ func (s *Server) handleIdentifyUpload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	found, aErr := lookupAcoustID(ctx, s.acoustidClient(), tmpPath)
+	found, aErr := lookupAcoustID(ctx, s.overseasHTTPClient(15*time.Second), s.acoustidClient(), samplePath)
 	if aErr != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "AcoustID 查询失败：" + aErr.Error()})
 		return

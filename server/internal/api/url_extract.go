@@ -39,7 +39,7 @@ const (
 	extractQualityBest      = "best"
 	extractQualityMP3320    = "mp3-320"
 	extractQualityM4A128    = "m4a-128"
-	ytdlpDownloadFormat     = "bestaudio/best[height<=480]/best"
+	ytdlpDownloadFormat     = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best[height<=480]/best"
 )
 
 var (
@@ -546,15 +546,35 @@ func shouldBypassProxyForURL(rawURL string) bool {
 	return false
 }
 
-func normalizeValidProxy(proxyURL string) string {
+func normalizeYtdlpProxy(proxyURL string) string {
 	p := strings.TrimSpace(proxyURL)
 	if p == "" {
 		return ""
 	}
-	if _, err := validateProxyURL(p); err != nil {
+	u, err := validateProxyURL(p)
+	if err != nil || u == nil {
 		return ""
 	}
-	return p
+	if strings.EqualFold(u.Scheme, "socks5") {
+		clone := *u
+		clone.Scheme = "socks5h"
+		return clone.String()
+	}
+	return u.String()
+}
+
+func normalizeValidProxy(proxyURL string) string {
+	return normalizeYtdlpProxy(proxyURL)
+}
+
+func detectYtdlpJSRuntime() string {
+	if p, err := ytdlpLookPath("deno"); err == nil && strings.TrimSpace(p) != "" {
+		return "deno:" + strings.TrimSpace(p)
+	}
+	if p, err := ytdlpLookPath("node"); err == nil && strings.TrimSpace(p) != "" {
+		return "node:" + strings.TrimSpace(p)
+	}
+	return ""
 }
 
 func isYtdlpRetryableNetworkError(stderr string, err error) bool {
@@ -631,15 +651,29 @@ func translateYtdlpError(stderr string, fallbackErr error) string {
 }
 
 func buildYtdlpProbeArgs(rawURL, proxyURL string) []string {
+	return buildYtdlpProbeArgsWithOpts(rawURL, proxyURL, "", detectYtdlpJSRuntime())
+}
+
+func buildYtdlpProbeArgsWithOpts(rawURL, proxyURL, cookiesPath, jsRuntime string) []string {
 	args := []string{"--dump-single-json", "--no-playlist", "--no-warnings"}
-	if proxyURL != "" {
-		args = append(args, "--proxy", proxyURL)
+	if jsRuntime != "" {
+		args = append(args, "--js-runtimes", jsRuntime)
+	}
+	if normProxy := normalizeYtdlpProxy(proxyURL); normProxy != "" {
+		args = append(args, "--proxy", normProxy)
+	}
+	if cookiesPath != "" && isYouTubeURL(rawURL) {
+		args = append(args, "--cookies", cookiesPath)
 	}
 	args = append(args, rawURL)
 	return args
 }
 
 func buildYtdlpDownloadArgs(rawURL, outTpl, proxyURL string) []string {
+	return buildYtdlpDownloadArgsWithOpts(rawURL, outTpl, proxyURL, "", detectYtdlpJSRuntime())
+}
+
+func buildYtdlpDownloadArgsWithOpts(rawURL, outTpl, proxyURL, cookiesPath, jsRuntime string) []string {
 	args := []string{
 		"-f", ytdlpDownloadFormat,
 		"--no-playlist",
@@ -647,8 +681,14 @@ func buildYtdlpDownloadArgs(rawURL, outTpl, proxyURL string) []string {
 		"--no-warnings",
 		"-o", outTpl,
 	}
-	if proxyURL != "" {
-		args = append(args, "--proxy", proxyURL)
+	if jsRuntime != "" {
+		args = append(args, "--js-runtimes", jsRuntime)
+	}
+	if normProxy := normalizeYtdlpProxy(proxyURL); normProxy != "" {
+		args = append(args, "--proxy", normProxy)
+	}
+	if cookiesPath != "" && isYouTubeURL(rawURL) {
+		args = append(args, "--cookies", cookiesPath)
 	}
 	args = append(args, rawURL)
 	return args
@@ -665,6 +705,15 @@ func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error)
 	}
 	defer release()
 
+	dataDir, srv := ytdlpRuntimeFromContext(ctx)
+	cookiesPath := ""
+	cleanupCookies := func() {}
+	if isYouTubeURL(rawURL) && dataDir != "" {
+		cookiesPath, cleanupCookies = prepareYouTubeCookiesTempCopyFromDir(dataDir, "")
+	}
+	defer cleanupCookies()
+
+	jsRuntime := detectYtdlpJSRuntime()
 	validProxy := normalizeValidProxy(proxyURL)
 	firstProxy := validProxy
 	if shouldBypassProxyForURL(rawURL) {
@@ -674,7 +723,7 @@ func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error)
 	execOnce := func(p string) ([]byte, []byte, error) {
 		cmdCtx, cancel := context.WithTimeout(ctx, extractProbeTimeout)
 		defer cancel()
-		return ytdlpExecCmd(cmdCtx, ytdlpPath, buildYtdlpProbeArgs(rawURL, p)...)
+		return ytdlpExecCmd(cmdCtx, ytdlpPath, buildYtdlpProbeArgsWithOpts(rawURL, p, cookiesPath, jsRuntime)...)
 	}
 
 	stdout, stderr, err := execOnce(firstProxy)
@@ -691,6 +740,9 @@ func runYtdlpProbe(ctx context.Context, rawURL, proxyURL string) ([]byte, error)
 	}
 
 	if err != nil {
+		if cookiesPath != "" && isYouTubeURL(rawURL) && srv != nil {
+			srv.markYouTubeCookiesMaybeInvalid(string(stderr))
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errors.New("yt-dlp 解析超时（超过 25 秒），请稍后重试或检查代理配置")
 		}
@@ -725,6 +777,15 @@ func runYtdlpDownload(ctx context.Context, rawURL, tmpDir, proxyURL string) (str
 	}
 	defer release()
 
+	dataDir, srv := ytdlpRuntimeFromContext(ctx)
+	cookiesPath := ""
+	cleanupCookies := func() {}
+	if isYouTubeURL(rawURL) && dataDir != "" {
+		cookiesPath, cleanupCookies = prepareYouTubeCookiesTempCopyFromDir(dataDir, tmpDir)
+	}
+	defer cleanupCookies()
+
+	jsRuntime := detectYtdlpJSRuntime()
 	outTpl := filepath.Join(tmpDir, "raw.%(ext)s")
 	validProxy := normalizeValidProxy(proxyURL)
 	firstProxy := validProxy
@@ -735,7 +796,7 @@ func runYtdlpDownload(ctx context.Context, rawURL, tmpDir, proxyURL string) (str
 	execOnce := func(p string) ([]byte, error) {
 		cmdCtx, cancel := context.WithTimeout(ctx, extractDownloadTimeout)
 		defer cancel()
-		_, stderr, runErr := ytdlpExecCmd(cmdCtx, ytdlpPath, buildYtdlpDownloadArgs(rawURL, outTpl, p)...)
+		_, stderr, runErr := ytdlpExecCmd(cmdCtx, ytdlpPath, buildYtdlpDownloadArgsWithOpts(rawURL, outTpl, p, cookiesPath, jsRuntime)...)
 		return stderr, runErr
 	}
 
@@ -754,6 +815,9 @@ func runYtdlpDownload(ctx context.Context, rawURL, tmpDir, proxyURL string) (str
 	}
 
 	if err != nil {
+		if cookiesPath != "" && isYouTubeURL(rawURL) && srv != nil {
+			srv.markYouTubeCookiesMaybeInvalid(string(stderr))
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return "", errors.New("yt-dlp 下载超时（超过 4 分钟）")
 		}
@@ -824,18 +888,15 @@ func buildExtractFFmpegArgs(inputPath, outDir, qualityMode, srcExt, srcCodec, ti
 		case extLower == "alac" || extLower == "wav" || codecLower == "alac" || strings.HasPrefix(codecLower, "pcm_"):
 			targetExt = ".flac"
 			codecArgs = []string{"-c:a", "flac"}
-		case extLower == "aac" || extLower == "m4a" || extLower == "mp4" || extLower == "m4s" || codecLower == "aac":
+		case extLower == "mp3" || codecLower == "mp3":
+			targetExt = ".mp3"
+			codecArgs = []string{"-c:a", "copy"}
+		case extLower == "webm" || extLower == "opus" || extLower == "ogg" || extLower == "m4s" || codecLower == "opus" || codecLower == "vorbis":
+			targetExt = ".m4a"
+			codecArgs = []string{"-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"}
+		case extLower == "aac" || extLower == "m4a" || extLower == "mp4" || codecLower == "aac" || strings.HasPrefix(codecLower, "mp4a"):
 			targetExt = ".m4a"
 			codecArgs = []string{"-c:a", "copy", "-movflags", "+faststart"}
-		case extLower == "webm" || codecLower == "opus":
-			targetExt = ".webm"
-			codecArgs = []string{"-c:a", "copy"}
-		case extLower == "ogg" || codecLower == "vorbis":
-			targetExt = ".ogg"
-			codecArgs = []string{"-c:a", "copy"}
-		case extLower == "opus":
-			targetExt = ".opus"
-			codecArgs = []string{"-c:a", "copy"}
 		default:
 			if extLower == "" {
 				extLower = "m4a"
@@ -944,7 +1005,7 @@ func (s *Server) handleExtractProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawJSON, err := ytdlpProbeRunner(r.Context(), cleanURL, s.getOutboundProxyRaw())
+	rawJSON, err := ytdlpProbeRunner(withYtdlpServer(r.Context(), s), cleanURL, s.getOutboundProxyRaw())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -1102,7 +1163,7 @@ func (s *Server) executeURLExtractJob(ctx context.Context, job model.DownloadJob
 	if onProgress != nil {
 		onProgress("downloading", 0, 0, 10)
 	}
-	rawPath, err := ytdlpDownloadRunner(ctx, rawURL, tmpDir, s.getOutboundProxyRaw())
+	rawPath, err := ytdlpDownloadRunner(withYtdlpServer(ctx, s), rawURL, tmpDir, s.getOutboundProxyRaw())
 	if err != nil {
 		return saveToLibraryResult{}, err
 	}

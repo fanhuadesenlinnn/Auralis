@@ -1,14 +1,35 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+const defaultYoutubeCacheMaxBytes int64 = 512 * 1024 * 1024 // 512 MiB
+
+var (
+	youtubeCacheMaxBytes      = defaultYoutubeCacheMaxBytes
+	youtubeCacheTouchInterval = time.Minute
+
+	ytFlightMu sync.Mutex
+	ytFlights  = make(map[string]*youtubeAudioFlight)
+
+	ytCacheEvictMu sync.Mutex
+)
+
+type youtubeAudioFlight struct {
+	done chan struct{}
+	path string
+	err  error
+}
 
 func youtubeVideoID(token string) string {
 	token = strings.TrimSpace(token)
@@ -59,7 +80,238 @@ func ioCopyFailure(prefix string, copyErr, closeErr error, written, total int64)
 	return fmt.Errorf("%s：%s（已写入 %d 字节）", prefix, detail, written)
 }
 
-// serveYoutubeAudio downloads the best audio with yt-dlp and serves the file.
+// startYoutubeCacheMaintenance configures the yt-dlp runtime data directory,
+// sweeps orphaned dl-* temp directories left by crashes/restarts, and enforces
+// the bounded LRU cache cap on startup.
+func (s *Server) startYoutubeCacheMaintenance() {
+	if s == nil {
+		return
+	}
+	s.configureYtdlpRuntime()
+	if strings.TrimSpace(s.Cfg.DataDir) == "" {
+		return
+	}
+	cacheDir := filepath.Join(s.Cfg.DataDir, "ytdlp_cache")
+	_ = sweepYoutubeCacheOrphans(cacheDir)
+	_ = evictYoutubeCacheLRU(cacheDir, youtubeCacheMaxBytes, "")
+}
+
+func sweepYoutubeCacheOrphans(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() && strings.HasPrefix(name, "dl-") {
+			if os.RemoveAll(filepath.Join(dir, name)) == nil {
+				removed++
+			}
+			continue
+		}
+		if !ent.IsDir() && strings.HasPrefix(name, ".ytcache-") && strings.HasSuffix(name, ".tmp") {
+			if os.Remove(filepath.Join(dir, name)) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+func evictYoutubeCacheLRU(dir string, maxBytes int64, keepPath string) int {
+	if maxBytes <= 0 {
+		return 0
+	}
+	ytCacheEvictMu.Lock()
+	defer ytCacheEvictMu.Unlock()
+
+	keepClean := ""
+	if strings.TrimSpace(keepPath) != "" {
+		keepClean = filepath.Clean(keepPath)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	type cacheFile struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []cacheFile
+	var totalSize int64
+	for _, ent := range entries {
+		if ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		info, infoErr := ent.Info()
+		if infoErr != nil {
+			continue
+		}
+		sz := info.Size()
+		totalSize += sz
+		files = append(files, cacheFile{
+			path:    filepath.Join(dir, ent.Name()),
+			size:    sz,
+			modTime: info.ModTime(),
+		})
+	}
+	if totalSize <= maxBytes {
+		return 0
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.Before(files[j].modTime)
+		}
+		return files[i].path < files[j].path
+	})
+	removed := 0
+	for _, cf := range files {
+		if totalSize <= maxBytes {
+			break
+		}
+		if keepClean != "" && filepath.Clean(cf.path) == keepClean {
+			continue
+		}
+		if os.Remove(cf.path) == nil {
+			totalSize -= cf.size
+			removed++
+		}
+	}
+	return removed
+}
+
+func publishFileAtomic(src, dest string) error {
+	if err := os.Rename(src, dest); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmpOut, err := os.CreateTemp(filepath.Dir(dest), ".ytcache-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpOut.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	written, copyErr := io.Copy(tmpOut, in)
+	closeErr := tmpOut.Close()
+	if copyErr != nil || closeErr != nil || written == 0 {
+		return ioCopyFailure("保存 YouTube 音频失败", copyErr, closeErr, written, 0)
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, dest); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func (s *Server) downloadAndCacheYoutubeAudio(ctx context.Context, dir, videoID string) (string, error) {
+	tmp, mkErr := os.MkdirTemp(dir, "dl-"+videoID+"-")
+	if mkErr != nil {
+		return "", fmt.Errorf("创建 YouTube 下载目录失败：%w", mkErr)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+
+	got, dlErr := ytdlpDownloadRunner(withYtdlpServer(ctx, s), "https://music.youtube.com/watch?v="+videoID, tmp, s.getOutboundProxyRaw())
+	if dlErr != nil {
+		return "", fmt.Errorf("YouTube 音频下载失败：%w", dlErr)
+	}
+
+	ext := strings.ToLower(filepath.Ext(got))
+	finalSrc := got
+	if ext != ".m4a" && ext != ".mp3" {
+		m4aPath := filepath.Join(tmp, videoID+".m4a")
+		args := []string{
+			"-y", "-i", got,
+			"-vn",
+			"-c:a", "aac", "-b:a", "256k",
+			"-movflags", "+faststart",
+			m4aPath,
+		}
+		if err := ffmpegPostRunner(ctx, s.ffmpegBinaryPath(), args); err != nil {
+			return "", fmt.Errorf("YouTube 音频转码失败：%w", err)
+		}
+		info, sErr := os.Stat(m4aPath)
+		if sErr != nil || info.Size() == 0 {
+			return "", fmt.Errorf("YouTube 音频转码输出为空")
+		}
+		finalSrc = m4aPath
+		ext = ".m4a"
+	}
+
+	dest := filepath.Join(dir, videoID+ext)
+	if err := publishFileAtomic(finalSrc, dest); err != nil {
+		return "", fmt.Errorf("保存 YouTube 音频失败：%w", err)
+	}
+	_ = evictYoutubeCacheLRU(dir, youtubeCacheMaxBytes, dest)
+	return dest, nil
+}
+
+func (s *Server) ensureYoutubeAudioCached(ctx context.Context, dir, videoID string) (string, error) {
+	if path, err := cachedYoutubeFile(dir, videoID); err == nil && path != "" {
+		touchYoutubeCacheHit(path)
+		return path, nil
+	}
+
+	key := filepath.Clean(dir) + "|" + videoID
+	ytFlightMu.Lock()
+	// Re-check cache under flight lock to close the race between flight completion and cache check.
+	if path, err := cachedYoutubeFile(dir, videoID); err == nil && path != "" {
+		ytFlightMu.Unlock()
+		touchYoutubeCacheHit(path)
+		return path, nil
+	}
+	flight, exists := ytFlights[key]
+	if !exists {
+		flight = &youtubeAudioFlight{done: make(chan struct{})}
+		ytFlights[key] = flight
+		go func() {
+			dlCtx, cancel := context.WithTimeout(context.Background(), extractDownloadTimeout+extractFFmpegTimeout)
+			defer cancel()
+			path, err := s.downloadAndCacheYoutubeAudio(dlCtx, dir, videoID)
+			flight.path = path
+			flight.err = err
+			ytFlightMu.Lock()
+			delete(ytFlights, key)
+			ytFlightMu.Unlock()
+			close(flight.done)
+		}()
+	}
+	ytFlightMu.Unlock()
+
+	select {
+	case <-flight.done:
+		return flight.path, flight.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func touchYoutubeCacheHit(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if youtubeCacheTouchInterval <= 0 || time.Since(info.ModTime()) >= youtubeCacheTouchInterval {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+	}
+}
+
+// serveYoutubeAudio downloads the best audio with yt-dlp (deduplicated per videoID),
+// normalizes non-universal containers to M4A, and serves the cached file.
 // The googlevideo URL is not fetched by the Go HTTP client.
 func (s *Server) serveYoutubeAudio(w http.ResponseWriter, r *http.Request, videoID string) {
 	if !reYTMVideoID.MatchString(videoID) {
@@ -71,46 +323,10 @@ func (s *Server) serveYoutubeAudio(w http.ResponseWriter, r *http.Request, video
 		http.Error(w, "创建 YouTube 缓存目录失败："+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	path, err := cachedYoutubeFile(dir, videoID)
-	if err != nil || path == "" {
-		tmp, mkErr := os.MkdirTemp(dir, "dl-"+videoID+"-")
-		if mkErr != nil {
-			http.Error(w, "创建 YouTube 下载目录失败："+mkErr.Error(), http.StatusInternalServerError)
-			return
-		}
-		defer func() { _ = os.RemoveAll(tmp) }()
-		got, dlErr := runYtdlpDownload(r.Context(), "https://music.youtube.com/watch?v="+videoID, tmp, s.getOutboundProxyRaw())
-		if dlErr != nil {
-			http.Error(w, "YouTube 音频下载失败："+dlErr.Error(), http.StatusBadGateway)
-			return
-		}
-		ext := filepath.Ext(got)
-		if ext == "" {
-			ext = ".webm"
-		}
-		dest := filepath.Join(dir, videoID+ext)
-		if err := os.Rename(got, dest); err != nil {
-			in, oErr := os.Open(got)
-			if oErr != nil {
-				http.Error(w, "保存 YouTube 音频失败："+oErr.Error(), http.StatusInternalServerError)
-				return
-			}
-			out, cErr := os.Create(dest)
-			if cErr != nil {
-				_ = in.Close()
-				http.Error(w, "保存 YouTube 音频失败："+cErr.Error(), http.StatusInternalServerError)
-				return
-			}
-			_, copyErr := io.Copy(out, in)
-			closeErr := out.Close()
-			_ = in.Close()
-			if copyErr != nil || closeErr != nil {
-				_ = os.Remove(dest)
-				http.Error(w, ioCopyFailure("保存 YouTube 音频失败", copyErr, closeErr, 0, 0).Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		path = dest
+	path, err := s.ensureYoutubeAudioCached(r.Context(), dir, videoID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
 	}
 	f, err := os.Open(path)
 	if err != nil {

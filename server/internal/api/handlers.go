@@ -129,6 +129,7 @@ func NewServer(cfg config.Config, st store.Store, dav *webdav.Client) *Server {
 	s.dlMgr = newDownloadManager(s)
 	s.applyOutboundProxyToClients()
 	s.startExtractTmpSweeper()
+	s.startYoutubeCacheMaintenance()
 	return s
 }
 
@@ -446,6 +447,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/settings/network", s.requireAdmin(s.handleNetworkSettings))
 	mux.HandleFunc("/api/settings/network/test", s.requireAdmin(s.handleNetworkProxyTest))
 	mux.HandleFunc("/api/settings/ext-sources", s.requireAdmin(s.handleExtSourcesSettings))
+	mux.HandleFunc("/api/settings/youtube-cookies", s.requireAdmin(s.handleYouTubeCookiesSettings))
+	mux.HandleFunc("/api/settings/youtube-cookies/test", s.requireAdmin(s.handleYouTubeCookiesTest))
 	mux.HandleFunc("/api/settings/acoustid", s.requireAdmin(s.handleAcoustidSettings))
 	mux.HandleFunc("/api/identify", s.protect(s.handleIdentifyUpload))
 	mux.HandleFunc("/api/stats", s.protect(s.handleStats))
@@ -473,6 +476,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/users/", s.requireAdmin(s.handleUserByName))
 	mux.HandleFunc("/api/stream/", s.protect(s.handleStream))
 	mux.HandleFunc("/api/lyrics/", s.protect(s.handleLyrics))
+	mux.HandleFunc("/api/cover/proxy", s.protect(s.handleCoverProxy))
 	mux.HandleFunc("/api/cover/", s.protect(s.handleCover))
 	mux.HandleFunc("/api/subsonic/info", s.protect(s.handleSubsonicInfo))
 	mux.HandleFunc("/api/connect/devices", s.protect(s.handleConnectDevices))
@@ -2119,18 +2123,28 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 		if !s.ensureAdmin(w, r) {
 			return
 		}
-		if _, err := s.Store.GetTrack(id); err != nil {
+		tr, err := s.Store.GetTrack(id)
+		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
 			return
 		}
 		const maxCoverUpload = 8 << 20 // 8 MiB
 		var imgData []byte
+		applyToAlbumRaw := strings.TrimSpace(r.URL.Query().Get("applyToAlbum"))
 		ctHeader := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 		if strings.HasPrefix(ctHeader, "multipart/form-data") {
 			r.Body = http.MaxBytesReader(w, r.Body, maxCoverUpload+128*1024)
 			if err := r.ParseMultipartForm(maxCoverUpload); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload or file exceeds 8 MiB"})
 				return
+			}
+			defer func() {
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
+			if v := strings.TrimSpace(r.FormValue("applyToAlbum")); v != "" {
+				applyToAlbumRaw = v
 			}
 			f, _, err := r.FormFile("file")
 			if err != nil {
@@ -2160,56 +2174,14 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "cover image exceeds 8 MiB limit"})
 			return
 		}
-		detected := strings.ToLower(http.DetectContentType(imgData))
-		var ext string
-		switch detected {
-		case "image/jpeg":
-			ext = ".jpg"
-		case "image/png":
-			ext = ".png"
-		case "image/webp":
-			ext = ".webp"
-		default:
+		ext, ok := detectCoverImageExt(imgData)
+		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported image format; use JPEG, PNG, or WebP"})
 			return
 		}
-		coverDir := filepath.Join(s.Cfg.DataDir, "custom_covers")
-		if err := os.MkdirAll(coverDir, 0o755); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create custom covers directory"})
-			return
-		}
-		safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_", "\x00", "").Replace(strings.TrimSpace(id))
-		if safeID == "" {
-			safeID = "track"
-		}
-		// Remove any previous custom cover with a different extension
-		for _, oldExt := range []string{".jpg", ".png", ".webp"} {
-			if oldExt != ext {
-				_ = os.Remove(filepath.Join(coverDir, safeID+oldExt))
-			}
-		}
-		finalPath := filepath.Join(coverDir, safeID+ext)
-		tmpFile, err := os.CreateTemp(coverDir, ".custom-cover-*.tmp")
+		finalPath, err := s.saveCustomCoverFile(id, imgData, ext)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to write custom cover"})
-			return
-		}
-		tmpPath := tmpFile.Name()
-		if _, err := tmpFile.Write(imgData); err != nil {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to write custom cover"})
-			return
-		}
-		if err := tmpFile.Close(); err != nil {
-			_ = os.Remove(tmpPath)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save custom cover"})
-			return
-		}
-		_ = os.Chmod(tmpPath, 0o644)
-		if err := os.Rename(tmpPath, finalPath); err != nil {
-			_ = os.Remove(tmpPath)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save custom cover"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		if _, err := s.Store.SaveTrackOverride(model.TrackOverride{
@@ -2220,7 +2192,28 @@ func (s *Server) handleTrackByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.invalidateCoverCache(id)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		updatedCount := 1
+		applyToAlbum := applyToAlbumRaw == "1" || strings.EqualFold(applyToAlbumRaw, "true")
+		if applyToAlbum && strings.TrimSpace(tr.AlbumID) != "" {
+			albumTracks := s.Store.ListTracks(model.TrackQuery{AlbumID: tr.AlbumID})
+			for _, at := range albumTracks {
+				if at.ID == "" || at.ID == id {
+					continue
+				}
+				p := finalPath
+				if _, err := s.Store.SaveTrackOverride(model.TrackOverride{
+					TrackID:   at.ID,
+					CoverPath: &p,
+				}); err == nil {
+					s.invalidateCoverCache(at.ID)
+					updatedCount++
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"updatedCount": updatedCount,
+		})
 		return
 	}
 
